@@ -628,6 +628,29 @@ def test_ga4_web_player_events_are_normalized_without_becoming_downloads(temp_db
     assert captured[0][2]["filter"]["fieldName"] == "eventName"
 
 
+def test_ga4_web_player_daily_normalizes_dates_and_rejects_malformed_rows(temp_db, monkeypatch):
+    connectors = PodcastAnalyticsConnectors(temp_db.db_path)
+
+    monkeypatch.setattr(connectors, "_ga4_report", lambda *_args, **_kwargs: {"rows": [
+        {"dimensionValues": [{"value": "20261128"}, {"value": "audio_play"}],
+         "metricValues": [{"value": "12"}]},
+        {"dimensionValues": [{"value": "20261128"}, {"value": "audio_complete"}],
+         "metricValues": [{"value": "5"}]},
+        {"dimensionValues": [{"value": "bad-date"}, {"value": "audio_play"}],
+         "metricValues": [{"value": "999"}]},
+    ]})
+
+    observations = connectors._ga4_web_player_daily(
+        "token", "123", date(2026, 9, 1), date(2026, 11, 28)
+    )
+
+    assert [(row["period_end"], row["metric_name"], row["metric_value"]) for row in observations] == [
+        ("2026-11-28", "web_player_play_starts", 12.0),
+        ("2026-11-28", "web_player_completions", 5.0),
+    ]
+    assert all(row["source_reference"] == "ga4-data-api:web-player-daily" for row in observations)
+
+
 def test_partial_collector_run_is_degraded_not_failed(temp_db, monkeypatch):
     token = "collector-token-with-at-least-thirty-two-characters"
     monkeypatch.setenv(COLLECTOR_TOKEN_ENV, token)

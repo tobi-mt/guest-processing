@@ -1107,7 +1107,15 @@ class PodcastAnalyticsConnectors:
 
         property_id = self._config()["ga4_property_id"]
         if property_id and sync_ga4:
-            ga = self._ga4_report(access_token, property_id, start, end, [], ["activeUsers"])
+            organic_filter = {
+                "filter": {"fieldName": "sessionDefaultChannelGroup", "stringFilter": {
+                    "matchType": "EXACT", "value": "Organic Search", "caseSensitive": False,
+                }}
+            }
+            ga = self._ga4_report(
+                access_token, property_id, start, end, [], ["activeUsers"],
+                dimension_filter=organic_filter,
+            )
             active = ((ga.get("rows") or [{}])[0].get("metricValues") or [{"value": 0}])[0]["value"]
             rows.append({**common, "provider": "website", "metric_name": "organic_reach", "metric_value": active,
                          "traffic_scope": "organic", "source_reference": "ga4-data-api"})
@@ -1115,6 +1123,9 @@ class PodcastAnalyticsConnectors:
             rows.extend(self._ga4_dimensions(access_token, property_id, start, end, "country", "country"))
             rows.extend(self._ga4_web_player_events(access_token, property_id, start, end))
             rows.extend(self._ga4_web_player_referrals(access_token, property_id, start, end))
+            rows.extend(self._ga4_web_player_daily(
+                access_token, property_id, end - timedelta(days=89), end,
+            ))
         return rows
 
     def _youtube_dimension(self, token: str, start: date, end: date, dimension: str, prefix: str,
@@ -1209,6 +1220,37 @@ class PodcastAnalyticsConnectors:
                     "platform_content_id": video_id, "source_class": "video_platform_consumption",
                     "platform_content_title": titles.get(video_id, ""),
                 })
+        return observations
+
+    def _ga4_web_player_daily(
+        self, token: str, property_id: str, start: date, end: date,
+    ) -> list[dict[str, Any]]:
+        """Return bounded daily event counts used for 7/28/90-day comparisons."""
+        event_filter = {
+            "filter": {"fieldName": "eventName", "inListFilter": {"values": list(WEB_PLAYER_EVENTS)}}
+        }
+        data = self._ga4_report(
+            token, property_id, start, end, ["date", "eventName"], ["eventCount"],
+            dimension_filter=event_filter,
+        )
+        observations = []
+        for row in data.get("rows") or []:
+            dimensions = row.get("dimensionValues") or []
+            if len(dimensions) < 2:
+                continue
+            raw_date = str((dimensions[0] or {}).get("value") or "")
+            event_name = str((dimensions[1] or {}).get("value") or "")
+            metric_name = WEB_PLAYER_EVENTS.get(event_name)
+            if not metric_name or not re.fullmatch(r"\d{8}", raw_date):
+                continue
+            observed = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+            observations.append({
+                "provider": "website", "metric_name": metric_name,
+                "metric_value": self._ga4_metric_value(row, 0),
+                "period_start": observed, "period_end": observed,
+                "traffic_scope": "all", "source_reference": "ga4-data-api:web-player-daily",
+                "source_class": "website",
+            })
         return observations
 
     def _ga4_report(self, token: str, property_id: str, start: date, end: date,

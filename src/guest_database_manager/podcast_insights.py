@@ -235,6 +235,7 @@ class PodcastInsights:
         traffic_sources.extend(self._structured_dimension_breakdown(
             rows, metric="web_player_referral_users", label_fields=("traffic_source",)
         ))
+        web_player_intelligence = self._web_player_intelligence(rows)
         listening_apps = self._structured_dimension_breakdown(
             [row for row in rows if row.get("source_class") == "host_rss_delivery"],
             metric="downloads", label_fields=("app_name",)
@@ -310,6 +311,7 @@ class PodcastInsights:
                 str(row["display_name"]) for row in expected_platforms if row["status"] != "available"
             ],
         )
+        attention_items.extend(web_player_intelligence.get("alerts") or [])
         return {
             "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "summary": {
@@ -347,6 +349,7 @@ class PodcastInsights:
             "cities": cities,
             "demographics": demographics,
             "traffic_sources": traffic_sources,
+            "web_player_intelligence": web_player_intelligence,
             "listening_apps": listening_apps,
             "public_ratings": self._public_ratings(rating_rows, countries),
             "top_platform_content": top_videos,
@@ -1535,6 +1538,133 @@ class PodcastInsights:
                     "is_percentage": percentage_values,
                 })
         return sorted(values, key=lambda item: (item["provider"], -item["value"]))
+
+    @classmethod
+    def _web_player_intelligence(cls, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Calculate bounded listening intelligence without user-level data."""
+        metrics = {
+            "plays": "web_player_play_starts", "pauses": "web_player_pauses",
+            "progress_25": "web_player_progress_25", "progress_50": "web_player_progress_50",
+            "progress_75": "web_player_progress_75", "completions": "web_player_completions",
+        }
+        daily = [
+            row for row in rows
+            if row.get("source_reference") == "ga4-data-api:web-player-daily"
+            and row.get("metric_name") in metrics.values()
+            and row.get("period_start") == row.get("period_end")
+        ]
+        latest = max((str(row["period_end"]) for row in daily), default="")
+
+        def totals(days: int) -> dict[str, Any]:
+            if not latest:
+                selected: list[dict[str, Any]] = []
+            else:
+                cutoff = (datetime.fromisoformat(latest).date() - timedelta(days=days - 1)).isoformat()
+                selected = [row for row in daily if cutoff <= str(row["period_end"]) <= latest]
+            values = {
+                key: int(round(sum(float(row.get("metric_value") or 0) for row in selected
+                                   if row.get("metric_name") == metric)))
+                for key, metric in metrics.items()
+            }
+            plays = values["plays"]
+            rate = lambda value: round(value * 100 / plays, 1) if plays else None
+            median = 0
+            if plays:
+                for milestone, value in (
+                    (100, values["completions"]), (75, values["progress_75"]),
+                    (50, values["progress_50"]), (25, values["progress_25"]),
+                ):
+                    if value >= plays / 2:
+                        median = milestone
+                        break
+            confidence = (
+                "awaiting evidence" if plays == 0 else "low sample" if plays < 20
+                else "directional" if plays < 100 else "reliable"
+            )
+            return {
+                "days": days, **values, "play_through_rate_pct": rate(values["progress_75"]),
+                "completion_rate_pct": rate(values["completions"]),
+                "meaningful_listen_rate_pct": rate(values["progress_25"]),
+                "median_reached_milestone_pct": median if plays else None,
+                "sample_size": plays, "confidence": confidence,
+            }
+
+        windows = {str(days): totals(days) for days in (7, 28, 90)}
+
+        def ranked_content(prefix: str, exclude_prefix: str = "") -> list[dict[str, Any]]:
+            candidates = [
+                row for row in rows
+                if str(row.get("platform_content_id") or "").startswith(prefix)
+                and (not exclude_prefix or not str(row.get("platform_content_id") or "").startswith(exclude_prefix))
+                and row.get("metric_name") in metrics.values()
+            ]
+            latest_end = max((str(row.get("period_end") or "") for row in candidates), default="")
+            candidates = [row for row in candidates if str(row.get("period_end") or "") == latest_end]
+            grouped: dict[str, dict[str, Any]] = {}
+            for row in candidates:
+                content_id = str(row.get("platform_content_id") or "")
+                item = grouped.setdefault(content_id, {
+                    "id": content_id, "label": str(row.get("platform_content_title") or content_id),
+                    **{key: 0 for key in metrics},
+                })
+                for key, metric in metrics.items():
+                    if row.get("metric_name") == metric:
+                        item[key] += int(round(float(row.get("metric_value") or 0)))
+            for item in grouped.values():
+                item["completion_rate_pct"] = round(item["completions"] * 100 / item["plays"], 1) if item["plays"] else None
+            return sorted(grouped.values(), key=lambda item: (-item["plays"], item["label"].casefold()))[:20]
+
+        pages = ranked_content("/")
+        episodes = ranked_content("site:", exclude_prefix="site-title:") + ranked_content("site-title:")
+        episodes = sorted(episodes, key=lambda item: (-item["plays"], item["label"].casefold()))[:20]
+        source_rows = [row for row in rows if row.get("metric_name") == "web_player_referral_users"]
+        source_end = max((str(row.get("period_end") or "") for row in source_rows), default="")
+        sources = [{
+            "source_medium": str(row.get("traffic_source") or "unknown").replace("_", " "),
+            "listeners": int(round(float(row.get("metric_value") or 0))),
+        } for row in source_rows if str(row.get("period_end") or "") == source_end]
+        sources.sort(key=lambda item: (-item["listeners"], item["source_medium"]))
+
+        organic_users = sum(item["listeners"] for item in sources if "organic" in item["source_medium"])
+        organic_rows = [row for row in rows if row.get("metric_name") == "organic_reach"]
+        organic_end = max((str(row.get("period_end") or "") for row in organic_rows), default="")
+        organic_visitors = int(round(sum(float(row.get("metric_value") or 0) for row in organic_rows
+                                         if str(row.get("period_end") or "") == organic_end)))
+        search_conversion = {
+            "listen_users": organic_users, "organic_visit_users": organic_visitors,
+            "rate_pct": round(organic_users * 100 / organic_visitors, 1) if organic_visitors else None,
+            "method": "GA4 organic-search users who played ÷ organic-search active users",
+            "is_search_console_click_rate": False,
+        }
+
+        alerts = []
+        if latest:
+            latest_date = datetime.fromisoformat(latest).date()
+            recent_cutoff = (latest_date - timedelta(days=6)).isoformat()
+            baseline_cutoff = (latest_date - timedelta(days=27)).isoformat()
+            baseline_end = (latest_date - timedelta(days=7)).isoformat()
+            recent = sum(float(row.get("metric_value") or 0) for row in daily
+                         if row.get("metric_name") == metrics["plays"] and recent_cutoff <= row["period_end"] <= latest)
+            baseline = sum(float(row.get("metric_value") or 0) for row in daily
+                           if row.get("metric_name") == metrics["plays"] and baseline_cutoff <= row["period_end"] <= baseline_end) / 3
+            if baseline >= 20:
+                change = (recent - baseline) * 100 / baseline
+                if change <= -25:
+                    alerts.append({
+                        "severity": "warning", "title": "Website listening declined",
+                        "detail": f"Web-player starts are {abs(round(change))}% below the prior three-week weekly average. Review acquisition and player health before changing content.",
+                    })
+
+        return {
+            "available": bool(daily), "latest_date": latest or None, "windows": windows,
+            "sources": sources[:20], "episodes": episodes, "landing_pages": pages,
+            "search_to_listen": search_conversion, "alerts": alerts,
+            "definitions": {
+                "meaningful_listen": "Reached the first 25% milestone.",
+                "play_through": "Reached the 75% milestone.",
+                "median_milestone": "Highest aggregate milestone reached by at least half of starts; not a user-level median.",
+            },
+        }
 
     @staticmethod
     def _top_platform_content(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

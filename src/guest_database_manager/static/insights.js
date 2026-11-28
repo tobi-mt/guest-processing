@@ -215,6 +215,33 @@ function renderDecisionIntelligence(intelligence) {
   target.innerHTML = recommendations.length ? recommendations.slice(0, 4).map((item, index) => `<article class="decision-card ${escapeHtml(item.priority || "normal")}"><header><span>Next move ${index + 1}</span><span>${item.confidence === "high" ? "Well supported" : "Directional"}</span></header><h3>${escapeHtml(item.action)}</h3><p>${escapeHtml(item.rationale)}</p></article>`).join("") : `<div class="insights-empty"><strong>Stay the course</strong><p>No meaningful change is supported by the current audience pattern.</p></div>`;
 }
 
+function renderWebPlayerIntelligence(intelligence = {}) {
+  const target = document.getElementById("web-listening-intelligence");
+  if (!target) return;
+  if (!intelligence.available) {
+    target.innerHTML = empty("GA4 is connected and waiting for consent-approved audio events. No missing value is shown as zero.", "Awaiting website listening evidence");
+    return;
+  }
+  const windows = [7, 28, 90].map((days) => intelligence.windows?.[String(days)] || {days});
+  const latest = windows[1] || {};
+  const rate = (value) => value == null ? "—" : `${percentage(value)}%`;
+  const confidenceClass = (value) => value === "reliable" ? "reliable" : value === "directional" ? "directional" : "provisional";
+  const rankings = (items, emptyMessage) => items?.length ? `<div class="web-listening-ranking">${items.slice(0, 8).map((item, index) => `<article><span>${index + 1}</span><div><strong>${escapeHtml(item.label)}</strong><small>${number(item.plays)} starts · ${rate(item.completion_rate_pct)} complete</small></div></article>`).join("")}</div>` : empty(emptyMessage);
+  const search = intelligence.search_to_listen || {};
+  target.innerHTML = `<div class="web-listening-kpis">
+    <article><span>28-day starts</span><strong>${number(latest.plays)}</strong><small class="evidence-label ${confidenceClass(latest.confidence)}">${escapeHtml(latest.confidence || "awaiting evidence")} · n=${number(latest.sample_size || 0)}</small></article>
+    <article><span>Meaningful-listen rate</span><strong>${rate(latest.meaningful_listen_rate_pct)}</strong><small>Reached 25% of the episode</small></article>
+    <article><span>Play-through rate</span><strong>${rate(latest.play_through_rate_pct)}</strong><small>Reached 75% of the episode</small></article>
+    <article><span>Completion rate</span><strong>${rate(latest.completion_rate_pct)}</strong><small>Completed plays ÷ starts</small></article>
+    <article><span>Median reached milestone</span><strong>${latest.median_reached_milestone_pct == null ? "—" : `${number(latest.median_reached_milestone_pct)}%`}</strong><small>Aggregate threshold estimate</small></article>
+    <article><span>Search-to-listen</span><strong>${rate(search.rate_pct)}</strong><small>${escapeHtml(search.method || "Awaiting organic acquisition evidence")}${search.is_search_console_click_rate ? "" : " · organic-visit proxy, not Search Console clicks"}</small></article>
+  </div><div class="web-listening-trends"><h3>Seven, 28 and 90-day evidence</h3><div>${windows.map((window) => `<article><header><strong>${number(window.days)} days</strong><span class="evidence-label ${confidenceClass(window.confidence)}">${escapeHtml(window.confidence || "awaiting evidence")}</span></header><p><b>${number(window.plays || 0)}</b> starts · ${rate(window.meaningful_listen_rate_pct)} meaningful · ${rate(window.play_through_rate_pct)} through · ${rate(window.completion_rate_pct)} complete</p></article>`).join("")}</div></div><div class="web-listening-grid">
+    <section><h3>Listener acquisition</h3>${intelligence.sources?.length ? `<div class="web-source-list">${intelligence.sources.slice(0, 8).map((item) => `<p><strong>${escapeHtml(item.source_medium)}</strong><span>${number(item.listeners)} listeners</span></p>`).join("")}</div>` : empty("Source/medium appears after GA4 receives consent-approved play events.")}</section>
+    <section><h3>Top episodes</h3>${rankings(intelligence.episodes, "Episode ranking awaits the authenticated first-party player report.")}</section>
+    <section><h3>Top landing pages</h3>${rankings(intelligence.landing_pages, "Landing-page ranking awaits GA4 player events.")}</section>
+  </div><p class="web-listening-note">${escapeHtml(intelligence.definitions?.median_milestone || "")}</p>`;
+}
+
 async function connectorRequest(path, options = {}) {
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 30000);
@@ -486,6 +513,7 @@ function render(payload) {
   ].map(([label,value,detail]) => `<article class="highlight-card"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong><p>${escapeHtml(detail)}</p></article>`).join("");
   renderOverallPerformance(dailyAudio);
   renderPlatformPerformance(global, payload.monthly_trends || {}, payload.listening_apps || [], audio, platformMeasurement);
+  renderWebPlayerIntelligence(payload.web_player_intelligence || {});
   renderDecisionIntelligence(payload.decision_intelligence || {});
   renderPodcastAdvisory(payload.advisory || {});
   const coverage = payload.source_coverage || {}; const publicSources = coverage.public || []; const privateSources = coverage.private || [];

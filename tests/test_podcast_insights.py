@@ -14,6 +14,59 @@ def test_insights_distinguishes_missing_evidence_from_measured_zero(temp_db):
     assert result["summary"]["plays"] is None
     assert result["summary"]["unique_listeners"] is None
     assert result["quality"]["status"] == "no_data"
+    assert result["web_player_intelligence"]["available"] is False
+
+
+def test_web_player_intelligence_calculates_rates_rankings_trends_and_decline_alerts():
+    rows = []
+    for day in range(1, 29):
+        observed = f"2026-11-{day:02d}"
+        plays = 4 if day <= 21 else 1
+        for metric, value in (
+            ("web_player_play_starts", plays),
+            ("web_player_progress_25", max(0, plays - 1)),
+            ("web_player_progress_50", max(0, plays - 2)),
+            ("web_player_progress_75", max(0, plays - 2)),
+            ("web_player_completions", max(0, plays - 3)),
+        ):
+            rows.append({
+                "provider": "website", "metric_name": metric, "metric_value": value,
+                "period_start": observed, "period_end": observed,
+                "source_reference": "ga4-data-api:web-player-daily",
+            })
+    rows.extend([
+        {"metric_name": "web_player_play_starts", "metric_value": 40,
+         "period_start": "2026-11-01", "period_end": "2026-11-28",
+         "platform_content_id": "/listen/", "platform_content_title": "/listen/"},
+        {"metric_name": "web_player_completions", "metric_value": 10,
+         "period_start": "2026-11-01", "period_end": "2026-11-28",
+         "platform_content_id": "/listen/", "platform_content_title": "/listen/"},
+        {"metric_name": "web_player_play_starts", "metric_value": 30,
+         "period_start": "2026-11-01", "period_end": "2026-11-28",
+         "platform_content_id": "site:episode-1", "platform_content_title": "Episode one"},
+        {"metric_name": "web_player_completions", "metric_value": 15,
+         "period_start": "2026-11-01", "period_end": "2026-11-28",
+         "platform_content_id": "site:episode-1", "platform_content_title": "Episode one"},
+        {"metric_name": "web_player_referral_users", "metric_value": 12,
+         "period_start": "2026-11-01", "period_end": "2026-11-28", "traffic_source": "google_organic"},
+        {"metric_name": "organic_reach", "metric_value": 60,
+         "period_start": "2026-11-01", "period_end": "2026-11-28"},
+    ])
+
+    result = PodcastInsights._web_player_intelligence(rows)
+
+    assert result["available"] is True
+    assert result["windows"]["28"]["plays"] == 91
+    assert result["windows"]["28"]["meaningful_listen_rate_pct"] == 69.2
+    assert result["windows"]["28"]["play_through_rate_pct"] == 46.2
+    assert result["windows"]["28"]["completion_rate_pct"] == 23.1
+    assert result["windows"]["28"]["median_reached_milestone_pct"] == 25
+    assert result["windows"]["28"]["confidence"] == "directional"
+    assert result["landing_pages"][0]["label"] == "/listen/"
+    assert result["episodes"][0]["label"] == "Episode one"
+    assert result["search_to_listen"]["rate_pct"] == 20.0
+    assert result["search_to_listen"]["is_search_console_click_rate"] is False
+    assert result["alerts"][0]["title"] == "Website listening declined"
 
 
 def test_insights_never_invents_cross_platform_listener_total(temp_db):
