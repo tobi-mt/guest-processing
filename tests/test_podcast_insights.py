@@ -69,6 +69,27 @@ def test_web_player_intelligence_calculates_rates_rankings_trends_and_decline_al
     assert result["alerts"][0]["title"] == "Website listening declined"
 
 
+def test_web_player_intelligence_exposes_aggregate_evidence_when_daily_rows_are_missing():
+    rows = [
+        {"metric_name": "web_player_play_starts", "metric_value": 26,
+         "period_start": "2026-10-30", "period_end": "2026-11-28"},
+        {"metric_name": "web_player_progress_25", "metric_value": 5,
+         "period_start": "2026-10-30", "period_end": "2026-11-28"},
+        {"metric_name": "web_player_progress_75", "metric_value": 4,
+         "period_start": "2026-10-30", "period_end": "2026-11-28"},
+        {"metric_name": "web_player_completions", "metric_value": 7,
+         "period_start": "2026-10-30", "period_end": "2026-11-28"},
+    ]
+
+    result = PodcastInsights._web_player_intelligence(rows)
+
+    assert result["available"] is True
+    assert result["daily_trends_available"] is False
+    assert result["latest_measured_period"]["plays"] == 26
+    assert result["latest_measured_period"]["completion_rate_pct"] == 26.9
+    assert result["windows"]["28"]["plays"] == 0
+
+
 def test_insights_never_invents_cross_platform_listener_total(temp_db):
     service = GuestWebService(temp_db.db_path)
     service.record_growth_observations({"observations": [

@@ -1233,8 +1233,30 @@ class PodcastAnalyticsConnectors:
             token, property_id, start, end, ["date", "eventName"], ["eventCount"],
             dimension_filter=event_filter,
         )
+        api_rows = list(data.get("rows") or [])
+        # Some GA4 properties return the aggregate event report but silently omit
+        # rows when date and eventName are combined. Retry each event with only the
+        # date dimension so one partial GA response cannot suppress every trend.
+        if not api_rows:
+            for event_name in WEB_PLAYER_EVENTS:
+                fallback = self._ga4_report(
+                    token, property_id, start, end, ["date"], ["eventCount"],
+                    dimension_filter={"filter": {
+                        "fieldName": "eventName",
+                        "stringFilter": {
+                            "matchType": "EXACT", "value": event_name,
+                            "caseSensitive": True,
+                        },
+                    }},
+                )
+                for row in fallback.get("rows") or []:
+                    copied = dict(row)
+                    dimensions = list(copied.get("dimensionValues") or [])
+                    dimensions.append({"value": event_name})
+                    copied["dimensionValues"] = dimensions
+                    api_rows.append(copied)
         observations = []
-        for row in data.get("rows") or []:
+        for row in api_rows:
             dimensions = row.get("dimensionValues") or []
             if len(dimensions) < 2:
                 continue

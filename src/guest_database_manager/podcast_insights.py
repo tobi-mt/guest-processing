@@ -1554,20 +1554,25 @@ class PodcastInsights:
             and row.get("period_start") == row.get("period_end")
         ]
         latest = max((str(row["period_end"]) for row in daily), default="")
+        aggregate = [
+            row for row in rows
+            if row.get("metric_name") in metrics.values()
+            and not str(row.get("platform_content_id") or "")
+            and row.get("period_start") != row.get("period_end")
+        ]
+        aggregate_end = max((str(row.get("period_end") or "") for row in aggregate), default="")
+        aggregate = [row for row in aggregate if str(row.get("period_end") or "") == aggregate_end]
 
-        def totals(days: int) -> dict[str, Any]:
-            if not latest:
-                selected: list[dict[str, Any]] = []
-            else:
-                cutoff = (datetime.fromisoformat(latest).date() - timedelta(days=days - 1)).isoformat()
-                selected = [row for row in daily if cutoff <= str(row["period_end"]) <= latest]
+        def summarize(selected: list[dict[str, Any]]) -> dict[str, Any]:
             values = {
                 key: int(round(sum(float(row.get("metric_value") or 0) for row in selected
                                    if row.get("metric_name") == metric)))
                 for key, metric in metrics.items()
             }
             plays = values["plays"]
-            rate = lambda value: round(value * 100 / plays, 1) if plays else None
+
+            def rate(value: int) -> float | None:
+                return round(value * 100 / plays, 1) if plays else None
             median = 0
             if plays:
                 for milestone, value in (
@@ -1582,12 +1587,20 @@ class PodcastInsights:
                 else "directional" if plays < 100 else "reliable"
             )
             return {
-                "days": days, **values, "play_through_rate_pct": rate(values["progress_75"]),
+                **values, "play_through_rate_pct": rate(values["progress_75"]),
                 "completion_rate_pct": rate(values["completions"]),
                 "meaningful_listen_rate_pct": rate(values["progress_25"]),
                 "median_reached_milestone_pct": median if plays else None,
                 "sample_size": plays, "confidence": confidence,
             }
+
+        def totals(days: int) -> dict[str, Any]:
+            if not latest:
+                selected: list[dict[str, Any]] = []
+            else:
+                cutoff = (datetime.fromisoformat(latest).date() - timedelta(days=days - 1)).isoformat()
+                selected = [row for row in daily if cutoff <= str(row["period_end"]) <= latest]
+            return {"days": days, **summarize(selected)}
 
         windows = {str(days): totals(days) for days in (7, 28, 90)}
 
@@ -1656,7 +1669,14 @@ class PodcastInsights:
                     })
 
         return {
-            "available": bool(daily), "latest_date": latest or None, "windows": windows,
+            "available": bool(daily or aggregate or episodes or pages),
+            "daily_trends_available": bool(daily),
+            "latest_date": latest or aggregate_end or None, "windows": windows,
+            "latest_measured_period": ({
+                "period_start": min((str(row.get("period_start") or "") for row in aggregate), default=None),
+                "period_end": aggregate_end or None,
+                **summarize(aggregate),
+            } if aggregate else None),
             "sources": sources[:20], "episodes": episodes, "landing_pages": pages,
             "search_to_listen": search_conversion, "alerts": alerts,
             "definitions": {

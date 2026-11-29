@@ -651,6 +651,28 @@ def test_ga4_web_player_daily_normalizes_dates_and_rejects_malformed_rows(temp_d
     assert all(row["source_reference"] == "ga4-data-api:web-player-daily" for row in observations)
 
 
+def test_ga4_web_player_daily_retries_each_event_when_combined_report_is_empty(temp_db, monkeypatch):
+    connectors = PodcastAnalyticsConnectors(temp_db.db_path)
+
+    def report(_token, _property_id, _start, _end, dimensions, _metrics, **kwargs):
+        if dimensions == ["date", "eventName"]:
+            return {"rows": []}
+        event_name = kwargs["dimension_filter"]["filter"]["stringFilter"]["value"]
+        return {"rows": [{
+            "dimensionValues": [{"value": "20261128"}],
+            "metricValues": [{"value": "3" if event_name == "audio_play" else "0"}],
+        }]}
+
+    monkeypatch.setattr(connectors, "_ga4_report", report)
+    observations = connectors._ga4_web_player_daily(
+        "token", "123", date(2026, 9, 1), date(2026, 11, 28)
+    )
+
+    play = next(row for row in observations if row["metric_name"] == "web_player_play_starts")
+    assert play["period_end"] == "2026-11-28"
+    assert play["metric_value"] == 3.0
+
+
 def test_partial_collector_run_is_degraded_not_failed(temp_db, monkeypatch):
     token = "collector-token-with-at-least-thirty-two-characters"
     monkeypatch.setenv(COLLECTOR_TOKEN_ENV, token)
