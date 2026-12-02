@@ -2255,6 +2255,21 @@ scheduleModal?.addEventListener("close", () => {
 });
 
 function deriveEpisodeNextAction(episode) {
+  const canonical = episode.workflow?.next_action;
+  if (canonical?.key) {
+    const actionMap = {
+      review_release_followup: ["form", "Review episode", "complete"],
+      resolve_blockers: ["form", "Fix readiness", "urgent"],
+      mark_released: ["release", "Mark released", "high"],
+      verify_release: ["form", "Review plan", "normal"],
+      schedule_release: ["schedule", "Schedule episode", "high"],
+      complete_assets: ["form", "Update assets", "high"],
+      advance_production: ["edit", "Quick edit", "normal"],
+      complete_setup: ["form", "Open full editor", "normal"],
+    };
+    const [action, button, tone] = actionMap[canonical.key] || ["form", "Review episode", "normal"];
+    return { label: canonical.label, reason: canonical.reason, action, button, tone };
+  }
   const releaseStatus = normalizeText(episode.release_status);
   const productionStatus = normalizeText(episode.production_status);
   const promotionStatus = normalizeText(episode.promotion_status);

@@ -1,6 +1,7 @@
 const interviewForm = document.getElementById("interview-form");
 const interviewSubmitButton = document.getElementById("interview-submit-button");
 const interviewResetButton = document.getElementById("interview-reset-button");
+const interviewCreateTool = document.getElementById("interview-create-tool");
 const interviewMessage = document.getElementById("interview-message");
 const reminderMessage = document.getElementById("reminder-message");
 const reminderList = document.getElementById("reminder-list");
@@ -696,6 +697,7 @@ function populateInterviewYearOptions(interviews) {
 function resetInterviewForm() {
   interviewForm.reset();
   interviewForm.elements.id.value = "";
+  interviewForm.elements.guest_id.value = "";
   interviewForm.elements.timezone.value = "Europe/Berlin";
   interviewForm.elements.guest_timezone.value = "";
   interviewForm.elements.status.value = "scheduled";
@@ -708,6 +710,7 @@ function resetInterviewForm() {
 
 function loadInterviewIntoForm(interview) {
   interviewForm.elements.id.value = interview.id || "";
+  interviewForm.elements.guest_id.value = interview.guest_id || "";
   interviewForm.elements.row_version.value = interview.row_version || "";
   interviewForm.elements.guest_name.value = interview.guest_name || "";
   interviewForm.elements.guest_email.value = interview.guest_email || "";
@@ -996,14 +999,17 @@ function renderInterviews(interviews, totalCount) {
     const card = document.createElement("article");
     card.className = "operations-card";
     const riskReasons = bookingRiskReasons.get(Number(interview.id)) || [];
-    const planningButtonLabel = interview.planning_episode_id ? "Update Planning Episode" : "Move To Planning";
-    const primaryAction = normalizeText(interview.status) === "completed"
-      ? "move-to-planning"
-      : normalizeText(interview.confirmation_status) !== "confirmed"
+    const workflowAction = interview.workflow?.next_action || {};
+    const planningButtonLabel = workflowAction.key === "complete_and_plan"
+      ? "Complete & Create Episode"
+      : interview.planning_episode_id ? "Continue In Planning" : "Create Episode Plan";
+    const primaryAction = workflowAction.key === "open_planning"
+      ? "open-planning"
+      : workflowAction.key === "complete_and_plan"
+        ? "move-to-planning"
+      : workflowAction.key === "confirm_booking"
         ? "mark-confirmed"
-        : normalizeText(interview.reminder_status) !== "sent"
-          ? "send-reminder"
-          : "none";
+        : "none";
     const calendarButton = interview.calendar_event_id
       ? `<button type="button" class="secondary-button" data-calendar-action="push">Update Google Calendar Event</button>`
       : "";
@@ -1068,15 +1074,23 @@ function renderInterviews(interviews, totalCount) {
         <a class="context-link" href="${buildScopedLink("/dashboard", interview.guest_name || interview.guest_email)}">View Guest</a>
         <a class="context-link" href="${buildScopedLink("/planning", interview.guest_name || interview.guest_email)}">View Planning</a>
       </div>
+      <div class="episode-next-action ${primaryAction === "none" ? "normal" : "high"}">
+        <div>
+          <span class="insight-label">Next action</span>
+          <h4>${escapeHtml(workflowAction.label || "Review interview")}</h4>
+          <p>${escapeHtml(workflowAction.reason || "Review the booking details and choose the next approved action.")}</p>
+        </div>
+        ${primaryAction === "open-planning" ? `<a class="primary-button" href="${escapeHtml(workflowAction.href || buildScopedLink("/planning", interview.guest_name || interview.guest_email))}">Continue In Planning</a>` : primaryAction === "move-to-planning" ? `<button type="button" class="primary-button" data-interview-primary-action="move-to-planning">${escapeHtml(planningButtonLabel)}</button>` : primaryAction === "mark-confirmed" ? `<button type="button" class="primary-button" data-interview-primary-action="mark-confirmed">Mark Confirmed</button>` : `<button type="button" class="primary-button" data-interview-primary-action="prepare">Prepare Interview</button>`}
+      </div>
       <div class="operations-actions">
         <div class="action-group">
           <span class="action-group-label">Core Actions</span>
           <button type="button" class="secondary-button" data-interview-action="edit">${activeInterviewEditorId === interview.id ? "Hide Quick Edit" : "Quick Edit"}</button>
           <button type="button" class="ghost-button" data-interview-action="form">Open In Form</button>
           <button type="button" class="ghost-button" data-interview-action="activity">Activity</button>
-          <button type="button" class="${primaryAction === "move-to-planning" ? "primary-button" : "ghost-button"}" data-interview-action="move-to-planning">${planningButtonLabel}</button>
-          <button type="button" class="${primaryAction === "mark-confirmed" ? "primary-button" : "ghost-button"}" data-interview-action="mark-confirmed">Mark Confirmed</button>
-          <button type="button" class="ghost-button" data-interview-action="mark-pending">Mark Pending</button>
+          <button type="button" class="ghost-button hidden" data-interview-action="move-to-planning">${planningButtonLabel}</button>
+          <button type="button" class="ghost-button ${primaryAction === "mark-confirmed" || normalizeText(interview.confirmation_status) === "confirmed" ? "hidden" : ""}" data-interview-action="mark-confirmed">Mark Confirmed</button>
+          <button type="button" class="ghost-button ${normalizeText(interview.confirmation_status) === "confirmed" ? "" : "hidden"}" data-interview-action="mark-pending">Mark Pending</button>
         </div>
         <div class="action-group interview-preparation-actions">
           <span class="action-group-label">Interview Preparation</span>
@@ -1132,6 +1146,7 @@ function renderInterviews(interviews, totalCount) {
     const editorNode = card.querySelector("[data-interview-editor]");
     const reminderPreviewNode = card.querySelector("[data-interview-reminder-preview]");
     const actionFeedbackNode = card.querySelector(".card-action-feedback");
+    const primaryWorkflowButton = card.querySelector("[data-interview-primary-action]");
     let bookingTemplatePreview = null;
     let reminderTemplatePreview = null;
     let cancellationTemplatePreview = null;
@@ -1237,7 +1252,7 @@ function renderInterviews(interviews, totalCount) {
       try {
         const episode = await fetchJSON(`/api/interviews/${interview.id}/move-to-planning`, {
           method: "POST",
-          body: JSON.stringify({}),
+          body: JSON.stringify({ complete_interview: workflowAction.key === "complete_and_plan" }),
         });
         const successText = interview.planning_episode_id
           ? `Updated the planning episode for ${guestLabel}.`
@@ -1256,6 +1271,14 @@ function renderInterviews(interviews, totalCount) {
         moveToPlanningButton.disabled = false;
         moveToPlanningButton.textContent = planningButtonLabel;
       }
+    });
+
+    primaryWorkflowButton?.addEventListener("click", () => {
+      const action = primaryWorkflowButton.dataset.interviewPrimaryAction;
+      if (action === "move-to-planning") moveToPlanningButton.click();
+      else if (action === "mark-confirmed") markConfirmedButton.click();
+      else if (aiQuestionsButton) aiQuestionsButton.click();
+      else window.location.assign(buildScopedLink("/dashboard", interview.guest_name || interview.guest_email));
     });
 
     if (activeInterviewEditorId === interview.id) {
@@ -2132,6 +2155,7 @@ function applyUrlState() {
   const query = params.get("q");
   const preset = params.get("preset");
   const tab = params.get("tab");
+  const createNew = params.get("new") === "1";
 
   if (query) {
     interviewSearchInput.value = query;
@@ -2142,6 +2166,19 @@ function applyUrlState() {
   }
   if (tab && operationsTabButtons.some((button) => button.dataset.operationsTab === tab)) {
     activeOperationsTab = tab;
+  }
+  if (createNew) {
+    interviewForm.elements.guest_id.value = params.get("guest_id") || "";
+    interviewForm.elements.guest_name.value = params.get("guest_name") || "";
+    interviewForm.elements.guest_email.value = params.get("guest_email") || "";
+    const guestName = interviewForm.elements.guest_name.value.trim();
+    interviewForm.elements.title.value = guestName ? `A soulful conversation with ${guestName}` : "";
+    interviewTitleWasEdited = false;
+    if (interviewCreateTool) interviewCreateTool.open = true;
+    window.requestAnimationFrame(() => {
+      interviewForm.elements.scheduled_for.focus({ preventScroll: true });
+      interviewCreateTool?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
   }
   setOperationsTab(activeOperationsTab);
 }

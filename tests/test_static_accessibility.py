@@ -228,7 +228,7 @@ def test_weekly_confirmations_uses_one_empty_state_message() -> None:
     javascript = (STATIC_ROOT / "operations.js").read_text(encoding="utf-8")
 
     assert javascript.count("No reminder emails are due for this week.") == 1
-    assert "operations.js?v=20261119.1" in html
+    assert "operations.js?v=20261202.4" in html
 
 
 def test_ai_email_tailoring_exposes_working_success_and_failure_feedback() -> None:
@@ -267,6 +267,27 @@ def test_routine_creation_forms_hide_optional_fields_and_offer_safe_defaults() -
     assert 'data-episode-section="context"' in planning
     assert "episodeTitleInput.dataset.autofilled" in planning_js
     assert "episodeForm.elements.id.value" in planning_js
+
+
+def test_core_workflow_carries_guest_context_into_one_recommended_next_step() -> None:
+    dashboard = (STATIC_ROOT / "index.html").read_text(encoding="utf-8")
+    dashboard_js = (STATIC_ROOT / "app.js").read_text(encoding="utf-8")
+    operations = (STATIC_ROOT / "operations.html").read_text(encoding="utf-8")
+    operations_js = (STATIC_ROOT / "operations.js").read_text(encoding="utf-8")
+    workflow = (STATIC_ROOT.parent / "workflow.py").read_text(encoding="utf-8")
+
+    assert 'id="manual-guest-entry"' in dashboard
+    assert 'class="guest-next-action"' in dashboard
+    assert "function renderGuestNextAction(guest)" in dashboard_js
+    assert "guest.workflow?.next_action" in dashboard_js
+    assert '"guest_id": guest_id' in workflow
+    assert '"schedule_interview", "Schedule the interview"' in workflow
+    assert 'id="interview-create-tool"' in operations
+    assert "Name, email, and time are enough" in operations
+    assert 'const createNew = params.get("new") === "1";' in operations_js
+    assert 'interviewForm.elements.guest_name.value = params.get("guest_name")' in operations_js
+    assert "interviewCreateTool.open = true" in operations_js
+    assert "interviewForm.elements.scheduled_for.focus" in operations_js
 
 
 def test_guest_waiting_state_has_a_separate_dashboard_bucket() -> None:
@@ -548,7 +569,7 @@ def test_authenticated_workspaces_share_search_personal_view_and_mobile_navigati
         html = (STATIC_ROOT / name).read_text(encoding="utf-8")
         assert 'workspace-shell.js?v=20261120.2' in html
         assert 'brand-system.css?v=20261018.1' in html
-        assert 'styles.css?v=20261120.2' in html
+        assert 'styles.css?v=20261202.1' in html
     assert 'id="workspace-command-dialog"' in shell
     assert "/api/search?q=" in shell
     assert "/api/personal-briefing?window=" in shell
@@ -659,7 +680,7 @@ def test_learning_console_exposes_shadow_progress_and_safe_automation() -> None:
     html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
     javascript = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
     assert 'id="learning-shadow-cycle"' in html
-    assert "planning.js?v=20261120.1" in html
+    assert "planning.js?v=20261202.2" in html
     assert "operations.css?v=20261120.2" in html
     assert '"/api/recommendation-learning/shadow-cycle"' in javascript
     assert "credible target" in javascript

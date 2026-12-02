@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Mirror Talk Guest Dashboard</title>
     <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1" />
-    <link rel="stylesheet" href="/static/styles.css?v=20261120.2" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261202.1" />
   </head>
   <body>
     <div class="page-shell">
@@ -152,9 +152,13 @@
             </div>
           </details>
 
+          <details id="manual-guest-entry" class="operations-tool">
+            <summary>Add a guest manually</summary>
+            <div class="operations-tool-body">
           <div class="section-heading">
             <p class="eyebrow">Manual Entry</p>
             <h2>Add Guest Directly</h2>
+            <p class="hero-copy">Use this for an off-platform guest. Website applications already appear in the review queue automatically.</p>
           </div>
 
           <form id="guest-form" class="guest-form">
@@ -240,6 +244,8 @@
           </form>
 
           <p id="form-message" class="message" aria-live="polite"></p>
+            </div>
+          </details>
         </section>
 
         <section class="panel list-panel">
@@ -313,6 +319,7 @@
         <div class="guest-ai-summary"></div>
         <div class="guest-copilot-summary"></div>
         <div class="guest-production-timeline"></div>
+        <div class="guest-next-action"></div>
         <div class="guest-planning-summary"></div>
         <div class="guest-promotion-summary"></div>
         <details class="guest-card-details">
@@ -377,7 +384,7 @@
     <script src="/static/performance-utils.js?v=20261121.1"></script>
     <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
     <script
-      src="/static/app.js?v=20261119.1"
+      src="/static/app.js?v=20261202.2"
       defer
       onload="(function(){var i=new Image();i.src='/api/client-beacon/dashboard_inline_appjs_tag_loaded?t='+Date.now();})();"
       onerror="(function(){var i=new Image();i.src='/api/client-beacon/dashboard_inline_appjs_tag_error?t='+Date.now();})();"

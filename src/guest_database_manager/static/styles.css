@@ -1111,6 +1111,44 @@ button:disabled {
   margin-top: 12px;
 }
 
+.guest-next-action-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid rgba(196, 61, 0, 0.22);
+  border-radius: 18px;
+  background: linear-gradient(145deg, rgba(196, 61, 0, 0.1), var(--color-surface-raised));
+}
+
+.guest-next-action-card strong,
+.guest-next-action-card span {
+  display: block;
+}
+
+.guest-next-action-card span {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.guest-next-action-card .primary-button {
+  min-height: 44px;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .guest-next-action-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .guest-next-action-card .primary-button {
+    width: 100%;
+  }
+}
+
 .guest-ai-card {
   padding: 14px 16px;
   border-radius: 18px;

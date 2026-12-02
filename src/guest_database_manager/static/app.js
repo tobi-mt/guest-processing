@@ -774,6 +774,17 @@ function renderGuestProductionTimeline(guest) {
   return `<section class="guest-production-flow" aria-label="Production timeline"><div><strong>Production timeline</strong><span>Next: ${escapeHtml(next)}</span></div><ol>${stages.map(([label, complete]) => `<li class="${complete ? "complete" : ""}"><span></span>${escapeHtml(label)}</li>`).join("")}</ol></section>`;
 }
 
+function renderGuestNextAction(guest) {
+  const action = guest.workflow?.next_action || {};
+  const localReview = ["review_application", "review_information", "review_history"].includes(action.key);
+  const label = action.label || "Review application";
+  const reason = action.reason || "Review the evidence, then make the human decision.";
+  const control = localReview
+    ? `<button class="primary-button" type="button" data-open-guest-review>${escapeHtml(label)}</button>`
+    : `<a class="primary-button" href="${escapeHtml(action.href || buildGuestScopedLink("/dashboard", guest))}">${escapeHtml(label)}</a>`;
+  return `<section class="guest-next-action-card"><div><strong>Next step</strong><span>${escapeHtml(reason)}</span></div>${control}</section>`;
+}
+
 function buildGuestResearchSearchUrl(guest) {
   const parts = [];
   const name = String(guest.full_name || "").trim();
@@ -1246,6 +1257,7 @@ function renderGuests(payload) {
     const copilotSummaryNode = node.querySelector(".guest-copilot-summary");
     const planningSummaryNode = node.querySelector(".guest-planning-summary");
     const productionTimelineNode = node.querySelector(".guest-production-timeline");
+    const nextActionNode = node.querySelector(".guest-next-action");
     const promotionSummaryNode = node.querySelector(".guest-promotion-summary");
     const guestCardDetails = node.querySelector(".guest-card-details");
 
@@ -1268,7 +1280,14 @@ function renderGuests(payload) {
     copilotSummaryNode.innerHTML = renderGuestCopilotSummary(guest);
     planningSummaryNode.innerHTML = renderGuestPlanningSummary(guest);
     productionTimelineNode.innerHTML = renderGuestProductionTimeline(guest);
+    nextActionNode.innerHTML = renderGuestNextAction(guest);
     promotionSummaryNode.innerHTML = renderPromotionProfile(guest);
+
+    nextActionNode.querySelector("[data-open-guest-review]")?.addEventListener("click", () => {
+      guestCardDetails.open = true;
+      guestCardDetails.querySelector("summary")?.focus({ preventScroll: true });
+      guestCardDetails.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
 
     statusPill.textContent = guestStatusLabel(guest);
     statusPill.classList.add(normalizeText(guestStatusLabel(guest)).replaceAll(" ", "_"));

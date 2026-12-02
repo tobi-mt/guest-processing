@@ -3545,10 +3545,13 @@ def test_web_service_can_move_completed_interview_into_planning(temp_db):
             "guest_email": "jordan@example.com",
             "title": "Jordan Rivers and Tobi Ojekunle",
             "scheduled_for": "2026-04-08T17:00",
+            "owner": "producer",
         }
     )
 
-    created_episode = service.create_episode_from_interview(interview["id"])
+    created_episode = service.create_episode_from_interview(
+        interview["id"], complete_interview=True
+    )
 
     assert created_episode["interview_id"] == interview["id"]
     assert created_episode["guest_name"] == "Jordan Rivers"
@@ -3558,6 +3561,8 @@ def test_web_service_can_move_completed_interview_into_planning(temp_db):
     assert created_episode["promotion_status"] == "needs_assets"
     assert created_episode["interview_date"] == "2026-04-08"
     assert created_episode["recording_date"] == "2026-04-08"
+    assert created_episode["owner"] == "producer"
+    assert service.database.get_interview_by_id(interview["id"])["status"] == "completed"
 
     refreshed_episode = service.create_episode_from_interview(interview["id"])
 
@@ -3567,6 +3572,39 @@ def test_web_service_can_move_completed_interview_into_planning(temp_db):
     assert refreshed_episode["id"] == created_episode["id"]
     assert len(planning["episodes"]) == 1
     assert operations["interviews"][0]["planning_episode_id"] == created_episode["id"]
+    assert operations["interviews"][0]["workflow"]["next_action"]["key"] == "open_planning"
+
+
+def test_interview_creation_autofills_derived_fields_on_the_server(temp_db):
+    """Browser omissions must not produce incomplete workflow records."""
+    service = GuestWebService(temp_db.db_path)
+    guest = service.create_guest(
+        {
+            "full_name": "Amina Hart",
+            "email": "amina@example.com",
+        }
+    )
+    guest = service.update_guest(
+        guest["id"],
+        {
+            "row_version": guest["row_version"],
+            "owner": "producer",
+            "booking_override": {"timezone": "America/Toronto"},
+        },
+    )
+
+    interview = service.create_interview(
+        {
+            "guest_id": guest["id"],
+            "guest_name": "Amina Hart",
+            "scheduled_for": "2026-12-10T17:00:00+00:00",
+        }
+    )
+
+    assert interview["guest_email"] == "amina@example.com"
+    assert interview["title"] == "A soulful conversation with Amina Hart"
+    assert interview["owner"] == "producer"
+    assert interview["guest_timezone"] == "America/Toronto"
 
 
 def test_web_service_can_move_dashboard_guest_into_planning_without_interview(temp_db):

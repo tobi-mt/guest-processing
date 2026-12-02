@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Mirror Talk Podcast Operations</title>
     <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1" />
-    <link rel="stylesheet" href="/static/styles.css?v=20261120.2" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261202.1" />
     <link rel="stylesheet" href="/static/operations.css?v=20261120.2" />
   </head>
   <body>
@@ -91,11 +91,12 @@
               </p>
             </div>
 
-            <details class="operations-tool">
+            <details id="interview-create-tool" class="operations-tool">
               <summary>New interview</summary>
             <form id="interview-form" class="guest-form">
               <input name="id" type="hidden" />
               <input name="row_version" type="hidden" />
+              <input name="guest_id" type="hidden" />
               <label>
                 Guest Name
                 <input name="guest_name" type="text" required />
@@ -104,14 +105,18 @@
                 Guest Email
                 <input name="guest_email" type="email" />
               </label>
+              <label>
+                Scheduled For
+                <input name="scheduled_for" type="datetime-local" required />
+              </label>
+              <p class="smart-form-note full-width">Name, email, and time are enough. The title and workflow defaults are filled automatically.</p>
+              <details class="planning-advanced full-width smart-form-details">
+                <summary>Assignment, links, and status <span>Optional</span></summary>
+                <div class="planning-advanced-grid">
               <label class="full-width">
                 Title
                 <input name="title" type="text" placeholder="Filled from the guest name" />
                 <small class="field-hint">Suggested automatically; edit it whenever the conversation has a clearer theme.</small>
-              </label>
-              <label>
-                Scheduled For
-                <input name="scheduled_for" type="datetime-local" required />
               </label>
               <label>
                 Calendar timezone
@@ -121,11 +126,8 @@
               <label>
                 Guest email timezone
                 <input name="guest_timezone" type="text" placeholder="e.g. America/Toronto" />
-                <small class="field-hint">Used to display dates and times in guest emails. Personal booking links fill this automatically.</small>
+                <small class="field-hint">Personal booking links fill this automatically.</small>
               </label>
-              <details class="planning-advanced full-width smart-form-details">
-                <summary>Assignment, links, and status <span>Optional</span></summary>
-                <div class="planning-advanced-grid">
               <label>
                 Owner
                 <input name="owner" type="text" list="operations-team-members" placeholder="Assign a configured team member" />
@@ -331,6 +333,6 @@
 
     <script src="/static/performance-utils.js?v=20261121.1"></script>
     <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
-    <script src="/static/operations.js?v=20261119.1" defer></script>
+    <script src="/static/operations.js?v=20261202.4" defer></script>
   </body>
 </html>

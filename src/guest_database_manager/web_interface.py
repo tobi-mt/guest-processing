@@ -97,6 +97,11 @@ from guest_database_manager.recommendation_learning import (
 )
 from guest_database_manager.rss_release_reconciliation import RSSReconciliationError, RSSReleaseReconciler
 from guest_database_manager.workspace_intelligence import build_personal_briefing, search_workspace
+from guest_database_manager.workflow import (
+    build_episode_workflow,
+    build_guest_workflow,
+    build_interview_workflow,
+)
 
 # Import new AI assistant features
 try:
@@ -2063,6 +2068,14 @@ class GuestWebService:
                 guest["promotion_profile"] = self._build_guest_promotion_profile(guest)
             guest["planning_summary"] = self._build_guest_planning_summary(guest, episodes)
             guest["workflow_context"] = self._build_guest_workflow_context(guest, interviews, episodes)
+            guest_interviews = [item for item in interviews if self._interview_belongs_to_guest(item, guest)]
+            guest_episodes = [item for item in episodes if self._episode_belongs_to_guest(item, guest)]
+            guest["workflow"] = build_guest_workflow(
+                guest,
+                guest.get("application_summary"),
+                guest_interviews,
+                guest_episodes,
+            )
             guest["dashboard_processed"] = bool(guest["workflow_context"].get("dashboard_processed"))
             guest["dashboard_status"] = guest["workflow_context"].get("dashboard_status") or (
                 "processed" if guest.get("is_processed") else "unprocessed"
@@ -2112,10 +2125,17 @@ class GuestWebService:
             return cached
         episodes = [self._normalize_episode_record(episode) for episode in self.database.list_episodes()]
         raw_interviews = self.database.list_interviews()
-        interviews = [
-            self._serialize_interview_reminder(interview)
-            for interview in self._sort_interviews_by_upcoming_priority(raw_interviews)
-        ]
+        episodes_by_interview = {
+            int(episode["interview_id"]): episode
+            for episode in episodes
+            if str(episode.get("interview_id") or "").isdigit()
+        }
+        interviews = []
+        for interview in self._sort_interviews_by_upcoming_priority(raw_interviews):
+            serialized = self._serialize_interview_reminder(interview)
+            linked_episode = episodes_by_interview.get(int(interview.get("id") or 0))
+            serialized["workflow"] = build_interview_workflow(serialized, linked_episode)
+            interviews.append(serialized)
         reminder_candidates = [self._serialize_interview_reminder(candidate) for candidate in self.get_due_weekly_reminders()]
         outbox_health = self.database.get_email_outbox_health()
         preflight_failures = self.database.list_booking_confirmation_preflight_failures()
@@ -2224,6 +2244,7 @@ class GuestWebService:
             enriched["guest_research"] = self._match_guest_research_with_indexes(enriched, guest_indexes)
             enriched["promotion_readiness"] = build_promotion_readiness(enriched)
             enriched["copy_assist"] = build_episode_copy_assist(enriched)
+            enriched["workflow"] = build_episode_workflow(enriched)
             heads_up = release_heads_up_outbox.get(f"episode:{episode.get('id')}") or {}
             heads_up_matches_release = bool(
                 heads_up
@@ -3702,7 +3723,7 @@ class GuestWebService:
             if not value:
                 return ""
             value = re.sub(
-                r"^(?:soulful conversation|mirror talk|conversation|interview)\s+with\s+",
+                r"^(?:a\s+)?(?:soulful conversation|mirror talk|conversation|interview)\s+with\s+",
                 "",
                 value,
                 flags=re.IGNORECASE,
@@ -4588,6 +4609,21 @@ class GuestWebService:
             interview_data["guest_id"] = linked_guest.get("id")
             if not interview_data["guest_email"]:
                 interview_data["guest_email"] = _normalize_text(linked_guest.get("email"))
+            if not interview_data["owner"]:
+                interview_data["owner"] = _normalize_text(linked_guest.get("owner"))
+            if not interview_data["guest_timezone"]:
+                try:
+                    booking_override = json.loads(_normalize_text(linked_guest.get("booking_override")) or "{}")
+                except (TypeError, ValueError):
+                    booking_override = {}
+                if isinstance(booking_override, dict) and booking_override.get("timezone"):
+                    interview_data["guest_timezone"] = self._resolve_booking_timezone_name(
+                        _normalize_text(booking_override.get("timezone"))
+                    )
+        if not interview_data["title"]:
+            interview_data["title"] = f"A soulful conversation with {interview_data['guest_name']}"
+        interview_data["actor"] = interview_data["actor"] or "operator"
+        interview_data["source"] = interview_data["source"] or "operations"
 
         try:
             interview_id, _ = self.database.upsert_interview(interview_data)
@@ -5520,9 +5556,9 @@ class GuestWebService:
         episode_data = {
             "id": payload.get("id"),
             "row_version": payload.get("row_version"),
-            "actor": "operator",
-            "source": "planning",
-            "reason": _normalize_text(payload.get("schedule_override_reason")),
+            "actor": _normalize_text(payload.get("actor")) or "operator",
+            "source": _normalize_text(payload.get("source")) or "planning",
+            "reason": _normalize_text(payload.get("schedule_override_reason")) or _normalize_text(payload.get("reason")),
             "correlation_id": _normalize_text(payload.get("correlation_id")),
             "guest_id": int(payload["guest_id"]) if str(payload.get("guest_id") or "").isdigit() else None,
             "interview_id": int(payload["interview_id"]) if str(payload.get("interview_id") or "").isdigit() else None,
@@ -5736,7 +5772,12 @@ class GuestWebService:
             self.database.update_episode_sequence_numbers(updates)
             self._invalidate_payload_cache("operations", "planning", "planning_ai_copilot")
 
-    def create_episode_from_interview(self, interview_id: int) -> Dict[str, Any]:
+    def create_episode_from_interview(
+        self,
+        interview_id: int,
+        *,
+        complete_interview: bool = False,
+    ) -> Dict[str, Any]:
         """Create or refresh a planning episode from a completed interview."""
         interview = self.database.get_interview_by_id(interview_id)
         if not interview:
@@ -5805,11 +5846,30 @@ class GuestWebService:
             "secondary_pillar": _normalize_text((linked_episode or {}).get("secondary_pillar")),
             "governance_version": _normalize_text((linked_episode or {}).get("governance_version")) or POLICY_VERSION,
             "governance_exception_reason": _normalize_text((linked_episode or {}).get("governance_exception_reason")),
+            "owner": _normalize_text((linked_episode or {}).get("owner")) or _normalize_text(interview.get("owner")),
+            "editorial_disposition": _normalize_text((linked_episode or {}).get("editorial_disposition")) or "active",
+            "row_version": (linked_episode or {}).get("row_version"),
+            "actor": "operator",
+            "source": "operations_handoff",
+            "reason": "Interview completed and handed to episode planning" if complete_interview else "Interview handed to episode planning",
+            "correlation_id": f"interview:{interview_id}:planning-handoff",
         }
 
         episode = self.create_episode(episode_payload)
         if not episode:
             raise WebInterfaceError("Planning episode could not be created.")
+        if complete_interview and _normalize_text(interview.get("status")).lower() == "scheduled":
+            self.update_interview(
+                interview_id,
+                {
+                    "row_version": interview.get("row_version"),
+                    "status": "completed",
+                    "actor": "operator",
+                    "source": "operations_handoff",
+                    "reason": "Interview completed and handed to episode planning",
+                    "correlation_id": f"interview:{interview_id}:planning-handoff",
+                },
+            )
         normalized_episode = self._normalize_episode_record(episode)
         normalized_episode["handoff_ready_for_planning"] = True
         return normalized_episode
@@ -10225,8 +10285,12 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid interview id"})
                     return
 
+                payload = self._read_json_payload()
                 try:
-                    episode = self.service.create_episode_from_interview(interview_id)
+                    episode = self.service.create_episode_from_interview(
+                        interview_id,
+                        complete_interview=bool(payload.get("complete_interview")),
+                    )
                 except WebInterfaceError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
