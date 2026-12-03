@@ -150,7 +150,7 @@ const workspaceActionQueue = document.getElementById("workspace-action-queue");
 const dashboardTeamMembers = document.getElementById("dashboard-team-members");
 let activeEmailComposer = null;
 let activeGuestEditor = null;
-let activeGuestPreset = "needs_review";
+let activeGuestPreset = "all";
 let activeGuestActionFeedback = null;
 let visibleGuestCount = GUEST_PAGE_SIZE;
 let payloadHasFullEnrichment = false;
@@ -418,7 +418,7 @@ function guestMatchesPreset(guest, preset) {
   const applicationStatus = normalizeText(guest.application_summary?.status).toLowerCase();
   if (preset === "all") return true;
   if (preset === "needs_review") {
-    return !Boolean(guest.dashboard_processed ?? guest.is_processed) && applicationStatus !== "needs_information";
+    return guest.workflow?.stage === "review" && applicationStatus !== "needs_information";
   }
   if (preset === "waiting_on_guest") return applicationStatus === "needs_information";
   if (preset === "ai_strong_fit") return support.suggested_decision === "approve";

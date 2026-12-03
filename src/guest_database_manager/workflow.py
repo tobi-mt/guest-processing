@@ -186,15 +186,24 @@ def build_interview_workflow(
     status = _state(interview.get("status"))
     confirmation = _state(interview.get("confirmation_status"))
     scheduled_for = _parse_datetime(interview.get("scheduled_for"))
-    if episode:
+    # Cancellation is terminal for the interview even when inconsistent legacy
+    # data still links an episode. Recovery must be explicit; a stale link must
+    # never turn a cancelled booking into active preparation or production work.
+    if status == "cancelled":
+        action = _action(
+            "reschedule_booking",
+            "Reschedule or reopen booking",
+            "Choose a new time and explicitly return the cancelled booking to the scheduled state.",
+            "",
+            domain="interview",
+        )
+        stage = "closed"
+    elif episode:
         action = _action("open_planning", "Continue in Planning", "The production record already exists.", f"/planning?episode_id={episode.get('id')}", domain="episode")
         stage = "production"
     elif status == "completed" or (scheduled_for and scheduled_for < now and status == "scheduled"):
         action = _action("complete_and_plan", "Complete & create episode", "Carry the booking details into production without retyping them.", "", domain="interview")
         stage = "interview_completed"
-    elif status == "cancelled":
-        action = _action("review_cancelled", "Review cancelled booking", "This booking is closed unless it is explicitly rescheduled.", "", domain="interview")
-        stage = "closed"
     elif confirmation != "confirmed":
         action = _action("confirm_booking", "Mark confirmed", "Confirm the booking before preparing reminders and interview materials.", "", domain="interview")
         stage = "interview_scheduled"

@@ -9,10 +9,13 @@ import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 from PIL import Image, ImageChops, ImageStat
+
+from guest_database_manager.web_interface import GuestWebService
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = {
@@ -30,6 +33,39 @@ def visual_server(tmp_path_factory):
     work = tmp_path_factory.mktemp("visual-web")
     database = work / "guest_database.db"
     shutil.copy2(ROOT / "guest_database.db", database)
+    service = GuestWebService(database)
+    cancelled_guest = service.create_guest({
+        "full_name": "Visual Cancelled Interview",
+        "email": "visual-cancelled@example.test",
+    })
+    service.update_guest_application_status(
+        cancelled_guest["id"],
+        "accepted",
+        reason="Visual fixture represents a guest already accepted into operations.",
+        actor="visual-qa",
+    )
+    service.create_interview({
+        "guest_id": cancelled_guest["id"],
+        "guest_name": cancelled_guest["full_name"],
+        "guest_email": cancelled_guest["email"],
+        "scheduled_for": (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M"),
+        "status": "cancelled",
+        "confirmation_status": "declined",
+        "calendar_event_id": "visual-stale-calendar-event",
+    })
+    service.create_interview({
+        "guest_name": "Visual Pending Interview",
+        "guest_email": "visual-pending@example.test",
+        "scheduled_for": (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"),
+        "status": "scheduled",
+        "confirmation_status": "pending",
+    })
+    service.create_episode({
+        "guest_name": "Visual Episode Guest",
+        "episode_title": "Visual Ready Episode",
+        "production_status": "ready",
+        "promotion_status": "ready",
+    })
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -224,6 +260,134 @@ def test_primary_page_workflows_fit_mobile_tablet_and_desktop(visual_server):
         browser.close()
     failures.extend(f"browser console: {error}" for error in console_errors)
     assert failures == []
+
+
+def test_cancelled_interview_and_mixed_action_queue_regression(visual_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        browser_errors = []
+        page.on("console", lambda message: browser_errors.append(message.text) if message.type == "error" else None)
+        page.on("pageerror", lambda error: browser_errors.append(str(error)))
+        page.goto(f"{visual_server}/dashboard-login")
+        page.get_by_label("Username").fill("visual-qa")
+        page.get_by_label("Password").fill("local-only")
+        page.get_by_role("button", name="Sign In").click()
+        page.wait_for_url(f"{visual_server}/dashboard")
+        page.goto(
+            f"{visual_server}/operations?q=Visual%20Cancelled%20Interview&preset=booking_risks",
+            wait_until="domcontentloaded",
+        )
+        page.wait_for_function("() => document.querySelectorAll('.operations-card').length === 1")
+
+        cancelled_card = page.locator(".operations-card").filter(has_text="Visual Cancelled Interview")
+        assert cancelled_card.get_by_role("button", name="Reschedule Booking").is_visible()
+        assert cancelled_card.get_by_role("button", name="Prepare Interview").count() == 0
+        assert cancelled_card.get_by_text("Interview Preparation", exact=True).count() == 0
+        assert page.locator("#workspace-action-queue .action-queue-item").filter(
+            has_text="Visual Cancelled Interview"
+        ).count() == 0
+        assert page.locator("#operations-alerts").get_by_text("Visual Cancelled Interview", exact=True).is_visible()
+
+        expected_domains = {"guest": "Guests", "interview": "Interviews", "episode": "Episodes"}
+        for domain, label in expected_domains.items():
+            page.get_by_role("button", name=f"{label} ", exact=False).click()
+            domains = page.locator("#workspace-action-queue .action-domain").all_text_contents()
+            assert domains, f"The {label} category should contain its seeded work item."
+            assert {value.strip().lower() for value in domains} == {domain}
+
+        page.locator('[data-action-category="all"]').click()
+        page.locator("[data-action-sort]").select_option("category")
+        expand = page.locator("[data-action-expand]")
+        if expand.count():
+            expand.click()
+        domains = [value.strip().lower() for value in page.locator(
+            "#workspace-action-queue .action-domain"
+        ).all_text_contents()]
+        domain_rank = {"guest": 0, "interview": 1, "episode": 2}
+        assert [domain_rank[value] for value in domains] == sorted(domain_rank[value] for value in domains)
+
+        for sort_mode in ("priority", "due"):
+            page.locator("[data-action-sort]").select_option(sort_mode)
+            expand = page.locator("[data-action-expand]")
+            if expand.count():
+                expand.click()
+            rendered_titles = page.locator("#workspace-action-queue .action-queue-item h3").all_text_contents()
+            expected_titles = page.evaluate("""mode => {
+              const items = [...(document.querySelector('#workspace-action-queue').actionQueuePayload?.items || [])];
+              return items.map((item, index) => ({item, index})).sort((left, right) => {
+                if (mode === 'due') {
+                  const leftDue = Date.parse(left.item.due_at || '') || Number.MAX_SAFE_INTEGER;
+                  const rightDue = Date.parse(right.item.due_at || '') || Number.MAX_SAFE_INTEGER;
+                  if (leftDue !== rightDue) return leftDue - rightDue;
+                }
+                return Number(right.item.priority_score || 0) - Number(left.item.priority_score || 0) ||
+                  left.index - right.index;
+              }).map(({item}) => item.title);
+            }""", sort_mode)
+            assert rendered_titles == expected_titles
+
+        cancelled_card.get_by_role("button", name="Reschedule Booking").click()
+        assert page.locator('#interview-form [name="guest_name"]').input_value() == "Visual Cancelled Interview"
+        assert page.locator('#interview-form [name="status"]').input_value() == "cancelled"
+        assert "change the status to Scheduled" in page.locator("#interview-message").inner_text()
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.locator('[data-action-category="all"]').click()
+        assert page.evaluate("document.documentElement.scrollWidth - innerWidth") == 0
+        assert page.locator("#workspace-action-queue .action-queue-item").count() <= 3
+        category_columns = page.locator(".action-category-filters").evaluate(
+            "element => getComputedStyle(element).gridTemplateColumns.split(' ').length"
+        )
+        assert category_columns == 2
+        assert browser_errors == []
+        browser.close()
+
+
+def test_workspace_defaults_and_cross_workspace_guest_lookup(visual_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        browser_errors = []
+        page.on("console", lambda message: browser_errors.append(message.text) if message.type == "error" else None)
+        page.on("pageerror", lambda error: browser_errors.append(str(error)))
+        page.goto(f"{visual_server}/dashboard-login")
+        page.get_by_label("Username").fill("visual-qa")
+        page.get_by_label("Password").fill("local-only")
+        page.get_by_role("button", name="Sign In").click()
+        page.wait_for_url(f"{visual_server}/dashboard")
+        page.wait_for_function("() => document.querySelectorAll('.guest-card').length > 0")
+        assert "active" in page.locator('[data-guest-preset="all"]').get_attribute("class").split()
+        assert "active" not in page.locator('[data-guest-preset="needs_review"]').get_attribute("class").split()
+
+        page.goto(f"{visual_server}/dashboard?q=Visual%20Cancelled%20Interview", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.querySelectorAll('.guest-card').length === 1")
+        assert page.locator(".guest-name").inner_text() == "Visual Cancelled Interview"
+        assert "active" in page.locator('[data-guest-preset="all"]').get_attribute("class").split()
+
+        page.goto(
+            f"{visual_server}/dashboard?q=Visual%20Cancelled%20Interview&preset=needs_review",
+            wait_until="domcontentloaded",
+        )
+        page.wait_for_function("() => document.querySelector('#guest-results-meta')?.textContent.length > 0")
+        assert page.locator(".guest-card").count() == 0
+        assert "active" in page.locator('[data-guest-preset="needs_review"]').get_attribute("class").split()
+
+        page.goto(f"{visual_server}/operations", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.querySelector('#interview-results-meta')?.textContent.length > 0")
+        assert "active" in page.locator('[data-interview-preset="upcoming"]').get_attribute("class").split()
+
+        page.goto(f"{visual_server}/planning", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.querySelector('#episode-results-meta')?.textContent.length > 0")
+        assert "active" in page.locator('[data-episode-preset="all"]').get_attribute("class").split()
+
+        page.goto(f"{visual_server}/partners", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.querySelector('[data-stage-filter=\"all\"]')")
+        assert "is-active" in page.locator('[data-stage-filter="all"]').get_attribute("class").split()
+        assert browser_errors == []
+        browser.close()
 
 
 def test_public_account_entry_pages_are_responsive_and_keyboard_accessible(visual_server):

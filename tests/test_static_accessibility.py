@@ -228,7 +228,7 @@ def test_weekly_confirmations_uses_one_empty_state_message() -> None:
     javascript = (STATIC_ROOT / "operations.js").read_text(encoding="utf-8")
 
     assert javascript.count("No reminder emails are due for this week.") == 1
-    assert "operations.js?v=20261202.4" in html
+    assert "operations.js?v=20261203.2" in html
 
 
 def test_ai_email_tailoring_exposes_working_success_and_failure_feedback() -> None:
@@ -569,7 +569,8 @@ def test_authenticated_workspaces_share_search_personal_view_and_mobile_navigati
         html = (STATIC_ROOT / name).read_text(encoding="utf-8")
         assert 'workspace-shell.js?v=20261120.2' in html
         assert 'brand-system.css?v=20261018.1' in html
-        assert 'styles.css?v=20261202.1' in html
+        assert 'styles.css?v=20261203.1' in html
+        assert 'performance-utils.js?v=20261203.1' in html
     assert 'id="workspace-command-dialog"' in shell
     assert "/api/search?q=" in shell
     assert "/api/personal-briefing?window=" in shell
@@ -605,8 +606,8 @@ def test_mobile_action_queue_keeps_workspace_context_first_and_collapses_long_li
 
     assert "> #workspace-action-queue { order:" not in styles
     assert 'window.matchMedia("(max-width: 700px)").matches ? 3 : 6' in utilities
-    assert "filtered.slice(0, collapsedLimit)" in utilities
-    assert "filtered.length > collapsedLimit" in utilities
+    assert "sorted.slice(0, collapsedLimit)" in utilities
+    assert "sorted.length > collapsedLimit" in utilities
     assert 'responsiveQuery.addEventListener("change"' in utilities
     assert 'container.dataset.expanded = "false"' in utilities
 
@@ -741,7 +742,27 @@ def test_action_queue_can_reveal_every_returned_action() -> None:
     javascript = (STATIC_ROOT / "performance-utils.js").read_text(encoding="utf-8")
     assert 'container.dataset.expanded === "true"' in javascript
     assert 'data-action-expand' in javascript
-    assert "Show all ${escapeUtilityHtml(filtered.length)} actions" in javascript
+    assert "Show all ${escapeUtilityHtml(sorted.length)} actions" in javascript
+
+
+def test_action_queue_supports_category_filtering_and_sorting() -> None:
+    javascript = (STATIC_ROOT / "performance-utils.js").read_text(encoding="utf-8")
+    assert 'data-action-category="guest"' in javascript
+    assert 'data-action-category="interview"' in javascript
+    assert 'data-action-category="episode"' in javascript
+    assert 'data-action-sort' in javascript
+    assert '<option value="category"' in javascript
+    assert 'aria-label="Filter action queue by work type"' in javascript
+
+
+def test_dashboard_defaults_to_all_guests_and_needs_review_uses_canonical_stage() -> None:
+    html = (STATIC_ROOT / "index.html").read_text(encoding="utf-8")
+    javascript = (STATIC_ROOT / "app.js").read_text(encoding="utf-8")
+    assert 'class="preset-chip active" data-guest-preset="all"' in html
+    assert 'class="preset-chip" data-guest-preset="needs_review"' in html
+    assert 'let activeGuestPreset = "all";' in javascript
+    assert 'guest.workflow?.stage === "review"' in javascript
+    assert 'app.js?v=20261203.1' in html
 
 
 def test_schedule_dialog_uses_native_modal_and_restores_focus() -> None:

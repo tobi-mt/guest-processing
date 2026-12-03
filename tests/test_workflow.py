@@ -66,6 +66,22 @@ def test_interview_workflow_exposes_one_primary_action() -> None:
     assert completed["next_action"]["key"] == "complete_and_plan"
     assert build_interview_workflow({"id": 1}, {"id": 22}, reference=NOW)["next_action"]["key"] == "open_planning"
 
+    cancelled = build_interview_workflow(
+        {"id": 1, "status": "cancelled", "confirmation_status": "declined"},
+        None,
+        reference=NOW,
+    )
+    assert cancelled["stage"] == "closed"
+    assert cancelled["next_action"]["key"] == "reschedule_booking"
+
+    cancelled_with_stale_episode = build_interview_workflow(
+        {"id": 1, "status": "cancelled", "confirmation_status": "declined"},
+        {"id": 22},
+        reference=NOW,
+    )
+    assert cancelled_with_stale_episode["stage"] == "closed"
+    assert cancelled_with_stale_episode["next_action"]["key"] == "reschedule_booking"
+
 
 def test_episode_workflow_enforces_readiness_before_release() -> None:
     blocked = build_episode_workflow(

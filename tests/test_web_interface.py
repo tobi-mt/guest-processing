@@ -586,6 +586,7 @@ def test_action_queue_omits_guest_intake_after_any_downstream_workflow(temp_db):
             "guest_email": "cancelled-queue@example.com",
             "scheduled_for": (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"),
             "status": "cancelled",
+            "calendar_event_id": "stale-cancelled-event",
         }
     )
     service.create_interview(
@@ -617,8 +618,32 @@ def test_action_queue_omits_guest_intake_after_any_downstream_workflow(temp_db):
     assert "Operations Queue Guest" not in guest_titles
     assert "Planning Queue Guest" not in guest_titles
     assert "Active Queue Guest" in guest_titles
+    assert "Cancelled Queue Guest" not in interview_titles
     assert "Operations Queue Guest" in interview_titles
     assert "Planning Queue Episode" in episode_titles
+
+
+def test_cancelled_interview_never_enters_action_queue_even_with_calendar_cleanup(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    interview = service.create_interview(
+        {
+            "guest_name": "Cancelled Terminal Interview",
+            "guest_email": "cancelled-terminal@example.com",
+            "scheduled_for": (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
+            "status": "cancelled",
+            "confirmation_status": "declined",
+            "calendar_event_id": "stale-calendar-event",
+        }
+    )
+
+    queue = service._build_action_queue(limit=100)
+    operations = service.list_operations()
+
+    assert all(not item["key"].startswith(f"interview:{interview['id']}:") for item in queue["items"])
+    assert any(
+        alert["id"] == interview["id"]
+        for alert in operations["booking_alerts"]["calendar_cleanup"]
+    )
 
 
 def test_action_queue_omits_episode_with_exact_rss_release_evidence(temp_db):

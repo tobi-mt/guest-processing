@@ -1000,6 +1000,7 @@ function renderInterviews(interviews, totalCount) {
     card.className = "operations-card";
     const riskReasons = bookingRiskReasons.get(Number(interview.id)) || [];
     const workflowAction = interview.workflow?.next_action || {};
+    const isCancelled = normalizeText(interview.status) === "cancelled";
     const planningButtonLabel = workflowAction.key === "complete_and_plan"
       ? "Complete & Create Episode"
       : interview.planning_episode_id ? "Continue In Planning" : "Create Episode Plan";
@@ -1009,11 +1010,22 @@ function renderInterviews(interviews, totalCount) {
         ? "move-to-planning"
       : workflowAction.key === "confirm_booking"
         ? "mark-confirmed"
+      : workflowAction.key === "reschedule_booking"
+        ? "reschedule-booking"
+      : workflowAction.key === "prepare_interview"
+        ? "prepare"
         : "none";
     const calendarButton = interview.calendar_event_id
       ? `<button type="button" class="secondary-button" data-calendar-action="push">Update Google Calendar Event</button>`
       : "";
-    const reminderButtons = interview.guest_email
+    const reminderButtons = isCancelled && interview.guest_email
+      ? `
+        <button type="button" class="ghost-button" data-interview-action="preview-reschedule-link">Compose Reschedule</button>
+        <button type="button" class="secondary-button" data-interview-action="send-reschedule-link">Send Reschedule Options</button>
+      `
+      : isCancelled
+        ? `<button type="button" class="secondary-button" data-interview-action="send-reschedule-link" disabled>Add an email to send reschedule options</button>`
+      : interview.guest_email
       ? `
         <button type="button" class="ghost-button" data-interview-action="preview-booking-confirmation">Preview Booking Confirmation</button>
         <button type="button" class="secondary-button" data-interview-action="send-booking-confirmation">Send Booking Confirmation</button>
@@ -1080,7 +1092,7 @@ function renderInterviews(interviews, totalCount) {
           <h4>${escapeHtml(workflowAction.label || "Review interview")}</h4>
           <p>${escapeHtml(workflowAction.reason || "Review the booking details and choose the next approved action.")}</p>
         </div>
-        ${primaryAction === "open-planning" ? `<a class="primary-button" href="${escapeHtml(workflowAction.href || buildScopedLink("/planning", interview.guest_name || interview.guest_email))}">Continue In Planning</a>` : primaryAction === "move-to-planning" ? `<button type="button" class="primary-button" data-interview-primary-action="move-to-planning">${escapeHtml(planningButtonLabel)}</button>` : primaryAction === "mark-confirmed" ? `<button type="button" class="primary-button" data-interview-primary-action="mark-confirmed">Mark Confirmed</button>` : `<button type="button" class="primary-button" data-interview-primary-action="prepare">Prepare Interview</button>`}
+        ${primaryAction === "open-planning" ? `<a class="primary-button" href="${escapeHtml(workflowAction.href || buildScopedLink("/planning", interview.guest_name || interview.guest_email))}">Continue In Planning</a>` : primaryAction === "move-to-planning" ? `<button type="button" class="primary-button" data-interview-primary-action="move-to-planning">${escapeHtml(planningButtonLabel)}</button>` : primaryAction === "mark-confirmed" ? `<button type="button" class="primary-button" data-interview-primary-action="mark-confirmed">Mark Confirmed</button>` : primaryAction === "reschedule-booking" ? `<button type="button" class="primary-button" data-interview-primary-action="reschedule-booking">Reschedule Booking</button>` : primaryAction === "prepare" ? `<button type="button" class="primary-button" data-interview-primary-action="prepare">Prepare Interview</button>` : ""}
       </div>
       <div class="operations-actions">
         <div class="action-group">
@@ -1089,27 +1101,27 @@ function renderInterviews(interviews, totalCount) {
           <button type="button" class="ghost-button" data-interview-action="form">Open In Form</button>
           <button type="button" class="ghost-button" data-interview-action="activity">Activity</button>
           <button type="button" class="ghost-button hidden" data-interview-action="move-to-planning">${planningButtonLabel}</button>
-          <button type="button" class="ghost-button ${primaryAction === "mark-confirmed" || normalizeText(interview.confirmation_status) === "confirmed" ? "hidden" : ""}" data-interview-action="mark-confirmed">Mark Confirmed</button>
-          <button type="button" class="ghost-button ${normalizeText(interview.confirmation_status) === "confirmed" ? "" : "hidden"}" data-interview-action="mark-pending">Mark Pending</button>
+          <button type="button" class="ghost-button ${isCancelled || primaryAction === "mark-confirmed" || normalizeText(interview.confirmation_status) === "confirmed" ? "hidden" : ""}" data-interview-action="mark-confirmed">Mark Confirmed</button>
+          <button type="button" class="ghost-button ${!isCancelled && normalizeText(interview.confirmation_status) === "confirmed" ? "" : "hidden"}" data-interview-action="mark-pending">Mark Pending</button>
         </div>
-        <div class="action-group interview-preparation-actions">
+        ${isCancelled ? "" : `<div class="action-group interview-preparation-actions">
           <span class="action-group-label">Interview Preparation</span>
           ${interview.guest_id ? `
             <button type="button" class="ai-button" data-interview-action="ai-questions" title="Generate personalized questions from this guest's application">✨ Questions</button>
             <button type="button" class="ai-button" data-interview-action="ai-manuscript" title="Generate a complete, editorially reviewed interview manuscript">✨ Manuscript</button>
           ` : `<a class="context-link" href="${buildScopedLink("/dashboard", interview.guest_name || interview.guest_email)}">Link this interview to a guest to use AI preparation</a>`}
-        </div>
+        </div>`}
         <details class="interview-more-actions">
           <summary>Communication, calendar, and record actions</summary>
           <div class="interview-more-actions-body">
         <div class="action-group">
           <span class="action-group-label">Communication</span>
           ${reminderButtons}
-          <button type="button" class="ghost-button" data-interview-action="mark-reminder-unsent">Reminder Not Sent</button>
+          ${isCancelled ? "" : `<button type="button" class="ghost-button" data-interview-action="mark-reminder-unsent">Reminder Not Sent</button>`}
         </div>
         <div class="action-group">
           <span class="action-group-label">Calendar & Record</span>
-          <button type="button" class="ghost-button" data-interview-action="mark-cancelled">Mark Cancelled</button>
+          ${isCancelled ? "" : `<button type="button" class="ghost-button" data-interview-action="mark-cancelled">Mark Cancelled</button>`}
           ${calendarButton}
           ${interview.calendar_event_id ? `<button type="button" class="ghost-button danger-button" data-calendar-action="remove" ${calendarReadOnlyMode ? "disabled title=\"Google Calendar removal is unavailable with the current token permissions.\"" : ""}>Remove From Google Calendar</button>` : ""}
           <button type="button" class="ghost-button danger-button" data-interview-action="delete">Delete</button>
@@ -1277,6 +1289,14 @@ function renderInterviews(interviews, totalCount) {
       const action = primaryWorkflowButton.dataset.interviewPrimaryAction;
       if (action === "move-to-planning") moveToPlanningButton.click();
       else if (action === "mark-confirmed") markConfirmedButton.click();
+      else if (action === "reschedule-booking") {
+        formButton.click();
+        setMessage(
+          interviewMessage,
+          `Loaded ${interview.guest_name || "the cancelled booking"}. Choose a new time and change the status to Scheduled to reopen it.`,
+          "success",
+        );
+      }
       else if (aiQuestionsButton) aiQuestionsButton.click();
       else window.location.assign(buildScopedLink("/dashboard", interview.guest_name || interview.guest_email));
     });
@@ -1330,7 +1350,7 @@ function renderInterviews(interviews, totalCount) {
       }
     });
 
-    markCancelledButton.addEventListener("click", async () => {
+    markCancelledButton?.addEventListener("click", async () => {
       if (!confirmCriticalAction(`Mark ${interview.guest_name || "this guest"} as cancelled?`)) {
         return;
       }
@@ -1460,10 +1480,10 @@ function renderInterviews(interviews, totalCount) {
         });
         syncMode();
       };
-      previewRescheduleLinkButton.addEventListener("click", openRescheduleComposer);
-      sendRescheduleLinkButton.addEventListener("click", openRescheduleComposer);
+      previewRescheduleLinkButton?.addEventListener("click", openRescheduleComposer);
+      sendRescheduleLinkButton?.addEventListener("click", openRescheduleComposer);
 
-      previewBookingConfirmationButton.addEventListener("click", async () => {
+      previewBookingConfirmationButton?.addEventListener("click", async () => {
         if (!interview.guest_email) {
           setMessage(interviewMessage, "This interview does not have a guest email yet.", "error");
           return;
@@ -1489,7 +1509,7 @@ function renderInterviews(interviews, totalCount) {
         }
       });
 
-      sendBookingConfirmationButton.addEventListener("click", async () => {
+      sendBookingConfirmationButton?.addEventListener("click", async () => {
         if (!interview.guest_email) {
           setMessage(interviewMessage, "This interview does not have a guest email yet.", "error");
           return;
@@ -1524,7 +1544,7 @@ function renderInterviews(interviews, totalCount) {
         }
       });
 
-      previewReminderButton.addEventListener("click", async () => {
+      previewReminderButton?.addEventListener("click", async () => {
         if (!interview.guest_email) {
           setMessage(interviewMessage, "This interview does not have a guest email yet.", "error");
           return;
@@ -1684,7 +1704,7 @@ function renderInterviews(interviews, totalCount) {
       });
     }
 
-    markReminderUnsentButton.addEventListener("click", async () => {
+    markReminderUnsentButton?.addEventListener("click", async () => {
       markReminderUnsentButton.disabled = true;
       markReminderUnsentButton.textContent = "Updating...";
       try {

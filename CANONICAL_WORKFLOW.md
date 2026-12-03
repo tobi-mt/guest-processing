@@ -47,7 +47,7 @@ Each record exposes one primary next action. Secondary, recovery, communication,
 | Ready to schedule | Choose a release slot | Readiness, next open slot, sequence number | Schedule episode | Readiness override requires a reason |
 | Scheduled release | Verify the plan and guest notice | Release timing, heads-up status, conflicts | Verify release or confirm publication | Publication is never inferred from time alone |
 | Released | Confirm follow-up | Published title, release evidence, delivery history | Review post-release workflow | Working and published titles remain separate |
-| Closed | Recover only when explicitly intended | Audit history and closure reason | Review history | Destructive removal stays separate and confirmed |
+| Closed | Recover only when explicitly intended | Audit history and closure reason | Reschedule/reopen or review history | Closed records stay out of the normal action queue; destructive removal stays separate and confirmed |
 
 ## Field ownership
 

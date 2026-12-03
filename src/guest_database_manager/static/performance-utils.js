@@ -555,21 +555,36 @@ function renderActionQueue(container, queuePayload, options = {}) {
   }
   const payload = queuePayload || {};
   const allItems = Array.isArray(payload.items) ? payload.items : [];
-  const activeDomain = String(options.activeDomain || "").trim();
   const ownerFilter = container.dataset.ownerFilter || "";
   const focusFilter = container.dataset.focusFilter || "all";
+  const categoryFilter = container.dataset.categoryFilter || "all";
+  const sortMode = container.dataset.sortMode || "priority";
   const availableOwners = [...new Set(allItems.map((item) => String(item.owner || "").trim()).filter(Boolean))]
     .sort((left, right) => left.localeCompare(right));
   const filtered = allItems.filter((item) => {
     if (ownerFilter === "unassigned" && item.assignment_state !== "unassigned") return false;
     if (ownerFilter && ownerFilter !== "unassigned" && item.owner !== ownerFilter) return false;
     if (focusFilter === "urgent" && item.priority !== "urgent") return false;
-    if (focusFilter === "workspace" && activeDomain && item.domain !== activeDomain) return false;
+    if (categoryFilter !== "all" && item.domain !== categoryFilter) return false;
     return true;
   });
+  const domainOrder = { guest: 0, interview: 1, episode: 2 };
+  const sorted = filtered.map((item, index) => ({ item, index })).sort((left, right) => {
+    if (sortMode === "category") {
+      const domainDifference = (domainOrder[left.item.domain] ?? 99) - (domainOrder[right.item.domain] ?? 99);
+      if (domainDifference) return domainDifference;
+    }
+    if (sortMode === "due") {
+      const leftDue = Date.parse(left.item.due_at || "") || Number.MAX_SAFE_INTEGER;
+      const rightDue = Date.parse(right.item.due_at || "") || Number.MAX_SAFE_INTEGER;
+      if (leftDue !== rightDue) return leftDue - rightDue;
+    }
+    const priorityDifference = Number(right.item.priority_score || 0) - Number(left.item.priority_score || 0);
+    return priorityDifference || left.index - right.index;
+  }).map(({ item }) => item);
   const expanded = container.dataset.expanded === "true";
   const collapsedLimit = window.matchMedia("(max-width: 700px)").matches ? 3 : 6;
-  const visible = expanded ? filtered : filtered.slice(0, collapsedLimit);
+  const visible = expanded ? sorted : sorted.slice(0, collapsedLimit);
   const counts = payload.counts || {};
   const generatedAt = payload.generated_at
     ? new Date(payload.generated_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
@@ -593,19 +608,34 @@ function renderActionQueue(container, queuePayload, options = {}) {
       </div>
     </div>
     <div class="action-queue-controls">
-      <div class="view-presets" aria-label="Action queue focus">
-        <button type="button" class="preset-chip ${focusFilter === "all" ? "active" : ""}" data-action-focus="all">All</button>
-        <button type="button" class="preset-chip ${focusFilter === "urgent" ? "active" : ""}" data-action-focus="urgent">Urgent</button>
-        ${activeDomain ? `<button type="button" class="preset-chip ${focusFilter === "workspace" ? "active" : ""}" data-action-focus="workspace">This workspace</button>` : ""}
+      <div class="action-category-filters" aria-label="Filter action queue by work type">
+        <button type="button" class="preset-chip ${categoryFilter === "all" ? "active" : ""}" aria-pressed="${categoryFilter === "all"}" data-action-category="all">All <span>${escapeUtilityHtml(payload.total || 0)}</span></button>
+        <button type="button" class="preset-chip ${categoryFilter === "guest" ? "active" : ""}" aria-pressed="${categoryFilter === "guest"}" data-action-category="guest">Guests <span>${escapeUtilityHtml(counts.guest || 0)}</span></button>
+        <button type="button" class="preset-chip ${categoryFilter === "interview" ? "active" : ""}" aria-pressed="${categoryFilter === "interview"}" data-action-category="interview">Interviews <span>${escapeUtilityHtml(counts.interview || 0)}</span></button>
+        <button type="button" class="preset-chip ${categoryFilter === "episode" ? "active" : ""}" aria-pressed="${categoryFilter === "episode"}" data-action-category="episode">Episodes <span>${escapeUtilityHtml(counts.episode || 0)}</span></button>
       </div>
-      <label class="toolbar-field action-owner-filter">
-        <span>Owner</span>
-        <select data-action-owner>
-          <option value="">All owners</option>
-          <option value="unassigned" ${ownerFilter === "unassigned" ? "selected" : ""}>Unassigned</option>
-          ${availableOwners.map((owner) => `<option value="${escapeUtilityHtml(owner)}" ${ownerFilter === owner ? "selected" : ""}>${escapeUtilityHtml(owner)}</option>`).join("")}
-        </select>
-      </label>
+      <div class="action-queue-secondary-controls">
+        <div class="view-presets" aria-label="Action queue urgency">
+          <button type="button" class="preset-chip ${focusFilter === "all" ? "active" : ""}" aria-pressed="${focusFilter === "all"}" data-action-focus="all">All priorities</button>
+          <button type="button" class="preset-chip ${focusFilter === "urgent" ? "active" : ""}" aria-pressed="${focusFilter === "urgent"}" data-action-focus="urgent">Urgent only</button>
+        </div>
+        <label class="toolbar-field action-sort-filter">
+          <span>Sort</span>
+          <select data-action-sort>
+            <option value="priority" ${sortMode === "priority" ? "selected" : ""}>Priority</option>
+            <option value="due" ${sortMode === "due" ? "selected" : ""}>Due soon</option>
+            <option value="category" ${sortMode === "category" ? "selected" : ""}>Category</option>
+          </select>
+        </label>
+        <label class="toolbar-field action-owner-filter">
+          <span>Owner</span>
+          <select data-action-owner>
+            <option value="">All owners</option>
+            <option value="unassigned" ${ownerFilter === "unassigned" ? "selected" : ""}>Unassigned</option>
+            ${availableOwners.map((owner) => `<option value="${escapeUtilityHtml(owner)}" ${ownerFilter === owner ? "selected" : ""}>${escapeUtilityHtml(owner)}</option>`).join("")}
+          </select>
+        </label>
+      </div>
     </div>
     <div class="action-queue-list">
       ${visible.length ? visible.map((item) => `
@@ -623,8 +653,8 @@ function renderActionQueue(container, queuePayload, options = {}) {
         </article>
       `).join("") : `<p class="action-queue-empty">No actions match this view. The current queue is clear.</p>`}
     </div>
-    <p class="action-queue-meta">Showing ${escapeUtilityHtml(visible.length)} of ${escapeUtilityHtml(filtered.length)} matching actions${payload.remaining ? ` · ${escapeUtilityHtml(payload.remaining)} lower-priority actions remain outside this focused payload` : ""}. Updated ${escapeUtilityHtml(generatedAt)}.</p>
-    ${filtered.length > collapsedLimit ? `<button type="button" class="ghost-button action-queue-expand" data-action-expand>${expanded ? "Show priority actions only" : `Show all ${escapeUtilityHtml(filtered.length)} actions`}</button>` : ""}
+    <p class="action-queue-meta">Showing ${escapeUtilityHtml(visible.length)} of ${escapeUtilityHtml(sorted.length)} matching actions${payload.remaining ? ` · ${escapeUtilityHtml(payload.remaining)} lower-priority actions remain outside this focused payload` : ""}. Updated ${escapeUtilityHtml(generatedAt)}.</p>
+    ${sorted.length > collapsedLimit ? `<button type="button" class="ghost-button action-queue-expand" data-action-expand>${expanded ? "Show priority actions only" : `Show all ${escapeUtilityHtml(sorted.length)} actions`}</button>` : ""}
   `;
 
   container.querySelectorAll("[data-action-focus]").forEach((button) => {
@@ -632,6 +662,18 @@ function renderActionQueue(container, queuePayload, options = {}) {
       container.dataset.focusFilter = button.dataset.actionFocus || "all";
       renderActionQueue(container, payload, options);
     });
+  });
+  container.querySelectorAll("[data-action-category]").forEach((button) => {
+    button.addEventListener("click", () => {
+      container.dataset.categoryFilter = button.dataset.actionCategory || "all";
+      container.dataset.expanded = "false";
+      renderActionQueue(container, payload, options);
+    });
+  });
+  container.querySelector("[data-action-sort]")?.addEventListener("change", (event) => {
+    container.dataset.sortMode = event.currentTarget.value || "priority";
+    container.dataset.expanded = "false";
+    renderActionQueue(container, payload, options);
   });
   container.querySelector("[data-action-owner]")?.addEventListener("change", (event) => {
     container.dataset.ownerFilter = event.currentTarget.value;

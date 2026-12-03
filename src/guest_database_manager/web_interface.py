@@ -1825,8 +1825,13 @@ class GuestWebService:
                 days_until = None
             guest_name = _normalize_text(interview.get("guest_name")) or "Interview"
             href = f"/operations?{urlencode({'q': guest_name})}"
+            # Cancelled bookings are terminal workflow records, not normal work
+            # queue items. Any stale calendar event is already surfaced in the
+            # dedicated Booking Safety alert area.
+            if status == "cancelled":
+                continue
             if _normalize_text(interview.get("calendar_event_id")) and (
-                status == "cancelled" or confirmation in {"declined", "reschedule_requested"}
+                confirmation in {"declined", "reschedule_requested"}
             ):
                 add_item(
                     key=f"interview:{interview_id}:calendar",
@@ -1841,7 +1846,7 @@ class GuestWebService:
                     due_at=interview.get("scheduled_for"),
                 )
                 continue
-            if status == "cancelled" or confirmation == "declined" or days_until is None or days_until < -1:
+            if confirmation == "declined" or days_until is None or days_until < -1:
                 continue
             if interview_id in reminder_ids:
                 add_item(
