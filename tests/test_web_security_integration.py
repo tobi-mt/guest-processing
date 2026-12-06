@@ -221,6 +221,39 @@ def test_cookie_authenticated_write_requires_matching_csrf(monkeypatch, temp_db)
         assert rejected.status_code == 403
 
 
+def test_duplicate_review_http_requires_login_admin_and_csrf(monkeypatch, temp_db, tmp_path):
+    calls = []
+    monkeypatch.setattr(
+        GuestWebService, "preview_action_queue_duplicates",
+        lambda _service: {"episode_actions": 0, "candidates": []},
+    )
+    def approve(_service, payload, *, actor):
+        calls.append((payload, actor))
+        return {"episode_id": payload["episode_id"]}
+
+    monkeypatch.setattr(GuestWebService, "archive_action_queue_duplicate", approve)
+    configure_auth(monkeypatch, role="operator")
+    with running_server(str(tmp_path / "admin.db")) as base_url:
+        url = f"{base_url}/api/action-queue/duplicate-review"
+        assert requests.get(url, timeout=5).status_code == 401
+        session = requests.Session()
+        assert login(session, base_url).status_code == 200
+        assert session.get(url, timeout=5).json()["candidates"] == []
+        assert session.post(url, json={"episode_id": 1},
+                            headers={"X-CSRF-Token": session.cookies["dashboard_csrf"]},
+                            timeout=5).status_code == 403
+    configure_auth(monkeypatch, role="admin")
+    with running_server(temp_db.db_path) as base_url:
+        url = f"{base_url}/api/action-queue/duplicate-review"
+        session = requests.Session()
+        assert login(session, base_url).status_code == 200
+        assert session.post(url, json={"episode_id": 1}, timeout=5).status_code == 403
+        assert session.post(url, json={"episode_id": 1},
+                            headers={"X-CSRF-Token": session.cookies["dashboard_csrf"]},
+                            timeout=5).status_code == 200
+    assert calls == [({"episode_id": 1}, "producer")]
+
+
 def test_growth_intelligence_api_requires_auth_csrf_and_is_idempotent(monkeypatch, temp_db):
     configure_auth(monkeypatch)
     episode_id, _ = temp_db.upsert_episode({"guest_name": "Growth API Guest", "episode_title": "Healing Trauma"})

@@ -342,6 +342,18 @@
               </div>
             </summary>
             <div class="operations-tool-body scheduling-admin-stack">
+          <section class="operations-tool" aria-labelledby="queue-duplicate-review-title">
+            <h2 id="queue-duplicate-review-title">Review the Action Queue</h2>
+            <p>Scan all actions using the latest stored RSS evidence. Matching records are candidates, not proof: review each one before archiving. Only admins can approve; records are not merged or deleted. Actions without sufficient evidence need individual investigation.</p>
+            <button id="queue-duplicate-review-scan" type="button" class="secondary-button">Scan Action Queue</button>
+            <p id="queue-duplicate-review-message" class="message" aria-live="polite"></p>
+            <div id="queue-duplicate-review-results"></div>
+            <details id="queue-review-remaining" hidden>
+              <summary>Other actions needing review <span id="queue-review-remaining-count"></span></summary>
+              <p>These actions do not have a reviewable duplicate match. This does not establish whether an episode was released. Open each record and verify its evidence before changing it.</p>
+              <div id="queue-review-remaining-results"></div>
+            </details>
+          </section>
           <section class="operations-tool learning-console" aria-labelledby="learning-system-title">
             <div class="learning-console-header">
               <div class="learning-console-heading">
@@ -713,6 +725,6 @@
     <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
     <script src="/static/planning-sort.js?v=20260802.11"></script>
     <script src="/static/planning-intelligence.js?v=20261018.1" defer></script>
-    <script src="/static/planning.js?v=20261202.2" defer></script>
+    <script src="/static/planning.js?v=20261206.4" defer></script>
   </body>
 </html>

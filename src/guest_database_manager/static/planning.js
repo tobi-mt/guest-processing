@@ -28,6 +28,12 @@ const learningEvaluate = document.getElementById("learning-evaluate");
 const learningShadowCycle = document.getElementById("learning-shadow-cycle");
 const learningRssReconcile = document.getElementById("learning-rss-reconcile");
 const learningRollback = document.getElementById("learning-rollback");
+const queueDuplicateReviewScan = document.getElementById("queue-duplicate-review-scan");
+const queueDuplicateReviewMessage = document.getElementById("queue-duplicate-review-message");
+const queueDuplicateReviewResults = document.getElementById("queue-duplicate-review-results");
+const queueReviewRemaining = document.getElementById("queue-review-remaining");
+const queueReviewRemainingCount = document.getElementById("queue-review-remaining-count");
+const queueReviewRemainingResults = document.getElementById("queue-review-remaining-results");
 const workspaceActionQueue = document.getElementById("workspace-action-queue");
 const aiCopilotStatus = document.getElementById("planning-ai-copilot-status");
 const episodeList = document.getElementById("episode-list");
@@ -3641,6 +3647,114 @@ async function loadPlanning() {
     hydrateAiSchedulingCopilot().catch(() => {});
   });
 }
+
+async function scanQueueDuplicates() {
+  queueDuplicateReviewScan.disabled = true;
+  queueDuplicateReviewResults.replaceChildren();
+  queueReviewRemainingResults.replaceChildren();
+  queueReviewRemaining.hidden = true;
+  setMessage(queueDuplicateReviewMessage, "Scanning the Action Queue...", "pending");
+  try {
+    const result = await fetchJSON("/api/action-queue/duplicate-review");
+    const candidates = result.candidates || [];
+    const remaining = result.remaining_actions || [];
+    setMessage(
+      queueDuplicateReviewMessage,
+      `${candidates.length} reviewable matches among ${result.episode_actions} queued episodes; ${remaining.length} other actions require separate review.${result.rss_feed_available ? "" : " No stored RSS snapshot is available."}`,
+      "success",
+    );
+    for (const candidate of candidates) {
+      const card = document.createElement("article");
+      card.className = "operations-preview";
+      card.innerHTML = `
+        <strong>Queue title: ${escapeHtml(candidate.title)}</strong>
+        <p>Released record title: ${escapeHtml(candidate.canonical_title)} · RSS title: ${escapeHtml(candidate.rss_title)}</p>
+        <p>${escapeHtml(candidate.guest_name)} · Interview ${escapeHtml(candidate.interview_date)} · RSS published ${escapeHtml(candidate.published_at)} · Released record date ${escapeHtml(candidate.canonical_release_date)}</p>
+        <p>Queue episode #${Number(candidate.episode_id)} matches released episode #${Number(candidate.canonical_id)} by guest name, email and interview date. ${candidate.evidence_type === "matching_title" ? "The queue and released titles also match." : "RSS is linked to the released record; the titles may differ."} Verify they are the same episode.</p>
+        <p>Queue working title: ${escapeHtml(candidate.working_title || "Not set")} · Released working title: ${escapeHtml(candidate.canonical_working_title || "Not set")} · Released published title: ${escapeHtml(candidate.canonical_published_title || "Not set")}</p>
+        <button type="button" class="secondary-button">Archive queue duplicate</button>`;
+      card.querySelector("button").addEventListener("click", async (event) => {
+        if (!confirmCriticalAction(
+          `Archive queue episode #${candidate.episode_id} as a duplicate of released episode #${candidate.canonical_id}? Both records and their metadata will be retained.`
+        )) return;
+        const button = event.currentTarget;
+        button.disabled = true;
+        let archived = false;
+        try {
+          await fetchJSON("/api/action-queue/duplicate-review", {
+            method: "POST",
+            body: JSON.stringify(candidate),
+          });
+          archived = true;
+          await loadPlanning();
+          if (await scanQueueDuplicates()) {
+            setMessage(queueDuplicateReviewMessage, "Duplicate archived. Both records were retained.", "success");
+          }
+          queueDuplicateReviewScan.focus();
+        } catch (error) {
+          setMessage(queueDuplicateReviewMessage, archived
+            ? `Duplicate archived, but refresh failed: ${error.message}`
+            : error.message, "error");
+          if (!archived) button.disabled = false;
+        }
+      });
+      queueDuplicateReviewResults.append(card);
+    }
+    queueReviewRemainingCount.textContent = `(${remaining.length})`;
+    queueReviewRemaining.hidden = remaining.length === 0;
+    for (const item of remaining) {
+      const card = document.createElement("article");
+      card.className = "operations-preview";
+      const heading = document.createElement("strong");
+      heading.textContent = `${item.title} (${item.domain})`;
+      const reason = document.createElement("p");
+      reason.textContent = `${item.next_action}: ${item.reason}`;
+      const link = document.createElement("a");
+      link.textContent = item.domain === "episode" ? "Open episode to review" : item.action_label;
+      link.href = item.href;
+      card.append(heading, reason);
+      if (item.domain === "episode") {
+        const evidence = document.createElement("p");
+        evidence.textContent = item.review_error || `Guest: ${item.guest_name || "Not set"} · Interview: ${item.interview_date || "Not set"} · Possible RSS matches: ${item.rss_hint_count ?? 0}. Names and titles alone do not prove identity.`;
+        card.append(evidence);
+        if (item.rss_hints?.length) {
+          const hints = document.createElement("ul");
+          for (const hint of item.rss_hints) {
+            const entry = document.createElement("li");
+            entry.textContent = `${hint.signal}: ${hint.title} · ${hint.published_at}${hint.timing ? ` · ${hint.timing}` : ""}`;
+            hints.append(entry);
+          }
+          card.append(hints);
+        }
+        if (item.released_hints?.length) {
+          const label = document.createElement("p");
+          label.textContent = `Possible released records: ${item.released_hint_count}. Review each record; matching people or interviews is not proof of the same episode.`;
+          const hints = document.createElement("ul");
+          for (const hint of item.released_hints) {
+            const entry = document.createElement("li");
+            const recordLink = document.createElement("a");
+            recordLink.href = `/planning?tab=release_planning&episode_id=${Number(hint.episode_id)}`;
+            recordLink.textContent = `${hint.title || "Untitled"} · ${hint.release_date || "Release date not set"}`;
+            entry.append(`${hint.signal}: `, recordLink);
+            hints.append(entry);
+          }
+          card.append(label, hints);
+        }
+      }
+      card.append(link);
+      queueReviewRemainingResults.append(card);
+    }
+    return true;
+  } catch (error) {
+    queueDuplicateReviewResults.replaceChildren();
+    setMessage(queueDuplicateReviewMessage, error.message, "error");
+    return false;
+  } finally {
+    queueDuplicateReviewScan.disabled = false;
+  }
+}
+
+queueDuplicateReviewScan?.addEventListener("click", scanQueueDuplicates);
 
 if (episodeForm && episodeSubmitButton) {
   episodeForm.addEventListener("submit", async (event) => {

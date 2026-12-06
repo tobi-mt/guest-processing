@@ -31,6 +31,13 @@
   another teammate's password. Deliver invitation and recovery links through an
   authenticated private channel; each link is single-use and expires within one hour.
 - Review pending/dead-letter email and calendar proposal counts.
+- Before correcting Action Queue duplicates, obtain and verify a backup. In
+  Planning's Data & Admin tools, scan using stored RSS evidence and independently
+  review each candidate; only an admin can approve one at a time. Approval archives
+  the queue record without merging or marking it released. Use the other-actions
+  list to investigate every remaining queue item; lack of a match is not proof of
+  release or non-release. Stop and refresh if evidence changes or a
+  pending communication blocks approval.
 
 ## Smoke checks
 

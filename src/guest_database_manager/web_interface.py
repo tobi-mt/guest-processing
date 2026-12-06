@@ -95,7 +95,12 @@ from guest_database_manager.recommendation_learning import (
     apply_active_policy,
     extract_features,
 )
-from guest_database_manager.rss_release_reconciliation import RSSReconciliationError, RSSReleaseReconciler
+from guest_database_manager.rss_release_reconciliation import (
+    RSSReconciliationError,
+    RSSReleaseReconciler,
+    _guest_name_in_title,
+    _normalize_title,
+)
 from guest_database_manager.workspace_intelligence import build_personal_briefing, search_workspace
 from guest_database_manager.workflow import (
     build_episode_workflow,
@@ -1239,6 +1244,120 @@ class GuestWebService:
         if result.get("lifecycle_updates") or result.get("transcript_imports"):
             self._invalidate_payload_cache("planning", "planning_ai_copilot", "operations")
         return result
+
+    def preview_action_queue_duplicates(self) -> Dict[str, Any]:
+        """Review queue records with a separately released, RSS-backed twin."""
+        queue = self._build_action_queue()
+        episode_ids = {
+            int(item["key"].split(":")[1])
+            for item in queue["items"] if item["domain"] == "episode"
+        }
+        candidates = [
+            item for item in self.database.list_released_duplicate_candidates(
+                self.rss_release_reconciler.feed_url
+            ) if item["episode_id"] in episode_ids
+        ]
+        candidate_ids = {item["episode_id"] for item in candidates}
+        remaining = [
+            dict(item) for item in queue["items"]
+            if item["domain"] != "episode" or int(item["key"].split(":")[1]) not in candidate_ids
+        ]
+        episodes, feed = self.database.list_queue_rss_review_inputs(self.rss_release_reconciler.feed_url)
+        episodes_by_id = {episode["id"]: episode for episode in episodes}
+        normalized_feed = [
+            (item, _normalize_title(item["title"]), _normalize_title(item["description"]))
+            for item in feed
+        ]
+        released_episodes = [item for item in episodes if _normalize_text(item["release_status"]).lower() == "released"]
+        for action in remaining:
+            if action["domain"] != "episode":
+                continue
+            episode = episodes_by_id.get(int(action["key"].split(":")[1]))
+            if not episode:
+                action["review_error"] = "The episode changed during the scan. Refresh before reviewing."
+                continue
+            name = episode["guest_name"]
+            titles = {
+                _normalize_title(episode[field])
+                for field in ("episode_title", "working_title", "published_title")
+            } - {"", _normalize_title(name)}
+            interview = self._parse_datetime_static(episode["interview_date"])
+            hints = []
+            for item, feed_title, description in normalized_feed:
+                if feed_title in titles:
+                    signal = "Exact title"
+                elif _guest_name_in_title(name, feed_title):
+                    signal = "Guest name in title"
+                elif _guest_name_in_title(name, description):
+                    signal = "Guest name in description"
+                else:
+                    continue
+                published = self._parse_datetime_static(item["published_at"])
+                timing = ""
+                if not published:
+                    timing = "Publication date unavailable"
+                elif published > datetime.now(timezone.utc).replace(tzinfo=None):
+                    timing = "Publication is in the future"
+                elif interview and published.date() < interview.date():
+                    timing = "Publication precedes the interview"
+                hints.append({
+                    "title": item["title"], "published_at": item["published_at"],
+                    "signal": signal, "timing": timing,
+                })
+            action["guest_name"] = name
+            action["interview_date"] = episode["interview_date"]
+            action["rss_hint_count"] = len(hints)
+            action["rss_hints"] = hints
+            name_key = _normalize_text(name).casefold()
+            email = _normalize_text(episode["guest_email"]).casefold()
+            released_hints = []
+            if interview and _guest_name_in_title(name, _normalize_title(name)):
+                for other in released_episodes:
+                    other_interview = self._parse_datetime_static(other["interview_date"])
+                    if (
+                        _normalize_text(other["guest_name"]).casefold() != name_key
+                        or not other_interview
+                        or other_interview.date() != interview.date()
+                    ):
+                        continue
+                    other_email = _normalize_text(other["guest_email"]).casefold()
+                    released_hints.append({
+                        "episode_id": other["id"],
+                        "title": other["episode_title"],
+                        "release_date": other["release_date"],
+                        "signal": "Name, interview date and email match" if email and email == other_email
+                        else "Name and interview date match; email differs or is missing",
+                    })
+            action["released_hint_count"] = len(released_hints)
+            action["released_hints"] = released_hints
+        return {
+            "episode_actions": len(episode_ids),
+            "candidates": candidates,
+            "remaining_actions": remaining,
+            "rss_feed_available": bool(feed),
+        }
+
+    def archive_action_queue_duplicate(self, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
+        """Apply one operator-approved review without merging episode records."""
+        integer_fields = (
+            "episode_id", "row_version", "canonical_id", "canonical_row_version", "rss_item_id"
+        )
+        if any(type(payload.get(field)) is not int or payload[field] < 1 for field in integer_fields):
+            raise WebInterfaceError("Invalid review identifiers. Refresh the review and try again.")
+        content_hash = payload.get("rss_content_hash")
+        if not isinstance(content_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", content_hash):
+            raise WebInterfaceError("Invalid RSS evidence. Refresh the review and try again.")
+        try:
+            episode = self.database.archive_reviewed_released_duplicate(
+                episode_id=payload["episode_id"], row_version=payload["row_version"],
+                canonical_id=payload["canonical_id"], canonical_row_version=payload["canonical_row_version"],
+                rss_item_id=payload["rss_item_id"], rss_content_hash=content_hash,
+                feed_url=self.rss_release_reconciler.feed_url, actor=actor,
+            )
+        except ValueError as exc:
+            raise WebInterfaceError(str(exc)) from exc
+        self._invalidate_payload_cache("guests", "guests_lite", "planning", "planning_ai_copilot", "operations")
+        return {"episode_id": episode["id"], "editorial_disposition": episode["editorial_disposition"]}
 
     def evaluate_recommendation_policy(self, *, actor: str) -> Dict[str, Any]:
         return self.recommendation_learning.evaluate(actor=actor)
@@ -8778,6 +8897,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, payload)
             return
 
+        if request_path == "/api/action-queue/duplicate-review":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.preview_action_queue_duplicates())
+            return
+
         if request_path == "/api/planning":
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
@@ -9436,6 +9562,17 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 require_csrf=True,
             ):
                 return
+
+        if self.path == "/api/action-queue/duplicate-review":
+            payload = self._read_json_payload()
+            actor = str((self._session_claims() or {}).get("sub") or "admin")
+            try:
+                result = self.service.archive_action_queue_duplicate(payload, actor=actor)
+            except WebInterfaceError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
 
         if self.path.startswith("/api/recommendation-learning/"):
             payload = self._read_json_payload()
@@ -10867,7 +11004,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
     def _required_role_for_request(method: str, path: str) -> str:
         if method == "GET":
             return "viewer"
-        if method == "DELETE" or path in {"/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure"}:
+        if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure"}:
             return "admin"
         return "operator"
 

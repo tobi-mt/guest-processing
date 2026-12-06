@@ -732,6 +732,287 @@ def test_rss_does_not_auto_release_fuzzy_unplanned_episode_match(temp_db):
     assert temp_db.get_episode_by_id(episode_id)["release_status"] == "unplanned"
 
 
+def test_reviewed_rss_duplicate_is_archived_without_merging_or_losing_metadata(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    canonical_id, _ = temp_db.upsert_episode({
+        "guest_name": "Legacy Guest", "guest_email": "legacy@example.com",
+        "episode_title": "A Distinct Conversation", "interview_date": "2020-08-01",
+        "release_date": "2020-09-14", "release_status": "released",
+        "production_status": "released",
+    })
+    with temp_db._connect() as conn:
+        cursor = conn.execute(
+            """INSERT INTO episodes
+               (guest_name, guest_email, episode_title, working_title, interview_date,
+                release_status, production_status, promotion_status, source_type, notes)
+               VALUES (?, ?, ?, ?, ?, 'unplanned', 'ready', 'ready', 'release_queue', ?)""",
+            ("Legacy Guest", "legacy@example.com", "A Distinct Conversation",
+             "Editorial title", "2020-08-01", "Keep this note"),
+        )
+        duplicate_id = cursor.lastrowid
+    feed_url = "https://example.com/feed.xml"
+    feed = """<rss><channel><item><guid>duplicate-candidate</guid>
+      <title>A Distinct Conversation</title><pubDate>Mon, 14 Sep 2020 12:00:00 GMT</pubDate>
+      </item></channel></rss>"""
+    RSSReleaseReconciler(temp_db.db_path, feed_url=feed_url).reconcile(actor="test", payload=feed)
+
+    before_queue = service._build_action_queue()
+    assert any(item["key"] == f"episode:{duplicate_id}:schedule" for item in before_queue["items"])
+    candidate = temp_db.list_released_duplicate_candidates(feed_url)[0]
+    assert candidate["episode_id"] == duplicate_id
+    assert candidate["canonical_id"] == canonical_id
+    assert temp_db.get_episode_by_id(duplicate_id)["editorial_disposition"] == "active"
+
+    archived = temp_db.archive_reviewed_released_duplicate(
+        **{key: candidate[key] for key in (
+            "episode_id", "row_version", "canonical_id", "canonical_row_version",
+            "rss_item_id", "rss_content_hash",
+        )},
+        feed_url=feed_url, actor="editor",
+    )
+    assert archived["editorial_disposition"] == "archive"
+    assert archived["release_status"] == "unplanned"
+    assert archived["working_title"] == "Editorial title"
+    assert archived["notes"] == "Keep this note"
+    assert temp_db.get_episode_by_id(canonical_id)["release_status"] == "released"
+    assert not any(
+        item["key"].startswith(f"episode:{duplicate_id}:")
+        for item in service._build_action_queue()["items"]
+    )
+    events = temp_db.list_audit_events("episode", duplicate_id)
+    assert any(event["event_type"] == "duplicate_archived" and event["actor"] == "editor" for event in events)
+    with pytest.raises(ValueError, match="changed"):
+        temp_db.archive_reviewed_released_duplicate(
+            **{key: candidate[key] for key in (
+                "episode_id", "row_version", "canonical_id", "canonical_row_version",
+                "rss_item_id", "rss_content_hash",
+            )},
+            feed_url=feed_url, actor="editor",
+        )
+
+
+def test_rss_duplicate_review_rejects_stale_or_ambiguous_evidence(temp_db):
+    canonical_id, _ = temp_db.upsert_episode({
+        "guest_name": "Review Guest", "guest_email": "review@example.com",
+        "episode_title": "A Unique Review", "interview_date": "2020-08-01",
+        "release_date": "2020-09-14", "release_status": "released",
+    })
+    with temp_db._connect() as conn:
+        duplicate_id = conn.execute(
+            """INSERT INTO episodes
+               (guest_name, guest_email, episode_title, interview_date, release_status,
+                production_status, source_type)
+               VALUES (?, ?, ?, ?, 'unplanned', 'ready', 'release_queue')""",
+            ("Review Guest", "review@example.com", "A Unique Review", "2020-08-01"),
+        ).lastrowid
+    feed_url = "https://example.com/feed.xml"
+    feed = """<rss><channel><item><guid>review-candidate</guid>
+      <title>A Unique Review</title><pubDate>Mon, 14 Sep 2020 12:00:00 GMT</pubDate>
+      </item></channel></rss>"""
+    RSSReleaseReconciler(temp_db.db_path, feed_url=feed_url).reconcile(actor="test", payload=feed)
+    candidate = temp_db.list_released_duplicate_candidates(feed_url)[0]
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE episodes SET row_version = row_version + 1 WHERE id = ?", (canonical_id,))
+    with pytest.raises(ValueError, match="changed"):
+        temp_db.archive_reviewed_released_duplicate(
+            **{key: candidate[key] for key in (
+                "episode_id", "row_version", "canonical_id", "canonical_row_version",
+                "rss_item_id", "rss_content_hash",
+            )},
+            feed_url=feed_url, actor="editor",
+        )
+    assert temp_db.get_episode_by_id(duplicate_id)["editorial_disposition"] == "active"
+    with temp_db._connect() as conn:
+        conn.execute(
+            """INSERT INTO episodes (guest_name, guest_email, episode_title, interview_date,
+               release_status) VALUES (?, ?, ?, ?, 'released')""",
+            ("Review Guest", "review@example.com", "A Unique Review", "2020-08-01"),
+        )
+    assert temp_db.list_released_duplicate_candidates(feed_url) == []
+
+
+def test_duplicate_review_rechecks_rss_and_pending_delivery(temp_db):
+    canonical_id, _ = temp_db.upsert_episode({
+        "guest_name": "Safety Guest", "guest_email": "safety@example.com",
+        "episode_title": "A Safety Conversation", "interview_date": "2020-08-01",
+        "release_date": "2020-09-14", "release_status": "released",
+    })
+    with temp_db._connect() as conn:
+        duplicate_id = conn.execute(
+            """INSERT INTO episodes (guest_name, guest_email, episode_title, interview_date,
+               release_status, production_status, source_type)
+               VALUES (?, ?, ?, ?, 'unplanned', 'ready', 'release_queue')""",
+            ("Safety Guest", "safety@example.com", "A Safety Conversation", "2020-08-01"),
+        ).lastrowid
+    feed_url = "https://example.com/feed.xml"
+    RSSReleaseReconciler(temp_db.db_path, feed_url=feed_url).reconcile(
+        actor="test", payload="""<rss><channel><item><guid>safety</guid>
+        <title>A Safety Conversation</title><pubDate>Mon, 14 Sep 2020 12:00:00 GMT</pubDate>
+        </item></channel></rss>"""
+    )
+    candidate = temp_db.list_released_duplicate_candidates(feed_url)[0]
+    fields = {key: candidate[key] for key in (
+        "episode_id", "row_version", "canonical_id", "canonical_row_version",
+        "rss_item_id", "rss_content_hash",
+    )}
+
+    def approve():
+        return temp_db.archive_reviewed_released_duplicate(**fields, feed_url=feed_url, actor="admin")
+
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE rss_feed_items SET content_hash = ? WHERE id = ?", ("a" * 64, candidate["rss_item_id"]))
+    with pytest.raises(ValueError, match="changed"):
+        approve()
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE rss_feed_items SET content_hash = ? WHERE id = ?", (candidate["rss_content_hash"], candidate["rss_item_id"]))
+        conn.execute(
+            """INSERT INTO rss_feed_items
+               (feed_url, item_key, title, normalized_title, published_at, content_hash, first_seen_at, last_seen_at)
+               SELECT feed_url, 'second', title, normalized_title, published_at, content_hash, first_seen_at, last_seen_at
+               FROM rss_feed_items WHERE id = ?""", (candidate["rss_item_id"],)
+        )
+    assert temp_db.list_released_duplicate_candidates(feed_url) == []
+    with pytest.raises(ValueError, match="changed"):
+        approve()
+    with temp_db._connect() as conn:
+        conn.execute("DELETE FROM rss_feed_items WHERE item_key = 'second'")
+        conn.execute(
+            "UPDATE rss_release_reconciliations SET status = 'auto_linked', episode_id = ? WHERE rss_item_id = ?",
+            (duplicate_id, candidate["rss_item_id"]),
+        )
+    assert temp_db.list_released_duplicate_candidates(feed_url) == []
+    with temp_db._connect() as conn:
+        conn.execute(
+            """UPDATE rss_release_reconciliations SET status = 'review_required',
+               episode_id = NULL WHERE rss_item_id = ?""", (candidate["rss_item_id"],)
+        )
+        conn.execute("UPDATE rss_feed_items SET published_at = '2999-01-01T00:00:00Z' WHERE id = ?", (candidate["rss_item_id"],))
+    assert temp_db.list_released_duplicate_candidates(feed_url) == []
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE rss_feed_items SET published_at = ? WHERE id = ?", (candidate["published_at"], candidate["rss_item_id"]))
+        conn.execute("UPDATE episodes SET release_date = '2021-01-01' WHERE id = ?", (canonical_id,))
+    assert temp_db.list_released_duplicate_candidates(feed_url) == []
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE episodes SET release_date = '2020-09-14' WHERE id = ?", (canonical_id,))
+        conn.execute(
+            """INSERT INTO email_outbox (email_type, sent_to, subject, body, status, correlation_id)
+               VALUES ('episode_release_heads_up', 'safety@example.com', 'test', 'test', 'sending', ?)""",
+            (f"episode:{duplicate_id}",),
+        )
+    with pytest.raises(ValueError, match="pending communication"):
+        approve()
+    assert temp_db.get_episode_by_id(duplicate_id)["editorial_disposition"] == "active"
+
+
+def test_action_queue_duplicate_review_handles_repeated_imports_and_invalidates_cache(temp_db):
+    feed_items = []
+    for index in range(10):
+        title = f"Conversation Number {index}"
+        name = f"Guest {index}"
+        email = f"guest{index}@example.com"
+        temp_db.upsert_episode({
+            "guest_name": name, "guest_email": email, "episode_title": title,
+            "interview_date": "2020-08-01", "release_date": "2020-09-14",
+            "release_status": "released",
+        })
+        with temp_db._connect() as conn:
+            conn.execute(
+                """INSERT INTO episodes (guest_name, guest_email, episode_title, interview_date,
+                   release_status, production_status, source_type)
+                   VALUES (?, ?, ?, '2020-08-01', 'unplanned', 'ready', 'release_queue')""",
+                (name, email, title),
+            )
+        feed_items.append(f"<item><guid>item-{index}</guid><title>{title}</title>"
+                          "<pubDate>Mon, 14 Sep 2020 12:00:00 GMT</pubDate></item>")
+    feed_url = "https://example.com/feed.xml"
+    RSSReleaseReconciler(temp_db.db_path, feed_url=feed_url).reconcile(
+        actor="test", payload="<rss><channel>" + "".join(feed_items) + "</channel></rss>"
+    )
+    service = GuestWebService(temp_db.db_path)
+    service.rss_release_reconciler.feed_url = feed_url
+    preview = service.preview_action_queue_duplicates()
+    assert preview["episode_actions"] == 10
+    assert len(preview["candidates"]) == 10
+    for key in ("guests", "guests_lite", "planning", "planning_compact", "planning_ai_copilot", "operations"):
+        service._payload_cache[key] = (0, {})
+    service.archive_action_queue_duplicate(preview["candidates"][0], actor="admin")
+    assert not service._payload_cache
+    assert len(service.preview_action_queue_duplicates()["candidates"]) == 9
+
+
+def test_queue_review_covers_different_titles_and_unresolved_actions(temp_db):
+    canonical_id, _ = temp_db.upsert_episode({
+        "guest_name": "Review Example", "guest_email": "review@example.com",
+        "episode_title": "A Conversation with Review Example", "interview_date": "2020-08-01",
+        "release_date": "2020-09-14", "release_status": "released",
+    })
+    feed_url = "https://example.com/feed.xml"
+    RSSReleaseReconciler(temp_db.db_path, feed_url=feed_url).reconcile(
+        actor="test", payload="""<rss><channel><item><guid>review</guid>
+        <title>A Conversation with Review Example</title>
+        <pubDate>Mon, 14 Sep 2020 12:00:00 GMT</pubDate>
+        </item></channel></rss>"""
+    )
+    with temp_db._connect() as conn:
+        duplicate_id = conn.execute(
+            """INSERT INTO episodes (guest_name, guest_email, episode_title, interview_date,
+               release_status, production_status, source_type)
+               VALUES ('Review Example', 'review@example.com', 'Review Example', '2020-08-01',
+               'unplanned', 'ready', 'release_queue')"""
+        ).lastrowid
+        unrelated_id = conn.execute(
+            """INSERT INTO episodes (guest_name, guest_email, episode_title, interview_date,
+               release_status, production_status, source_type)
+               VALUES ('Review Example', 'review@example.com', 'A different conversation', '2021-08-01',
+               'unplanned', 'ready', 'release_queue')"""
+        ).lastrowid
+    service = GuestWebService(temp_db.db_path)
+    service.rss_release_reconciler.feed_url = feed_url
+    service.create_interview({
+        "guest_name": "Upcoming Person",
+        "scheduled_for": (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"),
+        "confirmation_status": "pending",
+    })
+    preview = service.preview_action_queue_duplicates()
+    assert preview["rss_feed_available"] is True
+    assert len(preview["candidates"]) == 1
+    candidate = preview["candidates"][0]
+    assert candidate["episode_id"] == duplicate_id
+    assert candidate["canonical_id"] == canonical_id
+    assert candidate["evidence_type"] == "released_record"
+    assert candidate["rss_title"] == "A Conversation with Review Example"
+    remaining = preview["remaining_actions"]
+    episode_action = next(item for item in remaining if item["key"].startswith(f"episode:{unrelated_id}:"))
+    assert episode_action["rss_hint_count"] == 1
+    assert episode_action["rss_hints"][0]["signal"] == "Guest name in title"
+    assert episode_action["rss_hints"][0]["timing"] == "Publication precedes the interview"
+    assert any(item["domain"] == "interview" for item in remaining)
+    assert len(preview["candidates"]) + len(remaining) == service._build_action_queue()["total"]
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE rss_release_reconciliations SET status = 'conflict' WHERE episode_id = ?", (canonical_id,))
+    with pytest.raises(WebInterfaceError, match="changed"):
+        service.archive_action_queue_duplicate(candidate, actor="admin")
+    assert temp_db.get_episode_by_id(duplicate_id)["editorial_disposition"] == "active"
+    refreshed = service.preview_action_queue_duplicates()
+    assert refreshed["candidates"] == []
+    duplicate_action = next(item for item in refreshed["remaining_actions"] if item["key"].startswith(f"episode:{duplicate_id}:"))
+    assert duplicate_action["released_hint_count"] == 1
+    assert duplicate_action["released_hints"][0]["episode_id"] == canonical_id
+
+
+def test_queue_review_reports_absent_feed_and_never_treats_name_as_proof(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "Unmatched Guest", "episode_title": "Unmatched Guest",
+        "interview_date": "2020-01-01", "production_status": "ready",
+    })
+    preview = service.preview_action_queue_duplicates()
+    assert preview["rss_feed_available"] is False
+    assert preview["candidates"] == []
+    remaining = next(item for item in preview["remaining_actions"] if item["key"].startswith(f"episode:{episode['id']}:"))
+    assert remaining["rss_hint_count"] == 0
+
+
 def test_episode_governance_metadata_is_validated_and_persisted(temp_db):
     service = GuestWebService(temp_db.db_path)
 

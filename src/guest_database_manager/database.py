@@ -188,6 +188,195 @@ class GuestDatabase:
         return evidence
 
     @staticmethod
+    def _released_duplicate_candidates_conn(
+        conn: sqlite3.Connection, feed_url: str
+    ) -> List[Dict[str, Any]]:
+        """Find reviewable queue records with a separately released RSS-backed twin."""
+        conn.row_factory = sqlite3.Row
+        rows = [dict(row) for row in conn.execute(
+            """SELECT id, row_version, guest_name, guest_email, episode_title, working_title,
+                      published_title, interview_date,
+                      release_status, release_date, production_status, promotion_status,
+                      source_type, editorial_disposition
+               FROM episodes"""
+        )]
+        feed = [dict(row) for row in conn.execute(
+            """SELECT f.id, f.title, f.published_at, f.content_hash, r.episode_id,
+                      r.status, r.match_method, r.reason
+               FROM rss_feed_items f
+               LEFT JOIN rss_release_reconciliations r ON r.rss_item_id = f.id
+               WHERE f.feed_url = ?
+                 AND f.last_seen_at = (SELECT MAX(last_seen_at) FROM rss_feed_items WHERE feed_url = ?)""",
+            (feed_url, feed_url),
+        )]
+        released: Dict[tuple[str, str, str], List[Dict[str, Any]]] = {}
+        feeds: Dict[str, List[Dict[str, Any]]] = {}
+
+        def identity(row: Dict[str, Any]) -> tuple[str, str, str]:
+            return tuple(_normalized_episode_identity(row.get(key)) for key in (
+                "guest_email", "guest_name", "interview_date"
+            ))
+
+        for row in rows:
+            if _normalized_episode_identity(row["release_status"]) == "released":
+                released.setdefault(identity(row), []).append(row)
+        for item in feed:
+            feeds.setdefault(_normalized_episode_identity(item["title"]), []).append(item)
+
+        candidates: List[Dict[str, Any]] = []
+        for row in rows:
+            if (
+                _normalized_episode_identity(row["release_status"]) != "unplanned"
+                or _normalized_episode_identity(row["editorial_disposition"] or "active") != "active"
+                or _normalized_episode_identity(row["source_type"]) not in {"release_queue", "released_archive"}
+                or str(row["release_date"] or "").strip()
+                or not (
+                    _normalized_episode_identity(row["production_status"]) in {"ready", "recorded", "editing"}
+                    or _normalized_episode_identity(row["promotion_status"]) == "needs_assets"
+                )
+            ):
+                continue
+            key = identity(row)
+            email, name, interview_date = key
+            title = _normalized_episode_identity(row["episode_title"])
+            if not all(key) or "@" not in email:
+                continue
+            matches = released.get(key, [])
+            if len(matches) != 1:
+                continue
+            canonical = matches[0]
+            canonical_title = _normalized_episode_identity(canonical["episode_title"])
+            direct_items = feeds.get(title, []) if title and title != name and title == canonical_title else []
+            linked_items = [
+                item for item in feed
+                if item["episode_id"] == canonical["id"]
+                and item["status"] == "auto_linked"
+                and item["match_method"] == "exact_title"
+                and _normalized_episode_identity(item["title"]) in {
+                    _normalized_episode_identity(canonical[field])
+                    for field in ("episode_title", "working_title", "published_title")
+                }
+            ]
+            if len(direct_items) == 1 and direct_items[0]["match_method"] == "exact_title" and (
+                (direct_items[0]["status"] == "auto_linked" and direct_items[0]["episode_id"] == canonical["id"])
+                or (direct_items[0]["status"] == "review_required"
+                    and direct_items[0]["reason"] == "RSS evidence matches more than one episode")
+            ):
+                item = direct_items[0]
+                evidence_type = "matching_title"
+            elif not direct_items and len(linked_items) == 1 and len(feeds[_normalized_episode_identity(linked_items[0]["title"])]) == 1:
+                item = linked_items[0]
+                evidence_type = "released_record"
+            else:
+                continue
+            try:
+                interview_time = datetime.fromisoformat(interview_date.replace("z", "+00:00")).date()
+                published_at = datetime.fromisoformat(str(item["published_at"]).replace("Z", "+00:00"))
+                canonical_date = datetime.fromisoformat(
+                    str(matches[0]["release_date"] or "").replace("Z", "+00:00")
+                ).date()
+            except ValueError:
+                continue
+            if published_at.tzinfo is None:
+                published_at = published_at.replace(tzinfo=timezone.utc)
+            if (
+                published_at > datetime.now(timezone.utc)
+                or published_at.date() < interview_time
+                or abs((canonical_date - published_at.date()).days) > 3
+            ):
+                continue
+            candidates.append({
+                "episode_id": row["id"],
+                "row_version": row["row_version"],
+                "canonical_id": canonical["id"],
+                "canonical_row_version": canonical["row_version"],
+                "rss_item_id": item["id"],
+                "rss_content_hash": item["content_hash"],
+                "title": row["episode_title"],
+                "canonical_title": canonical["episode_title"],
+                "rss_title": item["title"],
+                "evidence_type": evidence_type,
+                "working_title": row["working_title"],
+                "canonical_working_title": canonical["working_title"],
+                "canonical_published_title": canonical["published_title"],
+                "guest_name": row["guest_name"],
+                "interview_date": row["interview_date"],
+                "published_at": item["published_at"],
+                "canonical_release_date": canonical["release_date"],
+            })
+        return candidates
+
+    def list_released_duplicate_candidates(self, feed_url: str) -> List[Dict[str, Any]]:
+        """Preview potential duplicate queue records without changing them."""
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            return self._released_duplicate_candidates_conn(conn, feed_url)
+
+    def list_queue_rss_review_inputs(self, feed_url: str) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Read episode and current-feed fields used only for review suggestions."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            episodes = [dict(row) for row in conn.execute(
+                """SELECT id, guest_name, guest_email, episode_title, working_title, published_title,
+                          interview_date, release_date, release_status FROM episodes"""
+            )]
+            feed = [dict(row) for row in conn.execute(
+                """SELECT title, description, published_at FROM rss_feed_items
+                   WHERE feed_url = ?
+                     AND last_seen_at = (SELECT MAX(last_seen_at) FROM rss_feed_items WHERE feed_url = ?)
+                   ORDER BY published_at DESC, id""", (feed_url, feed_url),
+            )]
+        return episodes, feed
+
+    def archive_reviewed_released_duplicate(
+        self, *, episode_id: int, row_version: int, canonical_id: int,
+        canonical_row_version: int, rss_item_id: int, rss_content_hash: str,
+        feed_url: str, actor: str,
+    ) -> Dict[str, Any]:
+        """Archive one explicitly approved duplicate after revalidating all evidence."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            candidates = self._released_duplicate_candidates_conn(conn, feed_url)
+            reviewed = next((
+                item for item in candidates
+                if item["episode_id"] == episode_id
+                and item["row_version"] == row_version
+                and item["canonical_id"] == canonical_id
+                and item["canonical_row_version"] == canonical_row_version
+                and item["rss_item_id"] == rss_item_id
+                and item["rss_content_hash"] == rss_content_hash
+            ), None)
+            if not reviewed:
+                raise ValueError("The episode or RSS evidence changed. Refresh the review before approving.")
+            if conn.execute(
+                """SELECT 1 FROM email_outbox WHERE correlation_id = ?
+                   AND status IN ('pending', 'retrying', 'sending') LIMIT 1""",
+                (f"episode:{episode_id}",),
+            ).fetchone():
+                raise ValueError("This episode has a pending communication. Resolve it before archiving.")
+            before = dict(conn.execute("SELECT * FROM episodes WHERE id = ?", (episode_id,)).fetchone())
+            cursor = conn.execute(
+                """UPDATE episodes SET editorial_disposition = 'archive',
+                   row_version = row_version + 1, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND row_version = ?""",
+                (episode_id, row_version),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("The episode changed. Refresh the review before approving.")
+            after = dict(conn.execute("SELECT * FROM episodes WHERE id = ?", (episode_id,)).fetchone())
+            self._append_audit_event_conn(
+                conn, entity_type="episode", entity_id=episode_id,
+                event_type="duplicate_archived", actor=actor, source="action_queue_review",
+                reason=f"Operator approved duplicate of released episode {canonical_id}; RSS item {rss_item_id}.",
+                correlation_id=f"rss-duplicate:{rss_item_id}:episode:{episode_id}",
+                before=before, after=after,
+            )
+            conn.commit()
+            return after
+
+    @staticmethod
     def get_column_value(row: Any, possible_columns: List[str]) -> str:
         """Preserve the legacy import helper while delegating to ``DataMapper``."""
         return DataMapper.get_column_value(row, possible_columns)
