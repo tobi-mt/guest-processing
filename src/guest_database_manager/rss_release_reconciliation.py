@@ -745,16 +745,29 @@ class RSSReleaseReconciler:
         transcript_attempts_this_cycle = 0
         for item_id, match in persisted:
             item = match["item"]
+            episode_release_status = match.get("episode_release_status")
+            match_method = match.get("match_method")
+            date_distance = match.get("date_distance_days")
+            date_is_close = (
+                date_distance is not None
+                and int(date_distance) <= AUTO_RELEASE_MAX_DATE_DISTANCE_DAYS
+            )
+            has_release_confirmation_evidence = (
+                episode_release_status == "scheduled" and date_is_close
+            ) or (
+                episode_release_status == "unplanned"
+                and (
+                    (match_method == "exact_title" and (date_distance is None or date_is_close))
+                    or (match_method == "guest_name_date" and date_is_close)
+                )
+            )
             should_confirm_release = (
                 apply_lifecycle
-                and
-                match.get("episode_id") is not None
+                and match.get("episode_id") is not None
                 and match.get("status") == "review_required"
-                and match.get("match_method") in {"exact_title", "guest_name_date"}
+                and match_method in {"exact_title", "guest_name_date"}
                 and float(match.get("confidence") or 0) >= 0.99
-                and match.get("episode_release_status") == "scheduled"
-                and match.get("date_distance_days") is not None
-                and int(match["date_distance_days"]) <= AUTO_RELEASE_MAX_DATE_DISTANCE_DAYS
+                and has_release_confirmation_evidence
                 and match.get("reason") == "RSS confirms publication but the episode is not marked released"
             )
             should_sync_metadata = apply_lifecycle and match.get("episode_id") is not None and (

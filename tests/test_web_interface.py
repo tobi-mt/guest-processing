@@ -672,6 +672,66 @@ def test_action_queue_omits_episode_with_exact_rss_release_evidence(temp_db):
     assert service.database.get_episode_by_id(episode["id"])["release_status"] == "released"
 
 
+def test_rss_confirms_legacy_archive_episode_without_release_date(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    service.import_episode_file(
+        "MT Guest List - 2020.csv",
+        (
+            b"Name,Email,Website,Topic,Category,Riverside FM Status,Release Date\n"
+            b"Legacy Guest,legacy@example.com,https://example.com,An Old Conversation,History,,\n"
+        ),
+    )
+    episode = service.database.list_episodes()[0]
+
+    assert episode["source_type"] == "released_archive"
+    assert episode["release_status"] == "unplanned"
+    assert episode["production_status"] == "ready"
+    assert any(
+        item["key"] == f"episode:{episode['id']}:schedule"
+        for item in service._build_action_queue(limit=100)["items"]
+    )
+
+    feed = """<?xml version="1.0"?><rss><channel><item>
+      <title>An Old Conversation</title><guid>legacy-release</guid>
+      <pubDate>Mon, 14 Sep 2020 12:00:00 GMT</pubDate>
+      <link>https://example.com/episodes/legacy-release</link>
+    </item></channel></rss>"""
+    result = RSSReleaseReconciler(
+        temp_db.db_path, feed_url="https://example.com/feed.xml"
+    ).reconcile(actor="rss-release-automation", payload=feed, apply_lifecycle=True)
+
+    updated = service.database.get_episode_by_id(episode["id"])
+    assert result["lifecycle_updates"] == 1
+    assert updated["release_status"] == "released"
+    assert updated["production_status"] == "released"
+    assert updated["working_title"] == "An Old Conversation"
+    assert updated["published_title"] == "An Old Conversation"
+    assert not any(
+        item["key"].startswith(f"episode:{episode['id']}:")
+        for item in service._build_action_queue(limit=100)["items"]
+    )
+
+
+def test_rss_does_not_auto_release_fuzzy_unplanned_episode_match(temp_db):
+    episode_id, _ = temp_db.upsert_episode({
+        "guest_name": "Legacy Guest",
+        "episode_title": "A Historic Conversation",
+        "release_status": "unplanned",
+        "source_type": "released_archive",
+    })
+    feed = """<?xml version="1.0"?><rss><channel><item>
+      <title>A Historic Conversations</title><guid>fuzzy-legacy-release</guid>
+      <pubDate>Mon, 14 Sep 2020 12:00:00 GMT</pubDate>
+    </item></channel></rss>"""
+    result = RSSReleaseReconciler(
+        temp_db.db_path, feed_url="https://example.com/feed.xml"
+    ).reconcile(actor="rss-release-automation", payload=feed, apply_lifecycle=True)
+
+    assert result["lifecycle_updates"] == 0
+    assert result["counts"] == {"review_required": 1}
+    assert temp_db.get_episode_by_id(episode_id)["release_status"] == "unplanned"
+
+
 def test_episode_governance_metadata_is_validated_and_persisted(temp_db):
     service = GuestWebService(temp_db.db_path)
 
