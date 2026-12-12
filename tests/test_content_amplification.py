@@ -116,3 +116,87 @@ def test_amplification_click_attribution_and_quote_card(temp_db):
     assert "<svg" in svg
     assert "Quote Guest" in svg
     assert "A Conversation Worth Sharing" in svg
+
+
+def test_amplification_auto_publish_queue_is_idempotent_and_daily_limited(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    first = service.create_episode({"guest_name": "Queue One", "episode_title": "Queue Episode One"})
+    second = service.create_episode({"guest_name": "Queue Two", "episode_title": "Queue Episode Two"})
+    opportunities = [
+        {
+            "episode_id": first["id"], "score": 90,
+            "drafts": {"linkedin": "LinkedIn one", "x": "X one"},
+            "tracked_links": {"linkedin": "https://example.com/one?utm_source=linkedin", "x": "https://example.com/one?utm_source=x"},
+        },
+        {
+            "episode_id": second["id"], "score": 86,
+            "drafts": {"linkedin": "LinkedIn two", "x": "X two"},
+            "tracked_links": {"linkedin": "https://example.com/two?utm_source=linkedin", "x": "https://example.com/two?utm_source=x"},
+        },
+    ]
+    amplifier = service.content_amplification
+
+    queued = amplifier.queue_auto_publish(
+        opportunities, allowed_platforms=["linkedin", "x"], min_score=85, daily_limit=2
+    )
+    duplicate = amplifier.queue_auto_publish(
+        opportunities, allowed_platforms=["linkedin", "x"], min_score=85, daily_limit=2
+    )
+
+    assert queued["queued"] == 2
+    assert duplicate["queued"] == 0
+    assert amplifier.publish_status()["counts"]["queued"] == 2
+
+    claimed = amplifier.claim_due_posts(limit=2)
+    assert len(claimed) == 2
+    amplifier.mark_post_sent(int(claimed[0]["id"]))
+    amplifier.mark_post_failed(
+        int(claimed[1]["id"]), error="webhook unavailable", attempts=1,
+        next_attempt_at=None, terminal=True,
+    )
+    status = amplifier.publish_status()
+    assert status["counts"]["sent"] == 1
+    assert status["counts"]["failed"] == 1
+
+
+def test_amplification_worker_sends_queued_post_to_webhook(temp_db, monkeypatch):
+    import time
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({"guest_name": "Worker Guest", "episode_title": "Worker Episode"})
+    service.content_amplification.queue_auto_publish(
+        [{
+            "episode_id": episode["id"], "score": 90,
+            "drafts": {"linkedin": "Approved LinkedIn draft"},
+            "tracked_links": {"linkedin": "https://example.com/worker?utm_source=linkedin"},
+        }],
+        allowed_platforms=["linkedin"], min_score=85, daily_limit=1,
+    )
+    calls = []
+
+    class StubResponse:
+        def raise_for_status(self):
+            return None
+
+    def fake_post(url, **kwargs):
+        calls.append({"url": url, **kwargs})
+        return StubResponse()
+
+    monkeypatch.setattr("guest_database_manager.web_interface.requests.post", fake_post)
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "true")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "https://hooks.example/amplify")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "linkedin")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "1")
+
+    service.start_amplification_publish_worker(interval_seconds=60)
+    for _ in range(60):
+        if calls:
+            break
+        time.sleep(0.05)
+    service.stop_amplification_publish_worker()
+
+    assert calls
+    assert calls[0]["json"]["platform"] == "linkedin"
+    assert calls[0]["json"]["text"] == "Approved LinkedIn draft"
+    assert calls[0]["json"]["idempotency_key"].startswith(f"amplify:{episode['id']}:linkedin:")
+    assert service.content_amplification.publish_status()["counts"]["sent"] == 1

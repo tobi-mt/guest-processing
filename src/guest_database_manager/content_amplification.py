@@ -184,6 +184,158 @@ class ContentAmplification:
         return bool(os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "").strip())
 
     @staticmethod
+    def autopublish_settings() -> Dict[str, Any]:
+        enabled = os.environ.get(
+            "MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "false"
+        ).strip().lower() == "true"
+        raw_platforms = os.environ.get(
+            "MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS",
+            "linkedin,x,instagram,youtube",
+        )
+        platforms = [
+            item.strip().lower()
+            for item in raw_platforms.split(",")
+            if item.strip().lower() in {"linkedin", "x", "instagram", "youtube", "newsletter"}
+        ]
+        try:
+            min_score = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_MIN_SCORE", "85")))
+        except (TypeError, ValueError):
+            min_score = 85
+        try:
+            daily_limit = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "2")))
+        except (TypeError, ValueError):
+            daily_limit = 2
+        return {
+            "enabled": enabled,
+            "allowed_platforms": platforms,
+            "min_score": max(0, min(100, min_score)),
+            "daily_limit": max(1, min(10, daily_limit)),
+            "webhook_configured": ContentAmplification.publishing_webhook_configured(),
+        }
+
+    def queue_auto_publish(
+        self,
+        opportunities: list[dict[str, Any]],
+        *,
+        allowed_platforms: list[str],
+        min_score: int = 85,
+        daily_limit: int = 2,
+    ) -> Dict[str, int]:
+        """Queue high-confidence drafts for the publishing worker, idempotently."""
+        allowed = [
+            platform for platform in allowed_platforms
+            if platform in {"linkedin", "x", "instagram", "youtube", "newsletter"}
+        ]
+        if not allowed:
+            return {"queued": 0, "skipped": 0}
+        with connect_database(self.db_path) as conn:
+            used_today = int(conn.execute(
+                "SELECT COUNT(*) FROM amplification_posts WHERE DATE(created_at) = DATE('now')"
+            ).fetchone()[0])
+            remaining = max(0, int(daily_limit) - used_today)
+            queued = 0
+            skipped = 0
+            for item in sorted(opportunities, key=lambda value: -int(value.get("score") or 0)):
+                if remaining <= 0:
+                    break
+                if int(item.get("score") or 0) < int(min_score):
+                    continue
+                episode_id = int(item.get("episode_id") or 0)
+                campaign = f"amplify_episode_{episode_id}"
+                for platform in allowed:
+                    if remaining <= 0:
+                        break
+                    text = _text((item.get("drafts") or {}).get(platform))
+                    if not text:
+                        skipped += 1
+                        continue
+                    tracked_link = _text((item.get("tracked_links") or {}).get(platform))
+                    idempotency_key = f"amplify:{episode_id}:{platform}:{campaign}"
+                    cursor = conn.execute(
+                        """INSERT OR IGNORE INTO amplification_posts
+                           (episode_id, platform, campaign, text, tracked_link, idempotency_key, status)
+                           VALUES (?, ?, ?, ?, ?, ?, 'queued')""",
+                        (episode_id, platform, campaign, text, tracked_link, idempotency_key),
+                    )
+                    if cursor.rowcount:
+                        queued += 1
+                        remaining -= 1
+                    else:
+                        skipped += 1
+            conn.commit()
+        return {"queued": queued, "skipped": skipped}
+
+    def claim_due_posts(self, *, limit: int = 5) -> list[Dict[str, Any]]:
+        """Atomically claim queued posts for the publishing worker."""
+        claimed: list[Dict[str, Any]] = []
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT * FROM amplification_posts
+                   WHERE status = 'queued'
+                     AND (next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)
+                   ORDER BY id LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+            for row in rows:
+                cursor = conn.execute(
+                    "UPDATE amplification_posts SET status = 'sending' WHERE id = ? AND status = 'queued'",
+                    (int(row["id"]),),
+                )
+                if cursor.rowcount:
+                    claimed.append(dict(row))
+            conn.commit()
+        return claimed
+
+    def mark_post_sent(self, post_id: int) -> None:
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                "UPDATE amplification_posts SET status = 'sent', sent_at = CURRENT_TIMESTAMP, last_error = '' WHERE id = ?",
+                (int(post_id),),
+            )
+            conn.commit()
+
+    def mark_post_failed(
+        self,
+        post_id: int,
+        *,
+        error: str,
+        attempts: int,
+        next_attempt_at: Optional[str],
+        terminal: bool,
+    ) -> None:
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE amplification_posts
+                   SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ?
+                   WHERE id = ?""",
+                (
+                    "failed" if terminal else "queued",
+                    int(attempts),
+                    _text(error)[:500],
+                    next_attempt_at,
+                    int(post_id),
+                ),
+            )
+            conn.commit()
+
+    def publish_status(self) -> Dict[str, Any]:
+        """Return queue counts and recent publishing attempts for operators."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            counts = {
+                str(row["status"]): int(row["count"])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS count FROM amplification_posts GROUP BY status"
+                ).fetchall()
+            }
+            recent = [dict(row) for row in conn.execute(
+                """SELECT id, episode_id, platform, status, attempts, last_error, created_at, sent_at
+                   FROM amplification_posts ORDER BY id DESC LIMIT 8"""
+            ).fetchall()]
+        return {"counts": counts, "recent": recent, "total": sum(counts.values())}
+
+    @staticmethod
     def _category_medians(performance: list[dict[str, Any]]) -> tuple[Dict[str, float], float]:
         grouped: Dict[str, list[float]] = {}
         all_values: list[float] = []
@@ -403,6 +555,8 @@ class ContentAmplification:
                 if click_performance.get("by_platform") else None
             ),
             "publishing_webhook_configured": self.publishing_webhook_configured(),
+            "autopublish": self.autopublish_settings(),
+            "publish_status": self.publish_status(),
             "opportunities": opportunities[: max(1, min(20, int(limit)))],
         }
 

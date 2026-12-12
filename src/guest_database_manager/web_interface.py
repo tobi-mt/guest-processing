@@ -906,6 +906,8 @@ class GuestWebService:
     _partner_engine_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
     _partner_engine_running: bool = field(default=False, init=False, repr=False)
     _partner_engine_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _amplification_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
+    _amplification_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.database = GuestDatabase(self.db_path)
@@ -936,6 +938,95 @@ class GuestWebService:
     def list_amplification_opportunities(self, *, limit: int = 8, public_base_url: str = "") -> Dict[str, Any]:
         """Return human-reviewable amplification opportunities from verified reach evidence."""
         return self.content_amplification.opportunities(limit=limit, public_base_url=public_base_url)
+
+    def amplification_publish_status(self) -> Dict[str, Any]:
+        """Return auto-publish settings and queue state for operators."""
+        return {
+            "settings": self.content_amplification.autopublish_settings(),
+            "queue": self.content_amplification.publish_status(),
+        }
+
+    def start_amplification_publish_worker(self, *, interval_seconds: float = 300.0) -> None:
+        """Process the approved amplification queue when auto-publish is explicitly enabled."""
+        settings = self.content_amplification.autopublish_settings()
+        if not settings.get("enabled"):
+            return
+        if not settings.get("webhook_configured"):
+            logger.warning("Amplification auto-publish is enabled but no publishing webhook is configured")
+            return
+        if self._amplification_worker_thread and self._amplification_worker_thread.is_alive():
+            return
+        self._amplification_worker_stop = Event()
+        webhook_url = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "").strip()
+        webhook_token = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_TOKEN", "").strip()
+        public_base_url = (
+            os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
+            or "https://guest-processing-production.up.railway.app"
+        )
+
+        def run() -> None:
+            assert self._amplification_worker_stop is not None
+            while not self._amplification_worker_stop.is_set():
+                try:
+                    current = self.content_amplification.autopublish_settings()
+                    if current.get("enabled") and current.get("webhook_configured"):
+                        opportunities = self.content_amplification.opportunities(
+                            limit=8, public_base_url=public_base_url
+                        )
+                        self.content_amplification.queue_auto_publish(
+                            opportunities.get("opportunities") or [],
+                            allowed_platforms=current.get("allowed_platforms") or [],
+                            min_score=int(current.get("min_score") or 85),
+                            daily_limit=int(current.get("daily_limit") or 2),
+                        )
+                        for post in self.content_amplification.claim_due_posts(limit=5):
+                            attempts = int(post.get("attempts") or 0) + 1
+                            headers = {"Content-Type": "application/json"}
+                            if webhook_token:
+                                headers["Authorization"] = f"Bearer {webhook_token}"
+                            try:
+                                response = requests.post(
+                                    webhook_url,
+                                    headers=headers,
+                                    json={
+                                        "episode_id": int(post["episode_id"]),
+                                        "platform": post["platform"],
+                                        "campaign": post["campaign"],
+                                        "text": post["text"],
+                                        "tracked_link": post.get("tracked_link") or "",
+                                        "idempotency_key": post["idempotency_key"],
+                                        "requires_human_approval": False,
+                                    },
+                                    timeout=15,
+                                )
+                                response.raise_for_status()
+                            except requests.RequestException as exc:
+                                next_attempt = (
+                                    datetime.now(timezone.utc) + timedelta(minutes=15 * attempts)
+                                ).replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+                                self.content_amplification.mark_post_failed(
+                                    int(post["id"]),
+                                    error=str(exc)[:500],
+                                    attempts=attempts,
+                                    next_attempt_at=next_attempt,
+                                    terminal=attempts >= 3,
+                                )
+                            else:
+                                self.content_amplification.mark_post_sent(int(post["id"]))
+                except Exception:
+                    logger.exception("Amplification auto-publish cycle failed")
+                self._amplification_worker_stop.wait(max(60.0, float(interval_seconds)))
+
+        self._amplification_worker_thread = Thread(
+            target=run, name="amplification-publisher", daemon=True
+        )
+        self._amplification_worker_thread.start()
+
+    def stop_amplification_publish_worker(self, *, timeout_seconds: float = 5.0) -> None:
+        if self._amplification_worker_stop:
+            self._amplification_worker_stop.set()
+        if self._amplification_worker_thread and self._amplification_worker_thread.is_alive():
+            self._amplification_worker_thread.join(timeout=max(0.0, float(timeout_seconds)))
 
     def get_podcast_insights(
         self, *, include_amplification: bool = False, public_base_url: str = ""
@@ -9543,6 +9634,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if request_path == "/api/amplification/publish/status":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.amplification_publish_status())
+            return
+
         if request_path.startswith("/api/amplification/") and request_path.endswith("/quote-card.svg"):
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
@@ -11976,6 +12074,7 @@ def run_web_interface(
     GuestWebRequestHandler.service.start_learning_worker()
     GuestWebRequestHandler.service.start_transcript_worker()
     GuestWebRequestHandler.service.start_partner_engine_worker()
+    GuestWebRequestHandler.service.start_amplification_publish_worker()
     url = f"http://{host}:{port}"
     print(f"🌐 Starting direct web interface at {url}")
     print(f"🗄️ Using database: {Path(db_path)}")
@@ -11992,4 +12091,5 @@ def run_web_interface(
         GuestWebRequestHandler.service.stop_learning_worker()
         GuestWebRequestHandler.service.stop_transcript_worker()
         GuestWebRequestHandler.service.stop_partner_engine_worker()
+        GuestWebRequestHandler.service.stop_amplification_publish_worker()
         server.server_close()

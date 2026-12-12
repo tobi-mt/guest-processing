@@ -316,3 +316,5 @@
 .amplification-publish{display:flex;flex-wrap:wrap;align-items:end;gap:8px;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)}
 .amplification-publish label{display:grid;gap:4px;font-size:.78rem;color:var(--muted);min-width:170px}
 .amplification-publish select{padding:8px 10px;border-radius:10px}
+.amplification-status{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:12px}
+.amplification-status .field-hint{margin:0}

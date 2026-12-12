@@ -1937,6 +1937,37 @@ class SchemaManager:
             "ON amplification_clicks(episode_id, platform)"
         )
 
+    @staticmethod
+    def _migration_049_amplification_publish_queue(conn: sqlite3.Connection) -> None:
+        """Persist the review-first amplification publishing queue."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS amplification_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                episode_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                campaign TEXT NOT NULL,
+                text TEXT NOT NULL,
+                tracked_link TEXT NOT NULL DEFAULT '',
+                idempotency_key TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK(status IN ('queued', 'sending', 'sent', 'failed', 'cancelled')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TIMESTAMP,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_at TIMESTAMP,
+                FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_amplification_posts_due "
+            "ON amplification_posts(status, next_attempt_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_amplification_posts_created "
+            "ON amplification_posts(created_at, platform)"
+        )
+
 
     @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -1992,6 +2023,7 @@ class SchemaManager:
             (46, "podcast_reach_release_hardening", SchemaManager._migration_046_podcast_reach_release_hardening),
             (47, "rss_transcript_ingestion", SchemaManager._migration_047_rss_transcript_ingestion),
             (48, "amplification_attribution", SchemaManager._migration_048_amplification_attribution),
+            (49, "amplification_publish_queue", SchemaManager._migration_049_amplification_publish_queue),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:
