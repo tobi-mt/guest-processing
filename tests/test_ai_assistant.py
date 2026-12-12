@@ -380,7 +380,7 @@ def test_scheduling_copilot_retries_truncated_json_with_larger_budget(monkeypatc
 
     result = copilot._call_openai({"recommendations": []})
 
-    assert budgets == [1200, 2400]
+    assert budgets == [2400, 3600]
     assert result["status"] == "active"
     assert result["analyses"][0]["summary"] == "complete"
 
@@ -401,6 +401,6 @@ def test_scheduling_copilot_falls_back_after_repeated_truncation(monkeypatch):
 
     result = copilot._call_openai({"recommendations": []})
 
-    assert budgets == [1200, 2400]
+    assert budgets == [2400, 3600]
     assert result["status"] == "fallback"
     assert result["analyses"] == []

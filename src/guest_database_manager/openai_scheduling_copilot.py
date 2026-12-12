@@ -373,10 +373,9 @@ class OpenAISchedulingCopilot:
             "Be concise and evidence-led."
         )
         last_error: Exception | None = None
-        # Four grounded analyses need more than 700 output tokens. If the model
-        # still returns truncated JSON, retry once with a larger budget instead
-        # of discarding the whole copilot result.
-        for max_output_tokens in (1200, 2400):
+        # Four grounded analyses need roughly 2k output tokens. Start with a
+        # realistic budget and retry once only if the model still truncates.
+        for max_output_tokens in (2400, 3600):
             try:
                 response = requests.post(
                     self.base_url,
