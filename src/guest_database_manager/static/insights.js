@@ -374,7 +374,7 @@ function renderEpisodePerformance(episodes, platformItems) {
     const key = String(item.title || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     titleCounts.set(key, (titleCounts.get(key) || 0) + 1);
   });
-  const releaseLabel = (value) => String(value || "").slice(0, 10) || "Not recorded";
+  const releaseLabel = (value) => String(value || "").slice(0, 10) || "Not marked released";
   const rowMarkup = (item) => {
     const metrics = item.metrics || {};
     const measured = isMeasured(item);
@@ -407,9 +407,13 @@ function renderEpisodePerformance(episodes, platformItems) {
       : `${item.category || "Category not set"} · released ${releaseLabel(item.release_date)}`;
     return `<tr><td><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(context)}</small></td><td>${escapeHtml(releaseLabel(item.release_date))}</td><td>${activity}</td><td>${escapeHtml(depth)}</td><td>${freshness}<small>${escapeHtml(identity)}</small></td></tr>`;
   };
+  const releasedRows = rows.filter((item) => Boolean(item.release_date));
+  const releasedCount = releasedRows.length;
   const measuredCount = rows.filter(isMeasured).length;
-  const awaitingCount = rows.length - measuredCount;
-  const summary = `${rows.length} episode${rows.length === 1 ? "" : "s"} · ${measuredCount} with measured lifetime activity${awaitingCount ? ` · ${awaitingCount} awaiting episode-level data` : ""}`;
+  const measuredReleasedCount = releasedRows.filter(isMeasured).length;
+  const awaitingCount = releasedCount - measuredReleasedCount;
+  const extraMeasuredCount = measuredCount - measuredReleasedCount;
+  const summary = `${releasedCount} released episode${releasedCount === 1 ? "" : "s"} · ${measuredReleasedCount} with measured lifetime activity${awaitingCount ? ` · ${awaitingCount} awaiting episode-level data` : ""}${extraMeasuredCount ? ` · ${extraMeasuredCount} additional measured record${extraMeasuredCount === 1 ? "" : "s"} not marked released` : ""}`;
   target.innerHTML = `<div class="episode-table-tools"><p class="episode-table-summary">${escapeHtml(summary)}</p><label class="toolbar-field episode-search-field"><span>Find episode</span><input type="search" data-episode-search placeholder="Search title, category, or release year" /></label></div><div class="episode-table-scroll"><table class="episode-table"><thead><tr><th>Episode</th><th>Released</th><th>Activity</th><th>Depth</th><th>Coverage</th></tr></thead><tbody>${rows.map(rowMarkup).join("")}</tbody></table></div><p class="field-hint">Every released episode is listed. “Not measured” means no provider has returned episode-level rows yet; it is not shown as zero.</p>`;
   const search = target.querySelector?.("[data-episode-search]");
   if (search) {
