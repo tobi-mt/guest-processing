@@ -6,6 +6,7 @@ from guest_database_manager.maintenance import (
     build_integrity_report,
     build_sqlite_scale_report,
     is_database_ready,
+    prune_pre_deploy_backups,
     verify_backup_restore,
 )
 
@@ -61,3 +62,50 @@ def test_duplicate_review_findings_do_not_make_service_unready():
 def test_invalid_lifecycle_state_makes_service_unready():
     report = {"sqlite_integrity": ["ok"], "findings": {"invalid_release_status": 1}}
     assert not is_database_ready(report)
+
+
+def test_prune_pre_deploy_backups_keeps_newest_three(tmp_path):
+    stamps = [
+        "20261212T100000Z",
+        "20261212T110000Z",
+        "20261212T120000Z",
+        "20261212T130000Z",
+        "20261212T140000Z",
+    ]
+    for stamp in stamps:
+        (tmp_path / f"guest_database.pre-deploy-{stamp}.db").write_bytes(b"snapshot")
+    (tmp_path / "guest_database.pre-analytics-oauth-20260925T112827Z.db").write_bytes(b"other")
+    (tmp_path / "guest_database.db").write_bytes(b"live")
+
+    result = prune_pre_deploy_backups(tmp_path, keep=3)
+
+    assert result["status"] == "ok"
+    assert result["kept"] == [
+        "guest_database.pre-deploy-20261212T140000Z.db",
+        "guest_database.pre-deploy-20261212T130000Z.db",
+        "guest_database.pre-deploy-20261212T120000Z.db",
+    ]
+    assert result["deleted"] == [
+        "guest_database.pre-deploy-20261212T110000Z.db",
+        "guest_database.pre-deploy-20261212T100000Z.db",
+    ]
+    remaining = sorted(path.name for path in tmp_path.iterdir())
+    assert "guest_database.pre-analytics-oauth-20260925T112827Z.db" in remaining
+    assert "guest_database.db" in remaining
+    assert len([name for name in remaining if "pre-deploy" in name]) == 3
+
+
+def test_prune_pre_deploy_backups_handles_missing_directory(tmp_path):
+    result = prune_pre_deploy_backups(tmp_path / "absent", keep=3)
+
+    assert result["status"] == "no_backup_directory"
+    assert result["deleted"] == []
+
+
+def test_prune_pre_deploy_backups_rejects_non_positive_keep(tmp_path):
+    try:
+        prune_pre_deploy_backups(tmp_path, keep=0)
+    except ValueError as exc:
+        assert "at least 1" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")

@@ -75,7 +75,7 @@ from guest_database_manager.google_service_account_calendar import (
 )
 from guest_database_manager.openai_scheduling_copilot import OpenAISchedulingCopilot, build_month_context
 from guest_database_manager.security import LoginRateLimiter, SessionError, SessionSigner, role_allows
-from guest_database_manager.maintenance import build_integrity_report, is_database_ready
+from guest_database_manager.maintenance import build_integrity_report, is_database_ready, prune_pre_deploy_backups
 from guest_database_manager.metrics import build_operational_metrics
 from guest_database_manager.partner_intelligence import PartnerIntelligence, PartnerIntelligenceError
 from guest_database_manager.partner_discovery import curated_signals
@@ -12209,6 +12209,16 @@ def run_web_interface(
 ) -> None:
     """Run the direct web interface server."""
     server = create_web_server(host=host, port=port, db_path=db_path)
+    try:
+        retention = prune_pre_deploy_backups(Path(db_path).parent / "backups", keep=3)
+        if retention.get("deleted"):
+            logger.info(
+                "Pruned %s pre-deploy backup(s); kept %s",
+                len(retention["deleted"]),
+                len(retention.get("kept") or []),
+            )
+    except Exception:
+        logger.exception("Pre-deploy backup retention failed")
     GuestWebRequestHandler.service.start_outbox_worker()
     GuestWebRequestHandler.service.start_learning_worker()
     GuestWebRequestHandler.service.start_transcript_worker()

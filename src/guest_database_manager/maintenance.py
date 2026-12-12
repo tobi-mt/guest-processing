@@ -1,4 +1,4 @@
-"""Read-only database integrity and backup verification utilities."""
+"""Database integrity, backup verification, and backup-retention utilities."""
 
 from __future__ import annotations
 
@@ -189,6 +189,51 @@ def verify_backup_restore(db_path: str | Path) -> dict[str, Any]:
             "restored_counts": restored_report["counts"],
             "restored_integrity": restored_report["sqlite_integrity"],
         }
+
+
+PRE_DEPLOY_BACKUP_PATTERN = "guest_database.pre-deploy-*.db"
+
+
+def prune_pre_deploy_backups(backups_dir: str | Path, *, keep: int = 3) -> dict[str, Any]:
+    """Delete older pre-deploy snapshots, keeping the newest ``keep`` files.
+
+    Backup names embed a UTC timestamp (``...pre-deploy-YYYYMMDDTHHMMSSZ.db``),
+    so a reverse name sort is chronological. Other backup types are untouched.
+    """
+    if keep < 1:
+        raise ValueError("keep must be at least 1")
+    directory = Path(backups_dir)
+    if not directory.is_dir():
+        return {
+            "status": "no_backup_directory",
+            "directory": str(directory),
+            "keep": keep,
+            "kept": [],
+            "deleted": [],
+            "failed": [],
+        }
+    candidates = sorted(
+        (path for path in directory.glob(PRE_DEPLOY_BACKUP_PATTERN) if path.is_file()),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    kept = [path.name for path in candidates[:keep]]
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for path in candidates[keep:]:
+        try:
+            path.unlink()
+            deleted.append(path.name)
+        except OSError as exc:
+            failed.append({"file": path.name, "error": str(exc)})
+    return {
+        "status": "ok" if not failed else "partial",
+        "directory": str(directory),
+        "keep": keep,
+        "kept": kept,
+        "deleted": deleted,
+        "failed": failed,
+    }
 
 
 def build_sqlite_scale_report(db_path: str | Path) -> dict[str, Any]:
