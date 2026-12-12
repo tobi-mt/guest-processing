@@ -1979,6 +1979,38 @@ class SchemaManager:
         ):
             SchemaManager._add_column_if_missing(conn, "amplification_posts", name, declaration)
 
+    @staticmethod
+    def _migration_051_social_analytics(conn: sqlite3.Connection) -> None:
+        """Store social-audience snapshots and retire the discontinued Luminary app."""
+        conn.execute("DELETE FROM podcast_platform_registry WHERE platform_key = 'luminary'")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_audience_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                account TEXT NOT NULL DEFAULT '',
+                snapshot_date TEXT NOT NULL,
+                followers INTEGER,
+                following INTEGER,
+                posts INTEGER,
+                impressions INTEGER,
+                impressions_unique INTEGER,
+                views INTEGER,
+                views_unique INTEGER,
+                likes INTEGER,
+                comments INTEGER,
+                shares INTEGER,
+                saves INTEGER,
+                source TEXT NOT NULL,
+                error_code TEXT NOT NULL DEFAULT '',
+                captured_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(platform, snapshot_date)
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_snapshots_date "
+            "ON social_audience_snapshots(snapshot_date DESC)"
+        )
+
 
     @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -2036,6 +2068,7 @@ class SchemaManager:
             (48, "amplification_attribution", SchemaManager._migration_048_amplification_attribution),
             (49, "amplification_publish_queue", SchemaManager._migration_049_amplification_publish_queue),
             (50, "amplification_provider_reconciliation", SchemaManager._migration_050_amplification_provider_reconciliation),
+            (51, "social_analytics_and_registry_cleanup", SchemaManager._migration_051_social_analytics),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

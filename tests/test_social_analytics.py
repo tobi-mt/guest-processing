@@ -1,0 +1,110 @@
+from guest_database_manager.bundle_social import BundleSocialError
+from guest_database_manager.social_analytics import SocialAnalyticsCollector
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
+
+
+class FakeBundle:
+    def __init__(self, *, payloads=None, blocked=False):
+        self.payloads = payloads or {}
+        self.blocked = blocked
+        self.calls = []
+
+    def account_analytics(self, platform):
+        self.calls.append(platform)
+        if self.blocked:
+            raise BundleSocialError(
+                "Bundle.social rejected the request (HTTP 403): Analytics access is disabled for your subscription tier."
+            )
+        return self.payloads.get(platform, {"socialAccount": {"username": platform}, "items": []})
+
+
+def test_bluesky_public_snapshot_is_stored_and_rendered(temp_db):
+    collector = SocialAnalyticsCollector(
+        temp_db.db_path,
+        http_get=lambda *args, **kwargs: FakeResponse(
+            {"followersCount": 26, "followsCount": 2, "postsCount": 1218}
+        ),
+    )
+
+    result = collector.collect_bluesky(actor="test", handle="mirrortalk.bsky.social")
+    dashboard = collector.dashboard()
+
+    assert result["status"] == "collected"
+    bluesky = next(item for item in dashboard["channels"] if item["platform"] == "bluesky")
+    assert bluesky["status"] == "current"
+    assert bluesky["account"] == "mirrortalk.bsky.social"
+    assert bluesky["metrics"]["followers"] == 26
+    assert bluesky["metrics"]["posts"] == 1218
+    assert bluesky["history"][-1]["followers"] == 26
+    assert collector.due() is False
+
+
+def test_bundle_analytics_plan_block_marks_every_channel_without_repeated_calls(temp_db):
+    bundle = FakeBundle(blocked=True)
+    collector = SocialAnalyticsCollector(temp_db.db_path)
+
+    results = collector.collect_bundle(bundle, actor="test")
+    dashboard = collector.dashboard()
+
+    assert [item["status"] for item in results] == ["plan_required"] * len(results)
+    assert bundle.calls == ["linkedin"]
+    statuses = {item["platform"]: item["status"] for item in dashboard["channels"]}
+    assert statuses["instagram"] == "plan_required"
+    assert statuses["bluesky"] == "plan_required"
+
+
+def test_bundle_analytics_snapshot_persists_normalized_metrics(temp_db):
+    bundle = FakeBundle(
+        payloads={
+            "instagram": {
+                "socialAccount": {"username": "mirrortalk.podcast"},
+                "items": [
+                    {
+                        "followers": 1234,
+                        "impressions": 9000,
+                        "views": 4000,
+                        "likes": 210,
+                        "comments": 17,
+                        "postCount": 88,
+                    }
+                ],
+            }
+        }
+    )
+    collector = SocialAnalyticsCollector(temp_db.db_path)
+
+    collector.collect_bundle(bundle, actor="test")
+    dashboard = collector.dashboard()
+
+    instagram = next(item for item in dashboard["channels"] if item["platform"] == "instagram")
+    assert instagram["status"] == "current"
+    assert instagram["account"] == "mirrortalk.podcast"
+    assert instagram["metrics"] == {
+        "followers": 1234,
+        "posts": 88,
+        "impressions": 9000,
+        "views": 4000,
+        "likes": 210,
+        "comments": 17,
+    }
+
+
+def test_youtube_channel_is_marked_covered_when_analytics_live_elsewhere(temp_db):
+    collector = SocialAnalyticsCollector(temp_db.db_path)
+
+    dashboard = collector.dashboard()
+    youtube = next(item for item in dashboard["channels"] if item["platform"] == "youtube")
+
+    assert youtube["status"] == "covered_by_youtube_analytics"
+    assert dashboard["collected_platforms"] == 1
+    assert dashboard["expected_platforms"] == 9

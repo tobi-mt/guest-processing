@@ -125,7 +125,18 @@ class PodcastSourceMonitor:
             evidence: dict[str, Any] = {}
             error_code = ""
             try:
-                request = Request(url, headers={"User-Agent": "MirrorTalkSourceMonitor/1.0"})
+                request = Request(
+                    url,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/131.0.0.0 Safari/537.36 MirrorTalkSourceMonitor/1.0"
+                        ),
+                        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
+                )
                 with urlopen(request, timeout=15) as response:  # noqa: S310 - fixed allow-listed URLs
                     payload = response.read(512_000)
                     evidence = {"http_status": int(response.status), "content_type": str(response.headers.get("Content-Type") or "")}

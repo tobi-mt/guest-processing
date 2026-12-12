@@ -120,6 +120,17 @@ class BundleSocialClient:
         """Fetch the provider post by our stable reference key."""
         return self._request("GET", f"post/reference-key/{quote(reference_key, safe='')}")
 
+    def account_analytics(self, platform: str) -> Dict[str, Any]:
+        """Return normalized account analytics; requires a paid Bundle.social plan."""
+        network = PLATFORM_MAP.get(str(platform or "").strip().lower())
+        if not network:
+            raise BundleSocialError("Unsupported analytics platform.")
+        return self._request(
+            "GET",
+            "analytics/social-account",
+            params={"teamId": self.team_id, "platformType": network},
+        )
+
     @staticmethod
     def network_for(platform: str) -> str:
         return PLATFORM_MAP.get(str(platform or "").strip().lower(), "")

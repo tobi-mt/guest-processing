@@ -88,6 +88,7 @@ from guest_database_manager.podcast_advisory import PodcastAdvisory
 from guest_database_manager.growth_decision_intelligence import GrowthDecisionIntelligence
 from guest_database_manager.podcast_analytics_connectors import AnalyticsConnectorError, PodcastAnalyticsConnectors
 from guest_database_manager.podcast_source_monitor import PodcastSourceMonitor
+from guest_database_manager.social_analytics import SocialAnalyticsCollector
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -929,6 +930,9 @@ class GuestWebService:
         self.podcast_advisory = PodcastAdvisory(self.db_path)
         self.growth_decision_intelligence = GrowthDecisionIntelligence(self.db_path)
         self.podcast_source_monitor = PodcastSourceMonitor(self.db_path)
+        self.social_analytics = SocialAnalyticsCollector(
+            self.db_path, bundle_factory=self._bundle_social_client
+        )
         self.podcast_analytics_connectors = PodcastAnalyticsConnectors(self.db_path)
         self.public_ratings = PublicRatingsCollector(self.db_path)
         self.podcast_release_readiness = PodcastReachReleaseReadiness(self.db_path)
@@ -1224,6 +1228,7 @@ class GuestWebService:
         if dashboard["quality"]["status"] == "no_data" and coverage["public_available"]:
             dashboard["quality"]["status"] = "public_only"
         dashboard["source_coverage"] = coverage
+        dashboard["social_media"] = self.social_analytics.dashboard()
         dashboard["analytics_connectors"] = self.podcast_analytics_connectors.status()
         dashboard["analytics_connectors"]["public_ratings"] = self.public_ratings.status()
         dashboard["release_readiness"] = self.podcast_release_readiness.report()
@@ -1309,6 +1314,7 @@ class GuestWebService:
             "youtube": {"status": "not_connected"},
             "openpodcast": {"status": "not_configured"},
             "website_player": {"status": "not_configured"},
+            "social": {"status": "not_collected"},
         }
         try:
             result["youtube"] = self.sync_google_analytics(actor=actor, force=True)
@@ -1331,6 +1337,11 @@ class GuestWebService:
                 result["website_player"] = {
                     "status": "needs_setup", "error_code": getattr(exc, "code", "") or "sync_failed",
                 }
+        try:
+            result["social"] = self.social_analytics.collect(actor=actor)
+        except Exception:
+            logger.exception("Social analytics collection failed")
+            result["social"] = {"status": "failed"}
         result["local_collectors"] = self.podcast_analytics_connectors.status()["local_collectors"]
         return result
 
@@ -2167,6 +2178,11 @@ class GuestWebService:
                         )
                     except Exception:
                         logger.exception("Website player analytics synchronization failed")
+                    try:
+                        if self.social_analytics.due():
+                            self.social_analytics.collect(actor="podcast-analytics-automation")
+                    except Exception:
+                        logger.exception("Social analytics collection failed")
                 try:
                     self._schedule_public_ratings(actor="podcast-analytics-automation")
                 except Exception:

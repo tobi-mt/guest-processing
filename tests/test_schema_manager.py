@@ -18,7 +18,7 @@ def test_migrations_apply_to_empty_database_and_are_idempotent(tmp_path):
     SchemaManager.create_tables(str(db_path))
     SchemaManager.create_tables(str(db_path))
 
-    assert _versions(db_path) == list(range(1, 51))
+    assert _versions(db_path) == list(range(1, 52))
     with sqlite3.connect(db_path) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         guest_columns = {row[1] for row in conn.execute("PRAGMA table_info(guests)")}
@@ -56,9 +56,10 @@ def test_migrations_apply_to_empty_database_and_are_idempotent(tmp_path):
         "guest_communication_contacts",
         "podcast_platform_registry",
         "analytics_job_leases",
+        "social_audience_snapshots",
     } <= tables
     assert {"distribution_mode", "analytics_mode", "directory_source"} <= platform_columns
-    assert platform_count == 38
+    assert platform_count == 37
     assert {"normalized_name", "normalized_email", "row_version", "identity_status", "owner", "marketing_opt_in"} <= guest_columns
     assert {
         "working_title",
