@@ -55,8 +55,42 @@
     if (!response.ok) throw new Error(payload.error || 'Request failed');
     return payload;
   }
+  function renderEngineStatus(engine) {
+    const target = $('#partner-engine-status');
+    if (!target) return;
+    const last = engine?.last_run || {};
+    const details = last.details || {};
+    const errors = Array.isArray(details.errors) ? details.errors : [];
+    const running = Boolean(engine?.running);
+    const state = running ? 'Researching now' : (last.status ? last.status.replaceAll('_', ' ') : 'Not run yet');
+    const stateTone = running ? 'pending' : last.status === 'completed' ? 'success' : last.status ? 'warning' : '';
+    const when = last.started_at ? new Date(last.started_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : 'Never';
+    const interval = Number(engine?.interval_seconds || 86400);
+    const schedule = engine?.enabled ? `Automatic every ${Math.max(1, Math.round(interval / 3600))}h` : 'Manual only';
+    target.innerHTML = `<dl class="partner-engine-grid"><div><dt>State</dt><dd><span class="status-chip ${stateTone}">${escape(state)}</span></dd></div><div><dt>Last run</dt><dd>${escape(when)}</dd></div><div><dt>Schedule</dt><dd>${escape(schedule)}</dd></div><div><dt>Prospects processed</dt><dd>${escape(details.prospects_processed ?? 0)}</dd></div><div><dt>Enriched</dt><dd>${escape(details.enriched ?? 0)}</dd></div><div><dt>Contact candidates</dt><dd>${escape(details.contact_candidates ?? 0)}</dd></div><div><dt>Pitches drafted</dt><dd>${escape(details.drafts_created ?? 0)}</dd></div><div><dt>Errors</dt><dd>${escape(errors.length)}</dd></div></dl><p class="field-hint">${escape(engine?.apollo_live_enabled ? 'Apollo live enrichment is enabled for recipient discovery.' : 'Apollo live enrichment is unavailable; public-source research remains available.')} The engine never sends, selects a recipient, or approves a pitch.</p>${errors.length ? `<details class="partner-secondary-tools"><summary>${escape(errors.length)} issue${errors.length === 1 ? '' : 's'} from the last run</summary><ul>${errors.slice(0, 5).map((item) => `<li>${escape(item.error || 'Unknown error')}</li>`).join('')}</ul></details>` : ''}`;
+    const button = $('#partner-engine-run');
+    if (button) {
+      button.disabled = running;
+      button.textContent = running ? 'Researching…' : 'Run research cycle';
+    }
+  }
+
+  async function pollEngine() {
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      const status = await request('/api/partners/engine/status');
+      renderEngineStatus(status);
+      if (!status.running) {
+        await load();
+        return status;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    return null;
+  }
+
   async function load() {
-    const [data, suggestionData] = await Promise.all([request('/api/partners'), request('/api/partners/suggestions')]);
+    const [data, suggestionData, engine] = await Promise.all([request('/api/partners'), request('/api/partners/suggestions'), request('/api/partners/engine/status')]);
+    renderEngineStatus(engine);
     const reach = data.reach_proof || {};
     const formatCount = (value) => Number(value || 0).toLocaleString();
     const reachSummary = reach.lifetime_downloads_plays_views
@@ -106,6 +140,25 @@
   $('#prospects').addEventListener('click', async (event) => { const button = event.target.closest('[data-review], [data-outcome], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-draft], [data-approve-handoff], [data-handoff]'); if (!button) return; const prospectId = button.closest('.partner-card')?.dataset.prospectId; try { button.disabled = true; if (button.dataset.review) await request(`/api/partner-pitches/${button.dataset.review}/review`, {method:'POST', body:JSON.stringify({decision:button.dataset.decision})}); else if (button.dataset.researchContact) await request(`/api/partners/${button.dataset.researchContact}/research-contact`, {method:'POST', body:'{}'}); else if (button.dataset.automate) await request(`/api/partners/${button.dataset.automate}/automate`, {method:'POST', body:'{}'}); else if (button.dataset.analyze) await request(`/api/partners/${button.dataset.analyze}/analyze`, {method:'POST', body:'{}'}); else if (button.dataset.selectContact) await request(`/api/partners/${button.dataset.selectContact}/select-contact`, {method:'POST', body:JSON.stringify({candidate_id:Number(button.dataset.candidate)})}); else if (button.dataset.selectDraft) await request(`/api/partner-pitches/${button.dataset.selectDraft}/select`, {method:'POST', body:'{}'}); else if (button.dataset.approveHandoff) await request(`/api/partner-pitches/${button.dataset.approveHandoff}/approve-handoff`, {method:'POST', body:'{}'}); else if (button.dataset.handoff) await request(`/api/partner-pitches/${button.dataset.handoff}/handoff`, {method:'POST', body:'{}'}); else { const outcome = $(`[data-outcome-select="${button.dataset.outcome}"]`).value; await request(`/api/partners/${button.dataset.outcome}/outcomes`, {method:'POST', body:JSON.stringify({outcome, pitch_draft_id:Number(button.dataset.pitch)})}); } $('#message').textContent = 'Partner workflow updated.'; const changesStage = button.dataset.selectContact || button.dataset.researchContact || button.dataset.selectDraft || button.dataset.approveHandoff || button.dataset.handoff; await reloadAndReveal(prospectId, {clearFilters:Boolean(changesStage)}); } catch (error) { $('#message').textContent = error.message; button.disabled = false; } });
   $('#prospect-form').addEventListener('submit', async (event) => { event.preventDefault(); const target = event.currentTarget; const form = new FormData(target); try { const result = await request('/api/partners', {method:'POST', body:JSON.stringify(Object.fromEntries(form))}); $('#message').textContent = 'Research record created.'; target.reset(); await reloadAndReveal(result.id, {clearFilters:true}); } catch (error) { $('#message').textContent = error.message; } });
   $('#partner-search').addEventListener('input', filterProspects);
+  $('#partner-engine-run')?.addEventListener('click', async () => {
+    const button = $('#partner-engine-run');
+    button.disabled = true;
+    button.textContent = 'Researching…';
+    $('#message').textContent = 'Partner engine started. Researching public sources and preparing review items…';
+    try {
+      const result = await request('/api/partners/engine/run', {method:'POST', body:'{}'});
+      if (result.status === 'running') {
+        $('#message').textContent = 'A partner research cycle is already running.';
+      }
+      await pollEngine();
+      $('#message').textContent = 'Partner research cycle finished. Review the new evidence, recipients, and drafts below.';
+    } catch (error) {
+      $('#message').textContent = error.message;
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Run research cycle';
+    }
+  });
   $('#partner-stage-filters').addEventListener('click', (event) => { const button = event.target.closest('[data-stage-filter]'); if (!button) return; setActiveStage(button.dataset.stageFilter); filterProspects({revealStage:true}); $('#partner-review-queue').scrollIntoView({block:'start'}); });
   $('#clear-partner-filters').addEventListener('click', showAllPartners);
   $('#apollo-import-form').addEventListener('submit', async (event) => { event.preventDefault(); const target = event.currentTarget; const file = target.elements.apollo_csv.files[0]; if (!file) return; const summary = $('#apollo-import-summary'); try { const csvText = await file.text(); const preview = await request('/api/partners/apollo-import/preview', {method:'POST', body:JSON.stringify({csv_text:csvText})}); summary.textContent = `${preview.usable_contacts} usable contacts across ${preview.organisations} organisations; ${preview.high_confidence} high-confidence and ${preview.catch_all} catch-all addresses.`; if (!window.confirm(`Import Apollo contacts?\n\n${preview.usable_contacts} candidates across ${preview.organisations} organisations.\n${preview.catch_all} catch-all addresses will be marked medium confidence.\nNo recipient will be selected and no email will be sent.`)) return; const result = await request('/api/partners/apollo-import', {method:'POST', body:JSON.stringify({csv_text:csvText})}); summary.textContent = `Imported ${result.added_candidates} candidates and created ${result.created_prospects} research records; ${result.skipped} duplicates or suppressed contacts skipped.`; target.reset(); await load(); } catch (error) { summary.textContent = error.message; } });

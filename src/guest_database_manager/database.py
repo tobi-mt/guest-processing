@@ -3073,6 +3073,27 @@ class GuestDatabase:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("Automation run was already finalized or does not exist")
+
+    def latest_automation_run(self, automation_type: str) -> Optional[Dict[str, Any]]:
+        """Return the most recent run for one automation type, including parsed details."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM automation_runs WHERE automation_type = ? ORDER BY id DESC LIMIT 1",
+                (automation_type,),
+            ).fetchone()
+            if not row:
+                return None
+            result = dict(row)
+            raw_details = result.pop("details_json", None)
+            if raw_details:
+                try:
+                    result["details"] = loads(raw_details)
+                except (TypeError, ValueError):
+                    result["details"] = {}
+            else:
+                result["details"] = {}
+            return result
             conn.commit()
 
     def get_email_outbox_count(self) -> int:

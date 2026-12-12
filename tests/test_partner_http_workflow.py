@@ -149,3 +149,32 @@ def test_partner_http_api_rejects_invalid_inputs_without_partial_records(monkeyp
         partners = session.get(f"{base_url}/api/partners", timeout=5)
         assert partners.status_code == 200
         assert partners.json()["prospects"] == []
+
+
+def test_partner_engine_status_and_run_routes(monkeypatch, temp_db):
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    with running_server(temp_db.db_path) as base_url:
+        session, headers = authenticated_session(monkeypatch, base_url)
+        status = session.get(f"{base_url}/api/partners/engine/status", timeout=5)
+        assert status.status_code == 200
+        assert "enabled" in status.json()
+        assert "last_run" in status.json()
+
+        with patch.object(
+            GuestWebService,
+            "start_partner_engine_cycle",
+            return_value={"status": "started"},
+        ):
+            run = post(session, base_url, "/api/partners/engine/run", {}, headers)
+            assert run.status_code == 202
+            assert run.json()["status"] == "started"
+
+        missing_csrf = session.post(
+            f"{base_url}/api/partners/engine/run", json={}, timeout=5
+        )
+        assert missing_csrf.status_code == 403

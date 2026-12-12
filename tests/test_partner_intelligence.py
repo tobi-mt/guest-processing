@@ -282,3 +282,91 @@ def test_partner_prospect_suggests_relevant_decision_maker_roles(tmp_path: Path)
 
     assert "Programme Director" in roles
     assert "Partnerships Manager" in roles
+
+
+def test_partner_engine_runs_bounded_research_and_prepares_review_items(tmp_path: Path, monkeypatch):
+    """One engine cycle should enrich, score, research a recipient, and draft without sending."""
+    service = GuestWebService(tmp_path / "partner-engine.db")
+    monkeypatch.setattr(
+        "guest_database_manager.web_interface.curated_signals",
+        lambda: [],
+    )
+    prospect = service.partner_intelligence.create_prospect(
+        {
+            "organisation_name": "Hope Press",
+            "website": "https://hope.example",
+            "contact_name": "Ava",
+            "contact_email": "ava@hope.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A values-aligned publisher with a timely resilience programme.",
+        },
+        actor="tester",
+    )
+    service.partner_intelligence.add_evidence(
+        prospect["id"],
+        {
+            "source_url": "https://hope.example/news",
+            "source_title": "News",
+            "fact_text": "Hope Press announced a new resilience and purpose book launch.",
+        },
+        actor="tester",
+    )
+    service.partner_intelligence.add_evidence(
+        prospect["id"],
+        {
+            "source_url": "https://publisher.example/releases",
+            "source_title": "Release",
+            "fact_text": "The publisher confirmed a new programme supporting personal growth and community healing.",
+        },
+        actor="tester",
+    )
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "enrich_from_free_sources",
+        lambda prospect_id, *, actor: service.partner_intelligence.get_prospect(prospect_id),
+    )
+
+    def fake_analyze(prospect_id: int, *, actor: str, episode_context=None, pitch_preferences=None):
+        with service.partner_intelligence.database._connect() as conn:
+            conn.execute(
+                "UPDATE partner_prospects SET fit_score = 85, confidence = 'high' WHERE id = ?",
+                (prospect_id,),
+            )
+            conn.commit()
+        return service.partner_intelligence.get_prospect(prospect_id)
+
+    monkeypatch.setattr(service.partner_intelligence, "analyze_fit", fake_analyze)
+
+    def fake_contact_research(prospect_id: int, *, actor: str):
+        return service.partner_intelligence.add_contact_research(
+            prospect_id,
+            {
+                "contact_name": "Ava",
+                "source_url": "https://hope.example/ava",
+                "source_title": "Ava profile",
+                "fact_text": "Ava leads partnerships and community programmes at Hope Press.",
+            },
+            actor=actor,
+        )
+
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "research_contact_from_public_web",
+        fake_contact_research,
+    )
+
+    summary = service.run_partner_engine_cycle(actor="tester", max_prospects=1)
+    refreshed = service.partner_intelligence.get_prospect(prospect["id"])
+
+    assert summary["prospects_processed"] == 1
+    assert summary["fit_analyzed"] >= 1
+    assert summary["drafts_created"] >= 1
+    assert refreshed["contact_research"]
+    assert refreshed["drafts"]
+    assert all(draft["status"] == "draft" for draft in refreshed["drafts"])
+    assert refreshed["outbox_id"] is None if "outbox_id" in refreshed else True
+
+    status = service.partner_engine_status()
+    assert status["last_run"]["status"] in {"completed", "partial"}
+    assert status["last_run"]["details"]["drafts_created"] >= 1
+    assert status["running"] is False

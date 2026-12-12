@@ -17,7 +17,7 @@ import zipfile
 from csv import DictWriter
 from base64 import b64decode, b64encode
 from time import monotonic, time
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from email.parser import BytesParser
 from email.policy import default
 from http.cookies import SimpleCookie
@@ -898,6 +898,12 @@ class GuestWebService:
     _learning_thread: Optional[Thread] = field(default=None, init=False, repr=False)
     _transcript_stop: Optional[Event] = field(default=None, init=False, repr=False)
     _transcript_thread: Optional[Thread] = field(default=None, init=False, repr=False)
+    _partner_engine_stop: Optional[Event] = field(default=None, init=False, repr=False)
+    _partner_engine_thread: Optional[Thread] = field(default=None, init=False, repr=False)
+    _partner_engine_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
+    _partner_engine_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
+    _partner_engine_running: bool = field(default=False, init=False, repr=False)
+    _partner_engine_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.database = GuestDatabase(self.db_path)
@@ -1531,6 +1537,217 @@ class GuestWebService:
 
     def record_partner_outcome(self, prospect_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
         return self.partner_intelligence.record_outcome(prospect_id, payload, actor=actor)
+
+    @staticmethod
+    def _partner_stage(prospect: Dict[str, Any]) -> str:
+        """Return the human-facing next step for one partner prospect."""
+        if not _normalize_text(prospect.get("contact_name")):
+            return "contact"
+        if not prospect.get("contact_research"):
+            return "research"
+        if (prospect.get("readiness") or {}).get("needs_independent_source"):
+            return "sources"
+        return "pitch"
+
+    def _apollo_live_enabled(self) -> bool:
+        key_present = bool(os.environ.get("APOLLO_API_KEY", "").strip())
+        enabled = os.environ.get("APOLLO_LIVE_ENRICHMENT_ENABLED", "false").strip().lower() == "true"
+        return key_present and enabled
+
+    def run_partner_engine_cycle(
+        self,
+        *,
+        actor: str = "partner-engine",
+        max_prospects: int = 3,
+    ) -> Dict[str, Any]:
+        """Run one bounded, review-first partner research cycle.
+
+        The engine may import candidates, enrich public evidence, score fit,
+        discover recipient candidates, and draft pitches. It never selects a
+        recipient, approves a draft, or sends a message.
+        """
+        run_id = self.database.start_automation_run(
+            "partner_engine", worker_id=f"partner-engine-{secrets.token_hex(4)}"
+        )
+        summary: Dict[str, Any] = {
+            "started_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "suggestions_imported": 0,
+            "prospects_processed": 0,
+            "enriched": 0,
+            "contact_candidates": 0,
+            "contact_research_runs": 0,
+            "fit_analyzed": 0,
+            "drafts_created": 0,
+            "errors": [],
+        }
+        try:
+            existing_names = {
+                _normalize_text(item.get("organisation_name")).casefold()
+                for item in self.partner_intelligence.list_prospects()
+            }
+            for index, signal in enumerate(curated_signals()):
+                name = _normalize_text(signal.get("organisation_name")).casefold()
+                if not name or name in existing_names:
+                    continue
+                try:
+                    self.import_partner_suggestion(index, actor=actor)
+                    existing_names.add(name)
+                    summary["suggestions_imported"] += 1
+                except Exception as exc:
+                    summary["errors"].append({"prospect_id": None, "error": f"Suggestion import failed: {exc}"[:240]})
+
+            prospects = self.partner_intelligence.list_prospects()
+            candidates = [
+                item for item in prospects
+                if self._partner_stage(item) in {"contact", "research", "sources"}
+            ]
+            candidates.sort(key=lambda item: (str(item.get("updated_at") or ""), int(item.get("id") or 0)))
+            limit = max(1, min(10, int(max_prospects)))
+            for prospect in candidates[:limit]:
+                prospect_id = int(prospect.get("id") or 0)
+                if not prospect_id:
+                    continue
+                try:
+                    if _normalize_text(prospect.get("website")):
+                        self.partner_intelligence.enrich_from_free_sources(prospect_id, actor=actor)
+                        summary["enriched"] += 1
+                    current = self.partner_intelligence.get_prospect(prospect_id) or {}
+                    if not _normalize_text(current.get("contact_name")) and self._apollo_live_enabled():
+                        result = self.partner_intelligence.discover_contacts_with_apollo(prospect_id, actor=actor)
+                        summary["contact_candidates"] += len(result.get("candidates") or [])
+                    current = self.partner_intelligence.get_prospect(prospect_id) or {}
+                    if _normalize_text(current.get("contact_name")) and not current.get("contact_research"):
+                        self.partner_intelligence.research_contact_from_public_web(prospect_id, actor=actor)
+                        summary["contact_research_runs"] += 1
+                    current = self.partner_intelligence.analyze_fit(prospect_id, actor=actor)
+                    summary["fit_analyzed"] += 1
+                    summary["prospects_processed"] += 1
+                    readiness = current.get("readiness") or {}
+                    has_active_draft = any(
+                        str(draft.get("status")) in {"draft", "approved", "selected"}
+                        for draft in current.get("drafts", [])
+                    )
+                    if (
+                        _normalize_text(current.get("contact_name"))
+                        and current.get("contact_research")
+                        and readiness.get("pitch_ready")
+                        and not has_active_draft
+                    ):
+                        self.partner_intelligence.draft_pitch(prospect_id, actor=actor)
+                        summary["drafts_created"] += 1
+                except Exception as exc:
+                    summary["errors"].append({"prospect_id": prospect_id, "error": str(exc)[:240]})
+                    logger.warning("Partner engine prospect %s failed: %s", prospect_id, exc)
+
+            summary["finished_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            self.database.finish_automation_run(
+                run_id,
+                status="completed" if not summary["errors"] else "partial",
+                checked=min(len(candidates), limit),
+                succeeded=summary["prospects_processed"],
+                failed=len(summary["errors"]),
+                details=summary,
+            )
+            return summary
+        except Exception as exc:
+            summary["errors"].append({"prospect_id": None, "error": str(exc)[:240]})
+            summary["finished_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            try:
+                self.database.finish_automation_run(
+                    run_id, status="failed", checked=0, succeeded=0, failed=1, details=summary
+                )
+            except Exception:
+                logger.exception("Partner engine run could not be finalized")
+            raise
+
+    def _run_partner_engine_cycle_background(self, *, actor: str) -> None:
+        try:
+            self.run_partner_engine_cycle(actor=actor)
+        except Exception:
+            logger.exception("Partner engine cycle failed")
+        finally:
+            with self._partner_engine_lock:
+                self._partner_engine_running = False
+
+    def start_partner_engine_cycle(self, *, actor: str = "partner-engine") -> Dict[str, Any]:
+        """Start one background research cycle without blocking the request."""
+        with self._partner_engine_lock:
+            if self._partner_engine_running:
+                return {"status": "running"}
+            self._partner_engine_running = True
+        thread = Thread(
+            target=self._run_partner_engine_cycle_background,
+            kwargs={"actor": actor},
+            name="partner-engine",
+            daemon=True,
+        )
+        self._partner_engine_thread = thread
+        thread.start()
+        return {"status": "started"}
+
+    def partner_engine_status(self) -> Dict[str, Any]:
+        """Return the latest autonomous partner research state for operators."""
+        latest = self.database.latest_automation_run("partner_engine")
+        enabled = os.environ.get("MIRROR_TALK_PARTNER_ENGINE_ENABLED", "false").strip().lower() == "true"
+        raw_interval = os.environ.get("MIRROR_TALK_PARTNER_ENGINE_INTERVAL_SECONDS", "86400")
+        try:
+            interval_seconds = int(float(raw_interval))
+        except (TypeError, ValueError):
+            interval_seconds = 86400
+        return {
+            "enabled": enabled,
+            "running": bool(self._partner_engine_running),
+            "interval_seconds": max(300, interval_seconds),
+            "apollo_live_enabled": self._apollo_live_enabled(),
+            "last_run": latest,
+        }
+
+    def start_partner_engine_worker(self, *, interval_seconds: float | None = None) -> None:
+        """Run the autonomous partner engine on a bounded schedule when enabled."""
+        if os.environ.get("MIRROR_TALK_PARTNER_ENGINE_ENABLED", "false").strip().lower() != "true":
+            return
+        if self._partner_engine_worker_thread and self._partner_engine_worker_thread.is_alive():
+            return
+        raw_interval = os.environ.get("MIRROR_TALK_PARTNER_ENGINE_INTERVAL_SECONDS", "86400")
+        try:
+            interval = float(interval_seconds if interval_seconds is not None else raw_interval)
+        except (TypeError, ValueError):
+            interval = 86400.0
+        interval = max(300.0, interval)
+        self._partner_engine_worker_stop = Event()
+
+        def run() -> None:
+            assert self._partner_engine_worker_stop is not None
+            while not self._partner_engine_worker_stop.is_set():
+                latest = self.database.latest_automation_run("partner_engine")
+                due = True
+                if latest and latest.get("started_at"):
+                    started = self._parse_datetime_static(latest["started_at"])
+                    if started:
+                        if started.tzinfo is None:
+                            started = started.replace(tzinfo=timezone.utc)
+                        due = (
+                            datetime.now(timezone.utc) - started.astimezone(timezone.utc)
+                        ).total_seconds() >= interval
+                if due:
+                    with self._partner_engine_lock:
+                        should_run = not self._partner_engine_running
+                        if should_run:
+                            self._partner_engine_running = True
+                    if should_run:
+                        self._run_partner_engine_cycle_background(actor="partner-engine-automation")
+                self._partner_engine_worker_stop.wait(max(300.0, interval))
+
+        self._partner_engine_worker_thread = Thread(
+            target=run, name="partner-engine-scheduler", daemon=True
+        )
+        self._partner_engine_worker_thread.start()
+
+    def stop_partner_engine_worker(self, *, timeout_seconds: float = 5.0) -> None:
+        if self._partner_engine_worker_stop:
+            self._partner_engine_worker_stop.set()
+        if self._partner_engine_worker_thread and self._partner_engine_worker_thread.is_alive():
+            self._partner_engine_worker_thread.join(timeout=max(0.0, float(timeout_seconds)))
 
     def start_outbox_worker(self, *, interval_seconds: float = 30.0) -> None:
         """Start one daemon worker that continuously drains due communications."""
@@ -9132,6 +9349,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self.service.list_partner_prospects())
             return
 
+        if request_path == "/api/partners/engine/status":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.partner_engine_status())
+            return
+
         if request_path == "/api/partners/suggestions":
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
@@ -9943,6 +10167,15 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(HTTPStatus.CREATED, guest)
+            return
+
+        if self.path == "/api/partners/engine/run":
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            result = self.service.start_partner_engine_cycle(actor=actor)
+            self._send_json(
+                HTTPStatus.ACCEPTED if result.get("status") == "started" else HTTPStatus.OK,
+                result,
+            )
             return
 
         if self.path == "/api/partners":
@@ -11512,6 +11745,7 @@ def run_web_interface(
     GuestWebRequestHandler.service.start_outbox_worker()
     GuestWebRequestHandler.service.start_learning_worker()
     GuestWebRequestHandler.service.start_transcript_worker()
+    GuestWebRequestHandler.service.start_partner_engine_worker()
     url = f"http://{host}:{port}"
     print(f"🌐 Starting direct web interface at {url}")
     print(f"🗄️ Using database: {Path(db_path)}")
@@ -11527,4 +11761,5 @@ def run_web_interface(
         GuestWebRequestHandler.service.stop_outbox_worker()
         GuestWebRequestHandler.service.stop_learning_worker()
         GuestWebRequestHandler.service.stop_transcript_worker()
+        GuestWebRequestHandler.service.stop_partner_engine_worker()
         server.server_close()

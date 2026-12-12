@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Mirror Talk Partner Intelligence</title>
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
-  <link rel="stylesheet" href="/static/styles.css?v=20261212.4">
+  <link rel="stylesheet" href="/static/styles.css?v=20261212.5">
 </head>
 <body>
 <main class="page-shell partner-page">
@@ -35,6 +35,18 @@
       <button class="partner-stage-filter" type="button" data-stage-filter="sources" aria-pressed="false"><span>Strengthen evidence</span><strong data-stage-count="sources">0</strong><small>Needs another independent source</small></button>
       <button class="partner-stage-filter" type="button" data-stage-filter="pitch" aria-pressed="false"><span>Prepare pitch</span><strong data-stage-count="pitch">0</strong><small>Ready for Pitch Studio</small></button>
     </div>
+  </section>
+
+  <section class="panel partner-engine" aria-labelledby="partner-engine-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Autonomous research</p>
+        <h2 id="partner-engine-title">Partner engine</h2>
+        <p class="tool-copy">Researches public sources, scores fit, suggests recipient roles, and prepares pitch drafts. Nothing is sent, selected, or approved without you.</p>
+      </div>
+      <button id="partner-engine-run" class="primary-button" type="button">Run research cycle</button>
+    </div>
+    <div id="partner-engine-status" class="partner-engine-status" aria-live="polite">Loading engine status…</div>
   </section>
 
   <section class="panel" id="partner-review-queue" aria-labelledby="review-queue-title">
@@ -97,6 +109,6 @@
 <script src="/static/performance-utils.js?v=20261212.2"></script>
 <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
 <script src="/static/partners-workflow.js?v=20260906.1"></script>
-<script src="/static/partners.js?v=20261212.2"></script>
+<script src="/static/partners.js?v=20261212.3"></script>
 </body>
 </html>

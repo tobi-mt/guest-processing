@@ -857,6 +857,12 @@ p {
 .sponsor-brief dt { color: var(--muted); font-size: 0.72rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; }
 .sponsor-brief dd { margin: 0.2rem 0 0; font-size: 0.86rem; line-height: 1.45; }
 .sponsor-brief .field-hint { margin: 0.55rem 0 0; }
+.partner-engine-status { display: grid; gap: 0.6rem; margin-top: 1rem; }
+.partner-engine-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.55rem; }
+.partner-engine-grid > div { padding: 0.65rem 0.75rem; border-radius: 10px; background: rgba(196, 61, 0, 0.05); }
+.partner-engine-grid dt { color: var(--muted); font-size: 0.72rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; }
+.partner-engine-grid dd { margin: 0.2rem 0 0; font-weight: 700; }
+.partner-engine-status .message { margin: 0; }
 .partner-workflow { margin-top: 1rem; border-top: 1px solid var(--border-color, #d8dee8); padding-top: 0.35rem; }
 .partner-workflow > summary { cursor: pointer; min-height: 54px; display: flex; align-items: center; }
 .partner-workflow > summary > span,
