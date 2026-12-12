@@ -1379,7 +1379,10 @@ class GuestWebService:
             logger.exception("Social post engagement collection failed")
             result["social_engagement"] = {"status": "failed"}
         try:
-            result["youtube_attribution"] = self.youtube_attribution.collect(actor=actor)
+            if self.youtube_attribution.due():
+                result["youtube_attribution"] = self.youtube_attribution.collect(actor=actor)
+            else:
+                result["youtube_attribution"] = {"status": "fresh"}
         except Exception:
             logger.exception("YouTube episode attribution failed")
             result["youtube_attribution"] = {"status": "failed"}
