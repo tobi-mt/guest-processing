@@ -148,3 +148,29 @@ def test_series_labels_are_excluded_from_guest_ranking(temp_db):
 
     assert [row["guest"] for row in report["guests"]] == ["Real Guest"]
     assert report["excluded_episodes"] == 1
+
+
+def test_youtube_only_guest_is_labeled_not_measured_instead_of_zero_podcast(temp_db):
+    episode_id = _episode(
+        temp_db.db_path, guest_name="Richard Riccardi", title="YouTube Only", release_status="released"
+    )
+
+    report = GuestReach(temp_db.db_path).dashboard(
+        [
+            {
+                "episode_id": episode_id,
+                "activity": 690,
+                "metrics": {"video_lifetime_views": 690},
+                "youtube_attributed_views": 690,
+                "youtube_video_count": 21,
+                "measurement_status": "measured",
+                "period_end": "2026-12-10",
+            }
+        ]
+    )
+
+    row = report["guests"][0]
+    assert row["podcast_measured"] is False
+    assert row["podcast_reach"] == 0
+    assert row["youtube_reach"] == 690
+    assert row["total_reach"] == 690

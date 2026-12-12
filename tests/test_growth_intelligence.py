@@ -519,3 +519,26 @@ def test_apple_episode_export_scales_average_consumption_ratio_to_percent(temp_d
     # Apple Podcasts Connect shows this episode's average consumption as 176%.
     assert round(float(depth["metric_value"])) == 176
     assert depth["overlap_group"] == "apple_native_average_consumption_pct"
+
+
+def test_spotify_episode_rows_link_by_release_date_when_titles_differ(temp_db):
+    episode_id, _ = temp_db.upsert_episode(
+        {
+            "guest_name": "Richard Riccardi",
+            "episode_title": "Richard Riccardi and Tobi Ojekunle",
+            "release_date": "2026-10-20",
+            "release_status": "released",
+        }
+    )
+
+    preview = GrowthIntelligence(temp_db.db_path).preview_csv(
+        "Episode name,Publish date,Performance,Plays & downloads,Analytics Period Start,Analytics Period End\n"
+        "When They Become We Faith and Belonging,10/20/2026,1,102,2026-10-20,2026-12-12\n",
+        provider="spotify",
+        source_reference="spotify-episodes.csv",
+    )
+
+    assert preview["summary"]["ready"] == 1
+    row = preview["observations"][0]
+    assert row["metric_name"] == "plays_downloads"
+    assert row["episode_id"] == episode_id

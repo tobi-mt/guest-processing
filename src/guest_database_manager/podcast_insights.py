@@ -108,9 +108,11 @@ class PodcastInsights:
                     ), f"Episode {row['id']}"),
                     "release_date": row["release_date"] or "",
                     "category": row["category"] or "",
+                    "guest_name": row["guest_name"] or "",
                 }
                 for row in conn.execute(
-                    """SELECT id, published_title, working_title, episode_title, release_date, category
+                    """SELECT id, published_title, working_title, episode_title,
+                              release_date, category, guest_name
                        FROM episodes
                        WHERE LOWER(COALESCE(release_status, '')) = 'released'
                        ORDER BY release_date DESC, id DESC"""
@@ -563,10 +565,44 @@ class PodcastInsights:
         released_episodes: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Return every released episode with source-backed lifetime activity where available."""
+        release_dates: dict[str, set[int]] = {}
+        release_guests: dict[int, str] = {}
+        for episode in released_episodes or []:
+            release_key = str(episode.get("release_date") or "")[:10]
+            if release_key:
+                release_dates.setdefault(release_key, set()).add(int(episode["episode_id"]))
+            guest_key = re.sub(
+                r"[^a-z0-9 ]+", " ", str(episode.get("guest_name") or "").casefold()
+            ).strip()
+            if guest_key:
+                release_guests[int(episode["episode_id"])] = guest_key
         grouped: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
-            if row.get("episode_id") is not None and row["metric_name"] in DISPLAY_METRICS:
-                grouped.setdefault(int(row["episode_id"]), []).append(row)
+            episode_id = row.get("episode_id")
+            if (
+                episode_id is None
+                and str(row.get("platform_content_id") or "").startswith("title:")
+                and row["metric_name"] in DISPLAY_METRICS
+            ):
+                # Older provider imports stored episode-level rows by title only. When the
+                # provider's period start is the release date and exactly one episode was
+                # released that day, link it at read time instead of leaving reach unmeasured.
+                candidates = release_dates.get(str(row.get("period_start") or "")[:10])
+                if candidates and len(candidates) == 1:
+                    episode_id = next(iter(candidates))
+                elif candidates:
+                    title_key = re.sub(
+                        r"[^a-z0-9 ]+", " ",
+                        str(row.get("platform_content_title") or "").casefold(),
+                    ).strip()
+                    matched = [
+                        candidate for candidate in candidates
+                        if release_guests.get(candidate) and release_guests[candidate] in title_key
+                    ]
+                    if len(matched) == 1:
+                        episode_id = matched[0]
+            if episode_id is not None and row["metric_name"] in DISPLAY_METRICS:
+                grouped.setdefault(int(episode_id), []).append(row)
         measured: list[dict[str, Any]] = []
         for episode_id, episode_rows in grouped.items():
             latest_by_provider_metric: dict[tuple[str, str], dict[str, Any]] = {}

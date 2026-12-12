@@ -120,6 +120,7 @@ class GuestReach:
                     "episodes": 0,
                     "measured_episodes": 0,
                     "podcast_reach": 0.0,
+                    "podcast_measured": False,
                     "youtube_reach": 0,
                     "youtube_videos": 0,
                     "social_reach": 0,
@@ -136,7 +137,20 @@ class GuestReach:
                 youtube_views = int(measured.get("youtube_attributed_views") or 0)
                 bucket["youtube_reach"] += youtube_views
                 bucket["youtube_videos"] += int(measured.get("youtube_video_count") or 0)
-                bucket["podcast_reach"] += max(0.0, float(measured["activity"]) - youtube_views)
+                metrics = measured.get("metrics") or {}
+                podcast_evidence = (
+                    True if not metrics
+                    else any(
+                        key in metrics
+                        for key in (
+                            "downloads", "downloads_7d", "plays", "streams",
+                            "plays_downloads", "web_player_play_starts",
+                        )
+                    )
+                )
+                if podcast_evidence:
+                    bucket["podcast_reach"] += max(0.0, float(measured["activity"]) - youtube_views)
+                    bucket["podcast_measured"] = True
                 period_end = str(measured.get("period_end") or "")
                 if period_end > bucket["last_measured_period"]:
                     bucket["last_measured_period"] = period_end
@@ -162,6 +176,7 @@ class GuestReach:
                     "episodes": bucket["episodes"],
                     "measured_episodes": bucket["measured_episodes"],
                     "podcast_reach": podcast,
+                    "podcast_measured": bucket["podcast_measured"],
                     "youtube_reach": youtube,
                     "youtube_videos": bucket["youtube_videos"],
                     "social_reach": social,
@@ -195,6 +210,8 @@ class GuestReach:
                 "YouTube videos uploaded from one day before through seven days after an episode release are "
                 "attributed to that episode. Likes, comments, and shares are engagement, not reach. YouTube "
                 "social posts are excluded because their views are already inside the episode total. Series "
-                "labels such as 'Confessions Series' are excluded because they are not individual guests."
+                "labels such as 'Confessions Series' are excluded because they are not individual guests. "
+                "Podcast reach counts only episodes with episode-level download, play, or web-player evidence; "
+                "otherwise it is shown as not measured instead of zero."
             ),
         }

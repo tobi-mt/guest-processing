@@ -681,16 +681,17 @@ function renderGuestReach(payload) {
   target.innerHTML = guests.map((guest) => {
     const measured = guest.measurement_status === "measured";
     const pairs = measured
-      ? [["Total reach", guest.total_reach], ["Podcast", guest.podcast_reach]]
-          .concat(Number(guest.youtube_reach || 0) > 0 ? [["YouTube", guest.youtube_reach]] : [])
+      ? [["Total reach", number(guest.total_reach)], ["Podcast", guest.podcast_measured ? number(guest.podcast_reach) : "—"]]
+          .concat(Number(guest.youtube_reach || 0) > 0 ? [["YouTube", number(guest.youtube_reach)]] : [])
           .concat((guest.social_platforms || []).length
-            ? [["Social", guest.social_reach], ["Engagement", guest.engagement]]
+            ? [["Social", number(guest.social_reach)], ["Engagement", number(guest.engagement)]]
             : [])
-          .map(([label, value]) => `<span>${label}<strong>${number(value)}</strong></span>`).join("")
+          .map(([label, value]) => `<span>${label}<strong>${value}</strong></span>`).join("")
       : "";
     const platforms = (guest.social_platforms || []).map(providerLabel).join(", ");
     const meta = [
       `${Number(guest.measured_episodes || 0)}/${Number(guest.episodes || 0)} episodes measured`,
+      measured && !guest.podcast_measured ? "Podcast not measured at episode level" : "",
       Number(guest.youtube_videos || 0) ? `${Number(guest.youtube_videos)} YouTube video${Number(guest.youtube_videos) === 1 ? "" : "s"}` : "",
       platforms ? `Social: ${platforms}` : "",
       guest.last_measured_period ? `Through ${String(guest.last_measured_period).slice(0, 10)}` : "",

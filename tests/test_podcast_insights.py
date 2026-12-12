@@ -1191,3 +1191,89 @@ def test_episode_performance_lists_every_released_episode_and_marks_unmeasured(t
     assert by_id[unmeasured["id"]]["activity"] is None
     assert by_id[unmeasured["id"]]["measurement_status"] == "not_measured"
     assert by_id[unmeasured["id"]]["release_date"] == "2026-10-01"
+
+
+def test_unlinked_provider_episode_rows_link_by_unique_release_date():
+    rows = [
+        {
+            "episode_id": None,
+            "provider": "spotify",
+            "metric_name": "plays_downloads",
+            "metric_value": 102,
+            "period_start": "2026-10-20",
+            "period_end": "2026-12-12",
+            "imported_at": "2026-12-12 20:00:00",
+            "platform_content_id": "title:when they become we",
+            "platform_content_title": "When They Become We",
+            "source_class": "host_cross_platform_aggregate",
+        }
+    ]
+    released = [
+        {
+            "episode_id": 769,
+            "release_date": "2026-10-20T05:00",
+            "title": "Richard Riccardi and Tobi Ojekunle",
+            "category": "",
+        }
+    ]
+
+    performance = PodcastInsights._episode_performance(rows, {769: "Richard Riccardi"}, released)
+
+    episode = next(item for item in performance if item["episode_id"] == 769)
+    assert episode["measurement_status"] == "measured"
+    assert episode["activity"] == 102
+    assert episode["metrics"]["plays_downloads"] == 102
+
+
+def test_ambiguous_release_date_does_not_link_provider_rows():
+    rows = [
+        {
+            "episode_id": None,
+            "provider": "spotify",
+            "metric_name": "plays_downloads",
+            "metric_value": 50,
+            "period_start": "2026-10-20",
+            "period_end": "2026-12-12",
+            "imported_at": "2026-12-12 20:00:00",
+            "platform_content_id": "title:duplicate date",
+            "platform_content_title": "Duplicate Date",
+            "source_class": "host_cross_platform_aggregate",
+        }
+    ]
+    released = [
+        {"episode_id": 1, "release_date": "2026-10-20", "title": "One", "category": ""},
+        {"episode_id": 2, "release_date": "2026-10-20", "title": "Two", "category": ""},
+    ]
+
+    performance = PodcastInsights._episode_performance(rows, {1: "One", 2: "Two"}, released)
+
+    assert all(item["measurement_status"] == "not_measured" for item in performance)
+
+
+def test_ambiguous_release_date_links_by_guest_name_in_provider_title():
+    rows = [
+        {
+            "episode_id": None,
+            "provider": "spotify",
+            "metric_name": "plays_downloads",
+            "metric_value": 77,
+            "period_start": "2025-11-12",
+            "period_end": "2026-12-12",
+            "imported_at": "2026-12-12 20:00:00",
+            "platform_content_id": "title:rebootment not retirement",
+            "platform_content_title": "Rebootment, Not Retirement: Dede Lyons on Self-Love",
+            "source_class": "host_cross_platform_aggregate",
+        }
+    ]
+    released = [
+        {"episode_id": 322, "release_date": "2025-11-12", "title": "Self-Love", "category": "", "guest_name": "Dede Lyons"},
+        {"episode_id": 323, "release_date": "2025-11-12", "title": "Other Episode", "category": "", "guest_name": "Another Guest"},
+    ]
+
+    performance = PodcastInsights._episode_performance(rows, {322: "Self-Love", 323: "Other"}, released)
+
+    linked = next(item for item in performance if item["episode_id"] == 322)
+    assert linked["measurement_status"] == "measured"
+    assert linked["activity"] == 77
+    other = next(item for item in performance if item["episode_id"] == 323)
+    assert other["measurement_status"] == "not_measured"

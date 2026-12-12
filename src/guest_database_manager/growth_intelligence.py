@@ -241,6 +241,7 @@ class GrowthIntelligence:
                     continue
                 candidates.append((row_number, {
                     "episode_title": title,
+                    "episode_publish_date": _text(raw.get("Publish date")),
                     "platform_content_id": f"title:{cls._identity_key(title)}",
                     "platform_content_title": title,
                     "metric_name": "plays_downloads",
@@ -458,14 +459,20 @@ class GrowthIntelligence:
         return mapping
 
     @staticmethod
-    def _episode_indexes(conn: Any) -> tuple[set[int], dict[tuple[str, str], list[int]], dict[str, list[int]]]:
+    def _episode_indexes(conn: Any) -> tuple[
+        set[int],
+        dict[tuple[str, str], list[int]],
+        dict[str, list[int]],
+        dict[str, list[int]],
+    ]:
         conn.row_factory = __import__("sqlite3").Row
         rows = conn.execute(
-            "SELECT id, guest_name, episode_title, published_title FROM episodes"
+            "SELECT id, guest_name, episode_title, published_title, release_date FROM episodes"
         ).fetchall()
         valid_ids = {int(row["id"]) for row in rows}
         by_title_guest: dict[tuple[str, str], list[int]] = {}
         by_title: dict[str, list[int]] = {}
+        by_release_date: dict[str, list[int]] = {}
         for row in rows:
             guest_key = GrowthIntelligence._identity_key(row["guest_name"])
             titles = {
@@ -476,7 +483,22 @@ class GrowthIntelligence:
                 by_title.setdefault(title_key, []).append(int(row["id"]))
                 if guest_key:
                     by_title_guest.setdefault((title_key, guest_key), []).append(int(row["id"]))
-        return valid_ids, by_title_guest, by_title
+            release_key = GrowthIntelligence._release_date_key(row["release_date"])
+            if release_key:
+                by_release_date.setdefault(release_key, []).append(int(row["id"]))
+        return valid_ids, by_title_guest, by_title, by_release_date
+
+    @staticmethod
+    def _release_date_key(value: Any) -> str:
+        text = _text(value)
+        if not text:
+            return ""
+        for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%m/%d/%y", "%b %d, %Y", "%B %d, %Y"):
+            try:
+                return datetime.strptime(text, fmt).date().isoformat()
+            except ValueError:
+                continue
+        return ""
 
     @staticmethod
     def _normalize_observation(
@@ -622,7 +644,7 @@ class GrowthIntelligence:
         ready: list[dict[str, Any]] = []
         warnings: list[str] = []
         with connect_database(self.db_path) as conn:
-            valid_ids, by_title_guest, by_title = self._episode_indexes(conn)
+            valid_ids, by_title_guest, by_title, by_release_date = self._episode_indexes(conn)
             existing = {
                 str(row[0]): float(row[1])
                 for row in conn.execute(
@@ -651,6 +673,16 @@ class GrowthIntelligence:
                         candidate["episode_id"] = unique_matches[0]
                     elif len(unique_matches) > 1:
                         row_warnings.append("Episode title is ambiguous; this metric will remain unlinked.")
+                    elif title_key and candidate.get("episode_publish_date"):
+                        # Provider exports sometimes use a different title than the internal
+                        # editorial title. A unique release-date match keeps per-episode
+                        # reach measurable instead of leaving the row unlinked.
+                        release_key = self._release_date_key(candidate.get("episode_publish_date"))
+                        date_matches = sorted(set(by_release_date.get(release_key, [])))
+                        if len(date_matches) == 1:
+                            candidate["episode_id"] = date_matches[0]
+                        elif title_key or guest_key:
+                            row_warnings.append("No unique episode match; this metric will remain unlinked.")
                     elif title_key or guest_key:
                         row_warnings.append("No unique episode match; this metric will remain unlinked.")
 
