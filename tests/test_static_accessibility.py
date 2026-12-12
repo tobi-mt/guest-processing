@@ -120,7 +120,7 @@ def test_partner_async_submit_handlers_retain_the_form_reference() -> None:
 
     assert javascript.count("const target = event.currentTarget;") == 2
     assert "event.currentTarget.reset()" not in javascript
-    assert 'partners.js?v=20261212.5' in html
+    assert 'partners.js?v=20261213.1' in html
 
 
 def test_intake_continue_uses_immediate_browser_validation_feedback() -> None:
@@ -543,7 +543,7 @@ def test_partner_recipient_filter_reveals_actions_and_preserves_selected_recipie
     assert "revealProspect(prospectId)" in javascript
     assert "Continue: ${stageLabel[stage]}" in javascript
     assert "cards.length === 0 || visible !== 0" in javascript
-    assert "partners.js?v=20261212.5" in html
+    assert "partners.js?v=20261213.1" in html
 
 
 def test_growth_dashboard_preserves_zero_values_without_manual_import_ui() -> None:
@@ -569,7 +569,7 @@ def test_authenticated_workspaces_share_search_personal_view_and_mobile_navigati
         html = (STATIC_ROOT / name).read_text(encoding="utf-8")
         assert 'workspace-shell.js?v=20261120.2' in html
         assert 'brand-system.css?v=20261018.1' in html
-        assert 'styles.css?v=20261212.6' in html
+        assert 'styles.css?v=20261213.1' in html
         assert 'performance-utils.js?v=20261212.2' in html
     assert 'id="workspace-command-dialog"' in shell
     assert "/api/search?q=" in shell

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {stageFor, matchesFilters} = require('../src/guest_database_manager/static/partners-workflow.js');
+const {stageFor, matchesFilters, nextStepFor} = require('../src/guest_database_manager/static/partners-workflow.js');
 
 const base = {
   organisation_name: 'Hope Press',
@@ -31,4 +31,30 @@ test('search is case-insensitive and combines safely with stage filters', () => 
   assert.equal(matchesFilters(base, 'publisher', 'contact'), true);
   assert.equal(matchesFilters(base, 'missing', 'contact'), false);
   assert.equal(matchesFilters(base, 'hope', 'pitch'), false);
+});
+
+
+test('next best action matches the stage and never skips approval', () => {
+  const contact = {...base};
+  assert.deepEqual(nextStepFor(contact), {action: 'automate', label: 'Find recipient'});
+  assert.deepEqual(
+    nextStepFor({...contact, contact_candidates: [{contact_email: 'ava@hope.example'}]}),
+    {action: 'select-best-contact', label: 'Select best recipient'},
+  );
+  assert.deepEqual(
+    nextStepFor({...base, contact_name: 'Ava'}),
+    {action: 'research-contact', label: 'Verify recipient'},
+  );
+  assert.deepEqual(
+    nextStepFor({...base, contact_name: 'Ava', contact_research: [{}]}),
+    {action: 'automate', label: 'Find second source'},
+  );
+  assert.deepEqual(
+    nextStepFor({...base, contact_name: 'Ava', contact_research: [{}], readiness: {needs_independent_source: false}}, {hasTemplates: true}),
+    {action: 'draft', label: 'Draft pitch'},
+  );
+  assert.deepEqual(
+    nextStepFor({...base, contact_name: 'Ava', contact_research: [{}], readiness: {needs_independent_source: false}, drafts: [{status: 'draft'}]}, {hasTemplates: true}),
+    {action: 'open', label: 'Review pitch'},
+  );
 });

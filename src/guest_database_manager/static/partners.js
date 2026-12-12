@@ -2,8 +2,8 @@
   const $ = (selector) => document.querySelector(selector);
   const csrf = () => (document.cookie.split(';').map((v) => v.trim()).find((v) => v.startsWith('dashboard_csrf=')) || '').split('=').slice(1).join('=');
   const escape = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
-  const {stageFor} = window.PartnerWorkflow;
-  const stageLabel = {contact:'Choose recipient', research:'Verify recipient', sources:'Strengthen evidence', pitch:'Prepare pitch'};
+  const {stageFor, nextStepFor} = window.PartnerWorkflow;
+  const stageLabel = {contact:'Needs recipient', research:'Needs verification', sources:'Needs evidence', pitch:'Ready to pitch'};
   const stageHelp = {
     contact:'Select the person this partnership should reach.',
     research:'Confirm the recipient’s current role with a public source.',
@@ -11,6 +11,10 @@
     pitch:'Compare grounded pitch variants and approve the best one.',
   };
   let activeStage = 'all';
+  let latestProspects = [];
+  let latestTemplates = [];
+  const skippedNext = new Set();
+  const activeDraftsOf = (item) => (item.drafts || []).filter((draft) => draft.status !== 'retired');
   function setActiveStage(stage) {
     activeStage = stage;
     document.querySelectorAll('[data-stage-filter]').forEach((button) => {
@@ -44,6 +48,53 @@
     card.querySelector('.partner-workflow').open = true;
     card.scrollIntoView({block:'start', behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
   }
+  function renderNextAction(prospects) {
+    const target = $('#partner-next-action');
+    if (!target) return;
+    const priority = {contact:0, research:1, sources:2, pitch:3};
+    const ranked = prospects
+      .filter((item) => !skippedNext.has(String(item.id)))
+      .slice()
+      .sort((left, right) => (
+        priority[stageFor(left)] - priority[stageFor(right)]
+        || Number(right.fit_score || 0) - Number(left.fit_score || 0)
+      ));
+    const item = ranked[0];
+    if (!item) {
+      target.innerHTML = '<p class="partner-next-empty">Nothing waiting right now. Autopilot will add new prospects on its next cycle.</p>';
+      return;
+    }
+    const stage = stageFor(item);
+    const step = nextStepFor(item, {hasTemplates: latestTemplates.length > 0});
+    const why = {
+      contact: 'No verified recipient yet. Pick the best public candidate or let the engine find one.',
+      research: 'The recipient needs a current public profile before a personalised pitch.',
+      sources: `This pitch needs a second independent source (${item.readiness?.independent_source_domains || 0}/2 domains).`,
+      pitch: activeDraftsOf(item).length ? 'A draft is ready for your review and approval.' : 'Evidence is complete; the next step is drafting the pitch.',
+    }[stage];
+    const fit = Number(item.fit_score) > 0 ? `Fit ${item.fit_score}/100 · ` : '';
+    target.innerHTML = `<div><p class="eyebrow">Next best action · ${escape(stageLabel[stage])}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(why)}</p><p class="field-hint">${escape(fit)}${escape(item.research_summary || 'Research is still being gathered.')}</p></div><div class="partner-next-actions"><button class="primary-button" type="button" data-next-step="${item.id}" data-next-action="${step.action}">${escape(step.label)}</button><button class="ghost-button" type="button" data-skip-next="${item.id}">Skip for now</button></div>`;
+  }
+  async function runNextStep(button, prospectId, action) {
+    try {
+      button.disabled = true;
+      if (action === 'select-best-contact') await request(`/api/partners/${prospectId}/select-best-contact`, {method:'POST', body:'{}'});
+      else if (action === 'automate') await request(`/api/partners/${prospectId}/automate`, {method:'POST', body:'{}'});
+      else if (action === 'research-contact') await request(`/api/partners/${prospectId}/research-contact`, {method:'POST', body:'{}'});
+      else if (action === 'draft') {
+        const templateId = latestTemplates[0]?.id;
+        if (!templateId) { revealProspect(prospectId); return; }
+        await request(`/api/partners/${prospectId}/draft`, {method:'POST', body:JSON.stringify({template_id: templateId, tone:'warm'})});
+      } else { revealProspect(prospectId); return; }
+      $('#message').textContent = 'Next step completed.';
+      await load();
+      revealProspect(prospectId);
+    } catch (error) {
+      $('#message').textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  }
   async function reloadAndReveal(prospectId, {clearFilters = false} = {}) {
     if (clearFilters) showAllPartners();
     await load();
@@ -71,7 +122,7 @@
     const button = $('#partner-engine-run');
     if (button) {
       button.disabled = running;
-      button.textContent = running ? 'Researching…' : 'Run research cycle';
+      button.textContent = running ? 'Autopilot running…' : 'Run autopilot now';
     }
   }
 
@@ -90,6 +141,8 @@
 
   async function load() {
     const [data, suggestionData, engine] = await Promise.all([request('/api/partners'), request('/api/partners/suggestions'), request('/api/partners/engine/status')]);
+    latestProspects = data.prospects || [];
+    latestTemplates = data.pitch_templates || [];
     renderEngineStatus(engine);
     const reach = data.reach_proof || {};
     const formatCount = (value) => Number(value || 0).toLocaleString();
@@ -109,6 +162,7 @@
     $('#prospects').innerHTML = data.prospects.length ? data.prospects.map((item) => {
       const id = item.id;
       const stage = stageFor(item);
+      const step = nextStepFor(item, {hasTemplates: latestTemplates.length > 0});
       const activeDrafts = (item.drafts || []).filter((draft) => draft.status !== 'retired');
       const selectedDraft = activeDrafts.find((draft) => draft.selected_at || draft.status === 'approved');
       let next = '';
@@ -134,33 +188,45 @@
       const search = escape(`${item.organisation_name} ${item.partner_type} ${item.contact_name || ''} ${item.contact_email || ''}`.toLowerCase());
       const recipient = item.contact_name ? `<p class="partner-recipient"><strong>Recipient:</strong> ${escape(item.contact_name)}${item.contact_email ? ` &lt;${escape(item.contact_email)}&gt;` : ''}</p>` : '';
       const facts = `<dl class="partner-facts"><div><dt>Evidence</dt><dd>${item.evidence.length} source${item.evidence.length === 1 ? '' : 's'} · ${item.readiness.independent_source_domains}/2 domains</dd></div><div><dt>Recipient research</dt><dd>${item.contact_research.length ? 'Verified' : 'Needed'}</dd></div><div><dt>Pitch drafts</dt><dd>${item.drafts.length || 'None'}</dd></div><div><dt>Audience proof</dt><dd>${reach.lifetime_downloads_plays_views ? `${formatCount(reach.lifetime_downloads_plays_views)} lifetime · ${formatCount(reach.countries_reached)} countries` : 'Building'}</dd></div></dl>`;
-      const sponsorBrief = `<section class="sponsor-brief"><h4>Sponsor brief</h4><dl><div><dt>Why this sponsor</dt><dd>${escape(item.strategy?.rationale || item.research_summary || 'Evidence is still being gathered.')}</dd></div><div><dt>Audience proof</dt><dd>${escape(reachSummary)}</dd></div><div><dt>Recommended ask</dt><dd>${escape(stageHelp[stage])}</dd></div></dl>${reach.source_note ? `<p class="field-hint">${escape(reach.source_note)}</p>` : ''}</section>`;
-      return `<article class="card partner-card" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}"><div class="partner-card-header"><div><p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(item.status)} · ${score} · ${escape(item.confidence)} confidence</p></div><span class="partner-stage">${stageLabel[stage]}</span></div>${recipient}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${sponsorBrief}<details class="partner-workflow"><summary><span><strong>Continue: ${stageLabel[stage]}</strong><small>${stageHelp[stage]}</small></span></summary><div class="partner-workflow-body">${next}<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div></div></details></div></details></article>`;
+      const sponsorBrief = `<details class="sponsor-brief"><summary>Sponsor brief & audience proof</summary><dl><div><dt>Why this sponsor</dt><dd>${escape(item.strategy?.rationale || item.research_summary || 'Evidence is still being gathered.')}</dd></div><div><dt>Audience proof</dt><dd>${escape(reachSummary)}</dd></div><div><dt>Recommended ask</dt><dd>${escape(stageHelp[stage])}</dd></div></dl>${reach.source_note ? `<p class="field-hint">${escape(reach.source_note)}</p>` : ''}</details>`;
+      return `<article class="card partner-card" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}"><div class="partner-card-header"><div><p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(item.status)} · ${score} · ${escape(item.confidence)} confidence</p></div><div class="partner-card-aside"><span class="partner-stage">${stageLabel[stage]}</span><button class="primary-button" type="button" data-next-step="${id}" data-next-action="${step.action}">${escape(step.label)}</button></div></div>${recipient}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${sponsorBrief}<details class="partner-workflow"><summary><span><strong>Continue: ${stageLabel[stage]}</strong><small>${stageHelp[stage]}</small></span></summary><div class="partner-workflow-body">${next}<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div></div></details></div></details></article>`;
     }).join('') : '<p>No prospects yet.</p>';
     filterProspects();
+    renderNextAction(data.prospects);
   }
+  $('#partner-next-action').addEventListener('click', async (event) => {
+    const skip = event.target.closest('[data-skip-next]');
+    if (skip) {
+      skippedNext.add(String(skip.dataset.skipNext));
+      renderNextAction(latestProspects);
+      return;
+    }
+    const button = event.target.closest('[data-next-step]');
+    if (!button) return;
+    await runNextStep(button, button.dataset.nextStep, button.dataset.nextAction);
+  });
   $('#suggestions').addEventListener('click', async (event) => { const button = event.target.closest('[data-import]'); if (!button) return; try { button.disabled = true; const result = await request(`/api/partners/suggestions/${button.dataset.import}/import`, {method:'POST', body:'{}'}); $('#message').textContent = 'Suggestion imported for review.'; await reloadAndReveal(result.id, {clearFilters:true}); } catch (error) { $('#message').textContent = error.message; button.disabled = false; } });
   $('#prospects').addEventListener('submit', async (event) => { const form = event.target; const id = form.dataset.contactForm || form.dataset.contactResearchForm || form.dataset.evidenceForm; const draftId = form.dataset.draftEditForm; const generateId = form.dataset.pitchGenerateForm; if (!id && !draftId && !generateId) return; event.preventDefault(); const prospectId = form.closest('.partner-card')?.dataset.prospectId; try { if (draftId) await request(`/api/partner-pitches/${draftId}/edit`, {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))}); else if (generateId) await request(`/api/partners/${generateId}/draft`, {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))}); else { const suffix = form.dataset.contactForm ? 'contact' : form.dataset.contactResearchForm ? 'contact-research' : 'evidence'; await request(`/api/partners/${id}/${suffix}`, {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))}); } $('#message').textContent = 'Partner workflow saved.'; await reloadAndReveal(prospectId, {clearFilters:true}); } catch (error) { $('#message').textContent = error.message; } });
-  $('#prospects').addEventListener('click', async (event) => { const button = event.target.closest('[data-review], [data-outcome], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-best-contact], [data-select-draft], [data-approve-handoff], [data-handoff]'); if (!button) return; const prospectId = button.closest('.partner-card')?.dataset.prospectId; try { button.disabled = true; if (button.dataset.review) await request(`/api/partner-pitches/${button.dataset.review}/review`, {method:'POST', body:JSON.stringify({decision:button.dataset.decision})}); else if (button.dataset.researchContact) await request(`/api/partners/${button.dataset.researchContact}/research-contact`, {method:'POST', body:'{}'}); else if (button.dataset.automate) await request(`/api/partners/${button.dataset.automate}/automate`, {method:'POST', body:'{}'}); else if (button.dataset.analyze) await request(`/api/partners/${button.dataset.analyze}/analyze`, {method:'POST', body:'{}'}); else if (button.dataset.selectContact) await request(`/api/partners/${button.dataset.selectContact}/select-contact`, {method:'POST', body:JSON.stringify({candidate_id:Number(button.dataset.candidate)})}); else if (button.dataset.selectBestContact) await request(`/api/partners/${button.dataset.selectBestContact}/select-best-contact`, {method:'POST', body:'{}'}); else if (button.dataset.selectDraft) await request(`/api/partner-pitches/${button.dataset.selectDraft}/select`, {method:'POST', body:'{}'}); else if (button.dataset.approveHandoff) await request(`/api/partner-pitches/${button.dataset.approveHandoff}/approve-handoff`, {method:'POST', body:'{}'}); else if (button.dataset.handoff) await request(`/api/partner-pitches/${button.dataset.handoff}/handoff`, {method:'POST', body:'{}'}); else { const outcome = $(`[data-outcome-select="${button.dataset.outcome}"]`).value; await request(`/api/partners/${button.dataset.outcome}/outcomes`, {method:'POST', body:JSON.stringify({outcome, pitch_draft_id:Number(button.dataset.pitch)})}); } $('#message').textContent = 'Partner workflow updated.'; const changesStage = button.dataset.selectContact || button.dataset.selectBestContact || button.dataset.researchContact || button.dataset.selectDraft || button.dataset.approveHandoff || button.dataset.handoff; await reloadAndReveal(prospectId, {clearFilters:Boolean(changesStage)}); } catch (error) { $('#message').textContent = error.message; button.disabled = false; } });
+  $('#prospects').addEventListener('click', async (event) => { const button = event.target.closest('[data-next-step], [data-review], [data-outcome], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-best-contact], [data-select-draft], [data-approve-handoff], [data-handoff]'); if (!button) return; const prospectId = button.closest('.partner-card')?.dataset.prospectId; if (button.dataset.nextStep) { await runNextStep(button, button.dataset.nextStep, button.dataset.nextAction); return; } try { button.disabled = true; if (button.dataset.review) await request(`/api/partner-pitches/${button.dataset.review}/review`, {method:'POST', body:JSON.stringify({decision:button.dataset.decision})}); else if (button.dataset.researchContact) await request(`/api/partners/${button.dataset.researchContact}/research-contact`, {method:'POST', body:'{}'}); else if (button.dataset.automate) await request(`/api/partners/${button.dataset.automate}/automate`, {method:'POST', body:'{}'}); else if (button.dataset.analyze) await request(`/api/partners/${button.dataset.analyze}/analyze`, {method:'POST', body:'{}'}); else if (button.dataset.selectContact) await request(`/api/partners/${button.dataset.selectContact}/select-contact`, {method:'POST', body:JSON.stringify({candidate_id:Number(button.dataset.candidate)})}); else if (button.dataset.selectBestContact) await request(`/api/partners/${button.dataset.selectBestContact}/select-best-contact`, {method:'POST', body:'{}'}); else if (button.dataset.selectDraft) await request(`/api/partner-pitches/${button.dataset.selectDraft}/select`, {method:'POST', body:'{}'}); else if (button.dataset.approveHandoff) await request(`/api/partner-pitches/${button.dataset.approveHandoff}/approve-handoff`, {method:'POST', body:'{}'}); else if (button.dataset.handoff) await request(`/api/partner-pitches/${button.dataset.handoff}/handoff`, {method:'POST', body:'{}'}); else { const outcome = $(`[data-outcome-select="${button.dataset.outcome}"]`).value; await request(`/api/partners/${button.dataset.outcome}/outcomes`, {method:'POST', body:JSON.stringify({outcome, pitch_draft_id:Number(button.dataset.pitch)})}); } $('#message').textContent = 'Partner workflow updated.'; const changesStage = button.dataset.selectContact || button.dataset.selectBestContact || button.dataset.researchContact || button.dataset.selectDraft || button.dataset.approveHandoff || button.dataset.handoff; await reloadAndReveal(prospectId, {clearFilters:Boolean(changesStage)}); } catch (error) { $('#message').textContent = error.message; button.disabled = false; } });
   $('#prospect-form').addEventListener('submit', async (event) => { event.preventDefault(); const target = event.currentTarget; const form = new FormData(target); try { const result = await request('/api/partners', {method:'POST', body:JSON.stringify(Object.fromEntries(form))}); $('#message').textContent = 'Research record created.'; target.reset(); await reloadAndReveal(result.id, {clearFilters:true}); } catch (error) { $('#message').textContent = error.message; } });
   $('#partner-search').addEventListener('input', filterProspects);
   $('#partner-engine-run')?.addEventListener('click', async () => {
     const button = $('#partner-engine-run');
     button.disabled = true;
-    button.textContent = 'Researching…';
-    $('#message').textContent = 'Partner engine started. Researching public sources and preparing review items…';
+    button.textContent = 'Autopilot running…';
+    $('#message').textContent = 'Autopilot started. Researching sources and preparing review items…';
     try {
       const result = await request('/api/partners/engine/run', {method:'POST', body:'{}'});
       if (result.status === 'running') {
-        $('#message').textContent = 'A partner research cycle is already running.';
+        $('#message').textContent = 'Autopilot is already running.';
       }
       await pollEngine();
-      $('#message').textContent = 'Partner research cycle finished. Review the new evidence, recipients, and drafts below.';
+      $('#message').textContent = 'Autopilot finished. Review the new evidence, recipients, and drafts below.';
     } catch (error) {
       $('#message').textContent = error.message;
     } finally {
       button.disabled = false;
-      button.textContent = 'Run research cycle';
+      button.textContent = 'Run autopilot now';
     }
   });
   $('#partner-stage-filters').addEventListener('click', (event) => { const button = event.target.closest('[data-stage-filter]'); if (!button) return; setActiveStage(button.dataset.stageFilter); filterProspects({revealStage:true}); $('#partner-review-queue').scrollIntoView({block:'start'}); });

@@ -18,7 +18,24 @@
       && (stage === 'all' || stageFor(item) === stage);
   };
 
-  const api = {stageFor, matchesFilters};
+  const nextStepFor = (item, {hasTemplates = false} = {}) => {
+    const stage = stageFor(item);
+    if (stage === 'contact') {
+      const hasCandidate = (item.contact_candidates || []).some((candidate) => candidate.contact_email);
+      return hasCandidate
+        ? {action: 'select-best-contact', label: 'Select best recipient'}
+        : {action: 'automate', label: 'Find recipient'};
+    }
+    if (stage === 'research') return {action: 'research-contact', label: 'Verify recipient'};
+    if (stage === 'sources') return {action: 'automate', label: 'Find second source'};
+    const drafts = (item.drafts || []).filter((draft) => draft.status !== 'retired');
+    if (drafts.length) return {action: 'open', label: 'Review pitch'};
+    return hasTemplates
+      ? {action: 'draft', label: 'Draft pitch'}
+      : {action: 'open', label: 'Open pitch studio'};
+  };
+
+  const api = {stageFor, matchesFilters, nextStepFor};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (root) root.PartnerWorkflow = api;
 }(typeof window !== 'undefined' ? window : undefined));

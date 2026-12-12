@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Mirror Talk Partner Intelligence</title>
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
-  <link rel="stylesheet" href="/static/styles.css?v=20261212.6">
+  <link rel="stylesheet" href="/static/styles.css?v=20261213.1">
 </head>
 <body>
 <main class="page-shell partner-page">
@@ -25,26 +25,27 @@
 
   <section class="panel partner-pipeline" aria-labelledby="pipeline-title">
     <div class="section-heading">
-      <div><p class="eyebrow">Live pipeline</p><h2 id="pipeline-title">What needs attention?</h2></div>
-      <p class="approval-note"><strong>Safe by design:</strong> no message is queued until you approve a final pitch.</p>
+      <div><p class="eyebrow">Live pipeline</p><h2 id="pipeline-title">Your next best move</h2><p class="tool-copy">The engine researches sources, finds recipients, and drafts pitches. You choose the person and approve the final send.</p></div>
+      <p class="approval-note"><strong>Safe by design:</strong> nothing is queued until you approve a final pitch.</p>
     </div>
+    <div id="partner-next-action" class="partner-next-action" aria-live="polite">Finding the highest-impact next step…</div>
     <div id="partner-stage-filters" class="partner-stage-filters" role="group" aria-label="Filter partners by next action">
       <button class="partner-stage-filter is-active" type="button" data-stage-filter="all" aria-pressed="true"><span>All partners</span><strong data-stage-count="all">0</strong><small>Everything in the pipeline</small></button>
-      <button class="partner-stage-filter" type="button" data-stage-filter="contact" aria-pressed="false"><span>Choose recipient</span><strong data-stage-count="contact">0</strong><small>Needs the right person</small></button>
-      <button class="partner-stage-filter" type="button" data-stage-filter="research" aria-pressed="false"><span>Verify recipient</span><strong data-stage-count="research">0</strong><small>Needs public profile evidence</small></button>
-      <button class="partner-stage-filter" type="button" data-stage-filter="sources" aria-pressed="false"><span>Strengthen evidence</span><strong data-stage-count="sources">0</strong><small>Needs another independent source</small></button>
-      <button class="partner-stage-filter" type="button" data-stage-filter="pitch" aria-pressed="false"><span>Prepare pitch</span><strong data-stage-count="pitch">0</strong><small>Ready for Pitch Studio</small></button>
+      <button class="partner-stage-filter" type="button" data-stage-filter="contact" aria-pressed="false"><span>Needs recipient</span><strong data-stage-count="contact">0</strong><small>No verified person yet</small></button>
+      <button class="partner-stage-filter" type="button" data-stage-filter="research" aria-pressed="false"><span>Needs verification</span><strong data-stage-count="research">0</strong><small>Confirm role with a public source</small></button>
+      <button class="partner-stage-filter" type="button" data-stage-filter="sources" aria-pressed="false"><span>Needs evidence</span><strong data-stage-count="sources">0</strong><small>Add a second independent source</small></button>
+      <button class="partner-stage-filter" type="button" data-stage-filter="pitch" aria-pressed="false"><span>Ready to pitch</span><strong data-stage-count="pitch">0</strong><small>Draft and approve the message</small></button>
     </div>
   </section>
 
   <section class="panel partner-engine" aria-labelledby="partner-engine-title">
     <div class="section-heading">
       <div>
-        <p class="eyebrow">Autonomous research</p>
-        <h2 id="partner-engine-title">Partner engine</h2>
-        <p class="tool-copy">Researches public sources, scores fit, suggests recipient roles, and prepares pitch drafts. Nothing is sent, selected, or approved without you.</p>
+        <p class="eyebrow">Autopilot</p>
+        <h2 id="partner-engine-title">Research and drafting run for you</h2>
+        <p class="tool-copy">Each cycle imports suggestions, enriches public sources, finds recipients, scores fit, and drafts pitches. Recipient choice and final approval stay with you.</p>
       </div>
-      <button id="partner-engine-run" class="primary-button" type="button">Run research cycle</button>
+      <button id="partner-engine-run" class="primary-button" type="button">Run autopilot now</button>
     </div>
     <div id="partner-engine-status" class="partner-engine-status" aria-live="polite">Loading engine status…</div>
   </section>
@@ -119,7 +120,7 @@
 </main>
 <script src="/static/performance-utils.js?v=20261212.2"></script>
 <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
-<script src="/static/partners-workflow.js?v=20260906.1"></script>
-<script src="/static/partners.js?v=20261212.5"></script>
+<script src="/static/partners-workflow.js?v=20261213.1"></script>
+<script src="/static/partners.js?v=20261213.1"></script>
 </body>
 </html>
