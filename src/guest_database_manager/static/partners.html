@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Mirror Talk Partner Intelligence</title>
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
-  <link rel="stylesheet" href="/static/styles.css?v=20261212.5">
+  <link rel="stylesheet" href="/static/styles.css?v=20261212.6">
 </head>
 <body>
 <main class="page-shell partner-page">
@@ -47,6 +47,17 @@
       <button id="partner-engine-run" class="primary-button" type="button">Run research cycle</button>
     </div>
     <div id="partner-engine-status" class="partner-engine-status" aria-live="polite">Loading engine status…</div>
+  </section>
+
+  <section class="panel partner-lookalikes" aria-labelledby="partner-lookalike-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Lookalike discovery</p>
+        <h2 id="partner-lookalike-title">Find more partners like your best fits</h2>
+        <p class="tool-copy">Grounded in your strongest prospects and Mirror Talk’s verified reach. Queries are research prompts, not verified organisations — verify every source before adding a prospect.</p>
+      </div>
+    </div>
+    <div id="partner-lookalikes" aria-live="polite">Loading lookalike segments…</div>
   </section>
 
   <section class="panel" id="partner-review-queue" aria-labelledby="review-queue-title">
@@ -109,6 +120,6 @@
 <script src="/static/performance-utils.js?v=20261212.2"></script>
 <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
 <script src="/static/partners-workflow.js?v=20260906.1"></script>
-<script src="/static/partners.js?v=20261212.4"></script>
+<script src="/static/partners.js?v=20261212.5"></script>
 </body>
 </html>

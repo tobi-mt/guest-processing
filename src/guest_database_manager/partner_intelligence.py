@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -51,6 +52,62 @@ PARTNER_RECIPIENT_ROLES: dict[str, tuple[str, ...]] = {
     "charity": ("Partnerships Manager", "Development Director", "Corporate Partnerships Lead", "Communications Lead"),
     "other": ("Partnerships Lead", "Marketing Director", "Community Manager"),
 }
+LOOKALIKE_SEGMENTS: dict[str, Dict[str, Any]] = {
+    "author_publisher": {
+        "label": "Mission-led publishers and author platforms",
+        "why": "Publishers with resilience, healing, faith, family, or purpose-led titles already have an author and audience that match Mirror Talk's conversational format.",
+        "queries": (
+            "new resilience book publisher 2026 partnership",
+            "faith-based publisher healing memoir partnership",
+            "purpose-driven author platform podcast partnership",
+        ),
+    },
+    "wellbeing": {
+        "label": "Mental-health, wellbeing, and caregiving platforms",
+        "why": "Wellbeing platforms need trusted long-form conversations that go beyond tips and give their audience lived-experience depth.",
+        "queries": (
+            "mental health platform podcast partnership 2026",
+            "caregiver support organisation podcast collaboration",
+            "burnout recovery wellbeing brand partnership",
+        ),
+    },
+    "faith_community": {
+        "label": "Faith, spirituality, and community renewal networks",
+        "why": "Faith and community networks are actively looking for honest stories about healing, leadership, and renewal.",
+        "queries": (
+            "faith community leadership programme podcast partnership",
+            "spiritual renewal network storytelling collaboration",
+            "community healing initiative podcast partner",
+        ),
+    },
+    "leadership": {
+        "label": "Leadership, purpose, and founder communities",
+        "why": "Leadership communities value candid conversations about failure, resilience, and purpose beyond performance.",
+        "queries": (
+            "purpose-driven leadership community podcast partnership",
+            "founder resilience network podcast collaboration",
+            "executive wellbeing leadership programme partner",
+        ),
+    },
+    "education_tool": {
+        "label": "Learning, coaching, and education platforms",
+        "why": "Education and coaching platforms can co-create practical, story-led learning content for their audience.",
+        "queries": (
+            "coaching platform podcast partnership 2026",
+            "adult learning wellbeing platform collaboration",
+            "education technology purpose-led partnership",
+        ),
+    },
+    "charity": {
+        "label": "Charities and mission-led campaigns",
+        "why": "Charities need human stories that make complex issues feel real without exploiting the people involved.",
+        "queries": (
+            "mental health charity podcast partnership",
+            "family support charity storytelling collaboration",
+            "community resilience charity media partner",
+        ),
+    },
+}
 
 
 def _text(value: Any) -> str:
@@ -91,6 +148,61 @@ class PartnerIntelligence:
         except Exception:
             return {}
         return proof if isinstance(proof, dict) else {}
+
+    def lookalike_brief(
+        self,
+        *,
+        prospects: Optional[List[Dict[str, Any]]] = None,
+        reach_proof: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Return grounded lookalike segments and search prompts based on the best current fits."""
+        prospects = prospects if prospects is not None else self.list_prospects()
+        best_fit = sorted(
+            [item for item in prospects if int(item.get("fit_score") or 0) >= 70],
+            key=lambda item: (-int(item.get("fit_score") or 0), str(item.get("organisation_name") or "")),
+        )[:6]
+        partner_types: list[str] = []
+        for item in best_fit:
+            partner_type = _text(item.get("partner_type")).lower()
+            if partner_type and partner_type not in partner_types:
+                partner_types.append(partner_type)
+        if not partner_types:
+            partner_types = ["author_publisher", "wellbeing", "faith_community", "leadership"]
+        segments = []
+        for partner_type in partner_types:
+            profile = LOOKALIKE_SEGMENTS.get(partner_type)
+            if not profile:
+                continue
+            examples = [
+                _text(item.get("organisation_name"))
+                for item in best_fit
+                if _text(item.get("partner_type")).lower() == partner_type
+            ][:3]
+            segments.append({
+                "partner_type": partner_type,
+                "label": profile["label"],
+                "why": profile["why"],
+                "search_queries": list(profile["queries"]),
+                "example_partners": examples,
+            })
+        return {
+            "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "best_fit_partners": [
+                {
+                    "organisation_name": _text(item.get("organisation_name")),
+                    "partner_type": _text(item.get("partner_type")),
+                    "fit_score": int(item.get("fit_score") or 0),
+                    "confidence": _text(item.get("confidence")) or "low",
+                }
+                for item in best_fit
+            ],
+            "segments": segments,
+            "reach_proof": reach_proof if reach_proof is not None else self.reach_proof(),
+            "source_note": (
+                "Segments and queries are grounded in your strongest current fits and Mirror Talk's verified reach. "
+                "They are research prompts, not verified organisations. Verify every source before adding a prospect."
+            ),
+        }
 
     @staticmethod
     def _score(evidence: List[Dict[str, Any]], partner_type: str, website: str, contact_email: str) -> Dict[str, int]:
@@ -377,6 +489,30 @@ class PartnerIntelligence:
             conn.commit()
         return result
 
+    def select_best_contact_candidate(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
+        """Select the highest-confidence recipient candidate in one operator action."""
+        prospect = self.get_prospect(prospect_id)
+        if not prospect:
+            raise PartnerIntelligenceError("Prospect not found.")
+        candidates = [
+            candidate for candidate in prospect.get("contact_candidates", [])
+            if _text(candidate.get("contact_email"))
+            and is_plausible_contact_email(candidate["contact_email"])
+        ]
+        if not candidates:
+            raise PartnerIntelligenceError("No recipient candidates are available yet. Run public research first.")
+        confidence_rank = {"high": 3, "medium": 2, "low": 1}
+        verified_status = {"verified", "valid", "published"}
+        best = max(
+            candidates,
+            key=lambda candidate: (
+                confidence_rank.get(_text(candidate.get("confidence")).lower(), 0),
+                1 if _text(candidate.get("verification_status")).lower() in verified_status else 0,
+                int(candidate.get("id") or 0),
+            ),
+        )
+        return self.select_contact_candidate(prospect_id, int(best["id"]), actor=actor)
+
     @staticmethod
     def preview_apollo_csv(csv_text: str) -> Dict[str, Any]:
         contacts = parse_apollo_contacts_csv(csv_text)
@@ -594,7 +730,26 @@ class PartnerIntelligence:
         if contact_name and contact_name != "Partnerships team" and not contact_research:
             raise PartnerIntelligenceError("Add source-backed public research about the named contact before personalizing a pitch.")
         preferences = preferences or {}
-        template = get_pitch_template(_text(preferences.get("template_id")))
+        requested_template = _text(preferences.get("template_id"))
+        template = get_pitch_template(requested_template)
+        learning_note = ""
+        if not requested_template:
+            performance = self.pitch_performance()
+            best_angle = next(
+                (
+                    row for row in performance
+                    if int(row.get("sample_size") or 0) >= 3
+                    and (row.get("meeting_rate_pct") or 0) > 0
+                ),
+                None,
+            )
+            if best_angle:
+                template = get_pitch_template(_text(best_angle.get("template_id")))
+                learning_note = (
+                    f"Selected because {best_angle.get('angle_title') or template['name']} has the strongest "
+                    f"recorded meeting rate ({best_angle['meeting_rate_pct']}% across "
+                    f"{best_angle['sample_size']} sends)."
+                )
         tone = _text(preferences.get("tone")).lower() or "warm"
         if tone not in {"warm", "conversational", "concise", "bold"}:
             raise PartnerIntelligenceError("Choose a supported pitch tone.")
@@ -672,6 +827,14 @@ class PartnerIntelligence:
         while len(variants) < 3:
             title, rationale = fallback_angles[len(variants)]
             variants.append((subject, body, title, rationale))
+        if learning_note and variants:
+            variant_subject, variant_body, angle_title, angle_rationale = variants[0]
+            variants[0] = (
+                variant_subject,
+                variant_body,
+                angle_title,
+                f"{angle_rationale} {learning_note}".strip(),
+            )
         with self.database._connect() as conn:
             version = int(conn.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM partner_pitch_drafts WHERE prospect_id = ?", (prospect_id,)).fetchone()[0])
             conn.execute("UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status = 'draft'", (prospect_id,))
@@ -711,17 +874,28 @@ class PartnerIntelligence:
         """Attribute downstream outcomes to the exact template and angle used."""
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
-            return [dict(row) for row in conn.execute(
+            rows = [dict(row) for row in conn.execute(
                 """SELECT d.template_id, d.angle_title,
+                          COUNT(DISTINCT CASE WHEN o.outcome IN
+                              ('handed_off', 'contacted', 'replied', 'meeting', 'booked', 'declined')
+                              THEN d.id END) AS sent,
                           COUNT(DISTINCT CASE WHEN o.outcome = 'handed_off' THEN d.id END) AS handed_off,
-                          COUNT(CASE WHEN o.outcome = 'replied' THEN 1 END) AS replies,
-                          COUNT(CASE WHEN o.outcome = 'meeting' THEN 1 END) AS meetings,
-                          COUNT(CASE WHEN o.outcome = 'booked' THEN 1 END) AS bookings
+                          COUNT(DISTINCT CASE WHEN o.outcome = 'replied' THEN d.id END) AS replies,
+                          COUNT(DISTINCT CASE WHEN o.outcome = 'meeting' THEN d.id END) AS meetings,
+                          COUNT(DISTINCT CASE WHEN o.outcome = 'booked' THEN d.id END) AS bookings
                    FROM partner_pitch_drafts d
                    LEFT JOIN partner_outreach_outcomes o ON o.pitch_draft_id = d.id
                    WHERE d.selected_at IS NOT NULL OR d.status = 'approved'
-                   GROUP BY d.template_id, d.angle_title ORDER BY bookings DESC, meetings DESC, replies DESC"""
+                   GROUP BY d.template_id, d.angle_title
+                   ORDER BY bookings DESC, meetings DESC, replies DESC, sent DESC"""
             ).fetchall()]
+        for item in rows:
+            sent = int(item.get("sent") or 0)
+            item["sample_size"] = sent
+            item["reply_rate_pct"] = round(item["replies"] * 100 / sent, 1) if sent else None
+            item["meeting_rate_pct"] = round(item["meetings"] * 100 / sent, 1) if sent else None
+            item["booking_rate_pct"] = round(item["bookings"] * 100 / sent, 1) if sent else None
+        return rows
 
     def update_draft(self, draft_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
         """Save operator edits before approval; approved drafts are immutable."""

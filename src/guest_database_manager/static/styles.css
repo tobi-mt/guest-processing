@@ -863,6 +863,12 @@ p {
 .partner-engine-grid dt { color: var(--muted); font-size: 0.72rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; }
 .partner-engine-grid dd { margin: 0.2rem 0 0; font-weight: 700; }
 .partner-engine-status .message { margin: 0; }
+.lookalike-grid { display: grid; gap: 0.75rem; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-top: 1rem; }
+.lookalike-card { border: 1px solid var(--border); border-radius: 14px; padding: 0.9rem; background: rgba(196, 61, 0, 0.035); }
+.lookalike-card h3 { margin: 0.15rem 0 0.35rem; }
+.lookalike-card p { margin: 0.35rem 0; }
+.lookalike-queries { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.55rem; }
+.lookalike-queries .preset-chip { font-size: 0.78rem; padding: 0.45rem 0.65rem; text-decoration: none; }
 .partner-workflow { margin-top: 1rem; border-top: 1px solid var(--border-color, #d8dee8); padding-top: 0.35rem; }
 .partner-workflow > summary { cursor: pointer; min-height: 54px; display: flex; align-items: center; }
 .partner-workflow > summary > span,

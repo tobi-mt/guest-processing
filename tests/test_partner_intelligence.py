@@ -192,6 +192,9 @@ def test_pitch_studio_selection_retires_alternatives_and_attributes_outcome(inte
     intelligence.record_outcome(prospect["id"], {"outcome": "replied", "pitch_draft_id": chosen_id}, actor="editor")
     performance = intelligence.pitch_performance()
     assert performance[0]["replies"] == 1
+    assert performance[0]["sample_size"] == 1
+    assert performance[0]["reply_rate_pct"] == 100.0
+    assert performance[0]["meeting_rate_pct"] == 0.0
 
 
 def test_multi_source_enrichment_isolated_and_source_grounded(tmp_path: Path):
@@ -431,3 +434,114 @@ def test_partner_engine_falls_back_to_public_web_for_recipient_candidates(tmp_pa
     assert summary["contact_candidates"] >= 1
     assert refreshed["contact_candidates"][0]["contact_name"] == "Jordan Lee"
     assert not refreshed["contact_name"]
+
+
+def test_select_best_contact_candidate_chooses_highest_confidence(tmp_path: Path):
+    service = PartnerIntelligence(GuestDatabase(tmp_path / "best-contact.db"))
+    prospect = _prospect(service)
+    with service.database._connect() as conn:
+        conn.execute(
+            """INSERT INTO partner_contact_candidates
+               (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                evidence_text, provider, verification_status)
+               VALUES (?, 'Medium Person', 'medium@hope.example', 'Marketing Manager', 'medium',
+                       'https://hope.example/team', 'Listed as marketing manager.', 'public_web', 'published')""",
+            (prospect["id"],),
+        )
+        conn.execute(
+            """INSERT INTO partner_contact_candidates
+               (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                evidence_text, provider, verification_status)
+               VALUES (?, 'Ava High', 'ava@hope.example', 'Partnerships Director', 'high',
+                       'https://hope.example/ava', 'Listed as partnerships director.', 'public_web', 'verified')""",
+            (prospect["id"],),
+        )
+        conn.commit()
+
+    selected = service.select_best_contact_candidate(prospect["id"], actor="tester")
+
+    assert selected["contact_name"] == "Ava High"
+    assert selected["contact_email"] == "ava@hope.example"
+
+
+def test_lookalike_brief_uses_best_fit_partner_types_and_reach_proof(tmp_path: Path):
+    service = PartnerIntelligence(
+        GuestDatabase(tmp_path / "lookalikes.db"),
+        reach_proof_factory=lambda: {"lifetime_downloads_plays_views": 1_955_777, "countries_reached": 89},
+    )
+    prospect = service.create_prospect(
+        {
+            "organisation_name": "Hope Press",
+            "website": "https://hope.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A values-aligned publisher.",
+        },
+        actor="tester",
+    )
+    with service.database._connect() as conn:
+        conn.execute("UPDATE partner_prospects SET fit_score = 85 WHERE id = ?", (prospect["id"],))
+        conn.commit()
+
+    brief = service.lookalike_brief()
+
+    assert brief["best_fit_partners"][0]["organisation_name"] == "Hope Press"
+    assert brief["segments"][0]["partner_type"] == "author_publisher"
+    assert brief["segments"][0]["search_queries"]
+    assert brief["reach_proof"]["lifetime_downloads_plays_views"] == 1_955_777
+    assert "not verified organisations" in brief["source_note"]
+
+
+def test_partner_engine_auto_selects_only_single_high_confidence_candidate(tmp_path: Path, monkeypatch):
+    service = GuestWebService(tmp_path / "partner-auto-select.db")
+    monkeypatch.setattr("guest_database_manager.web_interface.curated_signals", lambda: [])
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_AUTO_SELECT_HIGH_CONFIDENCE", "true")
+    prospect = service.partner_intelligence.create_prospect(
+        {
+            "organisation_name": "Restore Community",
+            "website": "https://restore.example",
+            "partner_type": "faith_community",
+            "research_summary": "A timely community renewal programme.",
+        },
+        actor="tester",
+    )
+    service.partner_intelligence.add_evidence(
+        prospect["id"],
+        {
+            "source_url": "https://restore.example/programme",
+            "source_title": "Programme",
+            "fact_text": "Restore Community launched a renewal and leadership programme for faith leaders.",
+        },
+        actor="tester",
+    )
+    with service.partner_intelligence.database._connect() as conn:
+        conn.execute(
+            """INSERT INTO partner_contact_candidates
+               (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                evidence_text, provider, verification_status)
+               VALUES (?, 'Jordan Lee', 'jordan@restore.example', 'Programme Director', 'high',
+                       'https://restore.example/team', 'Listed as programme director.', 'public_web', 'verified')""",
+            (prospect["id"],),
+        )
+        conn.commit()
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "enrich_from_free_sources",
+        lambda prospect_id, *, actor: service.partner_intelligence.get_prospect(prospect_id),
+    )
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "analyze_fit",
+        lambda prospect_id, *, actor, episode_context=None, pitch_preferences=None: service.partner_intelligence.get_prospect(prospect_id),
+    )
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "research_contact_from_public_web",
+        lambda prospect_id, *, actor: service.partner_intelligence.get_prospect(prospect_id),
+    )
+
+    summary = service.run_partner_engine_cycle(actor="tester", max_prospects=1)
+    refreshed = service.partner_intelligence.get_prospect(prospect["id"])
+
+    assert summary["auto_selected"] == 1
+    assert refreshed["contact_name"] == "Jordan Lee"
+    assert service.partner_engine_status()["auto_select_high_confidence"] is True

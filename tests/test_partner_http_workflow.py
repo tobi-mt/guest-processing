@@ -64,6 +64,8 @@ def test_partner_http_workflow_reaches_idempotent_outbox_only_after_approval(mon
         assert page.status_code == 200
         assert 'id="partner-stage-filters"' in page.text
         assert 'id="clear-partner-filters"' in page.text
+        assert 'id="partner-engine-run"' in page.text
+        assert 'id="partner-lookalikes"' in page.text
 
         created = post(session, base_url, "/api/partners", {
             "organisation_name": "HTTP Hope Press",
@@ -73,6 +75,9 @@ def test_partner_http_workflow_reaches_idempotent_outbox_only_after_approval(mon
         }, headers)
         assert created.status_code == 201
         prospect_id = created.json()["id"]
+        partners_payload = session.get(f"{base_url}/api/partners", timeout=5).json()
+        assert "lookalike_brief" in partners_payload
+        assert partners_payload["lookalike_brief"]["segments"]
 
         missing_csrf = session.post(
             f"{base_url}/api/partners/{prospect_id}/contact",
@@ -178,3 +183,36 @@ def test_partner_engine_status_and_run_routes(monkeypatch, temp_db):
             f"{base_url}/api/partners/engine/run", json={}, timeout=5
         )
         assert missing_csrf.status_code == 403
+
+
+def test_select_best_partner_contact_route(monkeypatch, temp_db):
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    with running_server(temp_db.db_path) as base_url:
+        session, headers = authenticated_session(monkeypatch, base_url)
+        created = post(session, base_url, "/api/partners", {
+            "organisation_name": "Best Contact Press",
+            "website": "https://bestcontact.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A values-aligned publisher.",
+        }, headers)
+        assert created.status_code == 201
+        prospect_id = created.json()["id"]
+        with temp_db._connect() as conn:
+            conn.execute(
+                """INSERT INTO partner_contact_candidates
+                   (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                    evidence_text, provider, verification_status)
+                   VALUES (?, 'Ava Best', 'ava@bestcontact.example', 'Partnerships Director', 'high',
+                           'https://bestcontact.example/ava', 'Listed as partnerships director.',
+                           'public_web', 'verified')""",
+                (prospect_id,),
+            )
+            conn.commit()
+
+        selected = post(session, base_url, f"/api/partners/{prospect_id}/select-best-contact", {}, headers)
+
+        assert selected.status_code == 200
+        assert selected.json()["contact_name"] == "Ava Best"

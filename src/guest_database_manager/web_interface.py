@@ -1435,11 +1435,15 @@ class GuestWebService:
         prospects = self.partner_intelligence.list_prospects()
         apollo_key_present = bool(os.environ.get("APOLLO_API_KEY", "").strip())
         apollo_live_enabled = os.environ.get("APOLLO_LIVE_ENRICHMENT_ENABLED", "false").strip().lower() == "true"
+        reach_proof = self.get_partner_reach_proof()
         return {"prospects": prospects, "sending_enabled": False,
                 "apollo_configured": apollo_key_present,
                 "apollo_live_enabled": apollo_key_present and apollo_live_enabled,
                 "apollo_csv_import_enabled": True,
-                "reach_proof": self.get_partner_reach_proof(),
+                "reach_proof": reach_proof,
+                "lookalike_brief": self.partner_intelligence.lookalike_brief(
+                    prospects=prospects, reach_proof=reach_proof
+                ),
                 "pitch_templates": list_pitch_templates(),
                 "pitch_performance": self.partner_intelligence.pitch_performance()}
 
@@ -1500,6 +1504,9 @@ class GuestWebService:
 
     def select_partner_contact(self, prospect_id: int, candidate_id: int, *, actor: str) -> Dict[str, Any]:
         return self.partner_intelligence.select_contact_candidate(prospect_id, candidate_id, actor=actor)
+
+    def select_best_partner_contact(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
+        return self.partner_intelligence.select_best_contact_candidate(prospect_id, actor=actor)
 
     def analyze_partner_fit(self, prospect_id: int, *, actor: str, pitch_preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         episodes = self.database.list_episodes()
@@ -1577,11 +1584,15 @@ class GuestWebService:
             "public_web_runs": 0,
             "public_web_empty": 0,
             "contact_candidates": 0,
+            "auto_selected": 0,
             "contact_research_runs": 0,
             "fit_analyzed": 0,
             "drafts_created": 0,
             "errors": [],
         }
+        auto_select = os.environ.get(
+            "MIRROR_TALK_PARTNER_AUTO_SELECT_HIGH_CONFIDENCE", "false"
+        ).strip().lower() == "true"
         try:
             existing_names = {
                 _normalize_text(item.get("organisation_name")).casefold()
@@ -1638,6 +1649,18 @@ class GuestWebService:
                     summary["contact_candidates"] += max(
                         0, len(current.get("contact_candidates") or []) - before_candidates
                     )
+                    if auto_select and not _normalize_text(current.get("contact_name")):
+                        high_confidence = [
+                            candidate for candidate in current.get("contact_candidates", [])
+                            if _normalize_text(candidate.get("confidence")).lower() == "high"
+                            and _normalize_text(candidate.get("contact_email"))
+                        ]
+                        if len(high_confidence) == 1:
+                            self.partner_intelligence.select_contact_candidate(
+                                prospect_id, int(high_confidence[0]["id"]), actor=actor
+                            )
+                            summary["auto_selected"] += 1
+                            current = self.partner_intelligence.get_prospect(prospect_id) or {}
                     if _normalize_text(current.get("contact_name")) and not current.get("contact_research"):
                         self.partner_intelligence.research_contact_from_public_web(prospect_id, actor=actor)
                         summary["contact_research_runs"] += 1
@@ -1721,6 +1744,9 @@ class GuestWebService:
             "running": bool(self._partner_engine_running),
             "interval_seconds": max(300, interval_seconds),
             "apollo_live_enabled": self._apollo_live_enabled(),
+            "auto_select_high_confidence": os.environ.get(
+                "MIRROR_TALK_PARTNER_AUTO_SELECT_HIGH_CONFIDENCE", "false"
+            ).strip().lower() == "true",
             "last_run": latest,
         }
 
@@ -10315,6 +10341,20 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     raise PartnerIntelligenceError("Invalid prospect id")
                 result = self.service.analyze_partner_fit(prospect_id, actor=str((self._session_claims() or {}).get("sub") or "operator"))
             except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path.startswith("/api/partners/") and self.path.endswith("/select-best-contact"):
+            prospect_id = self._extract_record_id(self.path.removesuffix("/select-best-contact"), "/api/partners/")
+            try:
+                if prospect_id is None:
+                    raise PartnerIntelligenceError("Invalid prospect id")
+                result = self.service.select_best_partner_contact(
+                    prospect_id, actor=str((self._session_claims() or {}).get("sub") or "operator")
+                )
+            except (ValueError, PartnerIntelligenceError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, result)
