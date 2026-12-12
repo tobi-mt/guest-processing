@@ -212,6 +212,8 @@ class GuestReach:
                 "social posts are excluded because their views are already inside the episode total. Series "
                 "labels such as 'Confessions Series' are excluded because they are not individual guests. "
                 "Podcast reach counts only episodes with episode-level download, play, or web-player evidence; "
-                "otherwise it is shown as not measured instead of zero."
+                "otherwise it is shown as not measured instead of zero. Guests without podcast evidence are "
+                "missing a per-episode row in the connected Spotify or Apple export, so a full historical "
+                "per-episode export is required to measure them."
             ),
         }

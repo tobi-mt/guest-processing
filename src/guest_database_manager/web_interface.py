@@ -2244,6 +2244,11 @@ class GuestWebService:
                 try:
                     self.run_shadow_learning_cycle(actor="shadow-learning-automation")
                     self.run_recommendation_learning_cycle(actor="learning-automation")
+                except sqlite3.OperationalError as exc:
+                    if "locked" in str(exc).lower():
+                        logger.warning("Learning cycle deferred because the database was busy; it will retry next cycle")
+                    else:
+                        logger.exception("Shadow learning observation cycle failed")
                 except Exception:
                     logger.exception("Shadow learning observation cycle failed")
                 self._learning_stop.wait(max(60.0, float(interval)))
