@@ -370,3 +370,64 @@ def test_partner_engine_runs_bounded_research_and_prepares_review_items(tmp_path
     assert status["last_run"]["status"] in {"completed", "partial"}
     assert status["last_run"]["details"]["drafts_created"] >= 1
     assert status["running"] is False
+
+
+def test_partner_engine_falls_back_to_public_web_for_recipient_candidates(tmp_path: Path, monkeypatch):
+    """When Apollo is unavailable, public-web research should still surface recipient candidates."""
+    service = GuestWebService(tmp_path / "partner-engine-public-web.db")
+    monkeypatch.setattr("guest_database_manager.web_interface.curated_signals", lambda: [])
+    prospect = service.partner_intelligence.create_prospect(
+        {
+            "organisation_name": "Restore Community",
+            "website": "https://restore.example",
+            "partner_type": "faith_community",
+            "research_summary": "A timely community renewal programme.",
+        },
+        actor="tester",
+    )
+    service.partner_intelligence.add_evidence(
+        prospect["id"],
+        {
+            "source_url": "https://restore.example/programme",
+            "source_title": "Programme",
+            "fact_text": "Restore Community launched a renewal and leadership programme for faith leaders.",
+        },
+        actor="tester",
+    )
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "enrich_from_free_sources",
+        lambda prospect_id, *, actor: service.partner_intelligence.get_prospect(prospect_id),
+    )
+
+    def fake_public_web(prospect_id: int, *, actor: str):
+        with service.partner_intelligence.database._connect() as conn:
+            conn.execute(
+                """INSERT INTO partner_contact_candidates
+                   (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                    evidence_text, provider, verification_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    prospect_id,
+                    "Jordan Lee",
+                    "jordan@restore.example",
+                    "Programme Director",
+                    "medium",
+                    "https://restore.example/team",
+                    "Jordan Lee is listed as Programme Director.",
+                    "public_web",
+                    "published",
+                ),
+            )
+            conn.commit()
+        return service.partner_intelligence.get_prospect(prospect_id)
+
+    monkeypatch.setattr(service.partner_intelligence, "enrich_from_public_web", fake_public_web)
+
+    summary = service.run_partner_engine_cycle(actor="tester", max_prospects=1)
+    refreshed = service.partner_intelligence.get_prospect(prospect["id"])
+
+    assert summary["public_web_runs"] == 1
+    assert summary["contact_candidates"] >= 1
+    assert refreshed["contact_candidates"][0]["contact_name"] == "Jordan Lee"
+    assert not refreshed["contact_name"]

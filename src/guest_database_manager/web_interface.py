@@ -1574,6 +1574,8 @@ class GuestWebService:
             "suggestions_imported": 0,
             "prospects_processed": 0,
             "enriched": 0,
+            "public_web_runs": 0,
+            "public_web_empty": 0,
             "contact_candidates": 0,
             "contact_research_runs": 0,
             "fit_analyzed": 0,
@@ -1612,10 +1614,30 @@ class GuestWebService:
                         self.partner_intelligence.enrich_from_free_sources(prospect_id, actor=actor)
                         summary["enriched"] += 1
                     current = self.partner_intelligence.get_prospect(prospect_id) or {}
+                    before_candidates = len(current.get("contact_candidates") or [])
+                    if (
+                        not _normalize_text(current.get("contact_name"))
+                        and not current.get("contact_candidates")
+                    ):
+                        try:
+                            current = self.partner_intelligence.enrich_from_public_web(prospect_id, actor=actor)
+                            summary["public_web_runs"] += 1
+                        except PartnerIntelligenceError as exc:
+                            summary["public_web_runs"] += 1
+                            summary["public_web_empty"] += 1
+                            logger.info("Partner engine public web found no usable sources for %s: %s", prospect_id, exc)
+                        except Exception as exc:
+                            summary["errors"].append(
+                                {"prospect_id": prospect_id, "error": f"Public web research: {exc}"[:240]}
+                            )
+                    current = self.partner_intelligence.get_prospect(prospect_id) or {}
                     if not _normalize_text(current.get("contact_name")) and self._apollo_live_enabled():
                         result = self.partner_intelligence.discover_contacts_with_apollo(prospect_id, actor=actor)
                         summary["contact_candidates"] += len(result.get("candidates") or [])
                     current = self.partner_intelligence.get_prospect(prospect_id) or {}
+                    summary["contact_candidates"] += max(
+                        0, len(current.get("contact_candidates") or []) - before_candidates
+                    )
                     if _normalize_text(current.get("contact_name")) and not current.get("contact_research"):
                         self.partner_intelligence.research_contact_from_public_web(prospect_id, actor=actor)
                         summary["contact_research_runs"] += 1
