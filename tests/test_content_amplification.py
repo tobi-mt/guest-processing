@@ -200,3 +200,36 @@ def test_amplification_worker_sends_queued_post_to_webhook(temp_db, monkeypatch)
     assert calls[0]["json"]["text"] == "Approved LinkedIn draft"
     assert calls[0]["json"]["idempotency_key"].startswith(f"amplify:{episode['id']}:linkedin:")
     assert service.content_amplification.publish_status()["counts"]["sent"] == 1
+
+
+def test_amplification_provider_reconciliation_marks_failed_and_published(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({"guest_name": "Reconcile Guest", "episode_title": "Reconcile Episode"})
+    amplifier = service.content_amplification
+    amplifier.queue_auto_publish(
+        [{
+            "episode_id": episode["id"], "score": 90,
+            "drafts": {"linkedin": "Draft", "x": "Draft"},
+            "tracked_links": {"linkedin": "https://example.com/a", "x": "https://example.com/b"},
+        }],
+        allowed_platforms=["linkedin", "x"], min_score=85, daily_limit=2,
+    )
+    claimed = amplifier.claim_due_posts(limit=2)
+    assert len(claimed) == 2
+    amplifier.mark_post_sent(int(claimed[0]["id"]), provider="bundle.social", provider_status="SCHEDULED")
+    amplifier.mark_post_sent(int(claimed[1]["id"]), provider="bundle.social", provider_status="SCHEDULED")
+
+    amplifier.update_post_provider(int(claimed[0]["id"]), provider_status="ERROR", error="Not enough credits")
+    amplifier.update_post_provider(
+        int(claimed[1]["id"]), provider_status="POSTED",
+        provider_post_id="post_123", provider_permalink="https://linkedin.com/feed/update/123",
+    )
+
+    status = amplifier.publish_status()
+    failed = next(item for item in status["recent"] if item["id"] == claimed[0]["id"])
+    posted = next(item for item in status["recent"] if item["id"] == claimed[1]["id"])
+    assert failed["status"] == "failed"
+    assert "credits" in failed["last_error"]
+    assert posted["status"] == "sent"
+    assert posted["provider_status"] == "POSTED"
+    assert posted["provider_permalink"] == "https://linkedin.com/feed/update/123"

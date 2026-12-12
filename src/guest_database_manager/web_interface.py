@@ -1092,6 +1092,10 @@ class GuestWebService:
                         )
                         for post in self.content_amplification.claim_due_posts(limit=5):
                             attempts = int(post.get("attempts") or 0) + 1
+                            provider = ""
+                            provider_status = ""
+                            provider_post_id = ""
+                            provider_permalink = ""
                             try:
                                 if bundle_client:
                                     record = self.content_amplification.episode_record(int(post["episode_id"])) or {}
@@ -1104,12 +1108,19 @@ class GuestWebService:
                                         self.content_amplification.quote_card_png(int(post["episode_id"]))
                                         if str(post["platform"]) == "instagram" else None
                                     )
-                                    bundle_client.create_post(
+                                    result = bundle_client.create_post(
                                         str(post["platform"]),
                                         str(post["text"]),
                                         reference_key=str(post["idempotency_key"]),
                                         title=title,
                                         image_bytes=image,
+                                    )
+                                    provider = "bundle.social"
+                                    provider_post = result.get("post") or {}
+                                    provider_status = str(provider_post.get("status") or "")
+                                    provider_post_id = str(provider_post.get("id") or "")
+                                    provider_permalink = bundle_client.permalink_for(
+                                        provider_post, str(post["platform"])
                                     )
                                 else:
                                     headers = {"Content-Type": "application/json"}
@@ -1130,6 +1141,8 @@ class GuestWebService:
                                         timeout=15,
                                     )
                                     response.raise_for_status()
+                                    provider = "webhook"
+                                    provider_status = "accepted"
                             except (BundleSocialError, requests.RequestException) as exc:
                                 next_attempt = (
                                     datetime.now(timezone.utc) + timedelta(minutes=15 * attempts)
@@ -1140,9 +1153,43 @@ class GuestWebService:
                                     attempts=attempts,
                                     next_attempt_at=next_attempt,
                                     terminal=attempts >= 3,
+                                    provider_status="ERROR" if bundle_client else "",
                                 )
                             else:
-                                self.content_amplification.mark_post_sent(int(post["id"]))
+                                self.content_amplification.mark_post_sent(
+                                    int(post["id"]),
+                                    provider=provider,
+                                    provider_status=provider_status,
+                                    provider_post_id=provider_post_id,
+                                    provider_permalink=provider_permalink,
+                                )
+                        if bundle_client:
+                            for row in self.content_amplification.recent_posts_for_reconciliation(limit=5):
+                                try:
+                                    provider_post = bundle_client.get_post(str(row["idempotency_key"]))
+                                except BundleSocialError:
+                                    continue
+                                provider_status = str(provider_post.get("status") or "")
+                                if provider_status == "ERROR":
+                                    errors = provider_post.get("errors") or {}
+                                    self.content_amplification.update_post_provider(
+                                        int(row["id"]),
+                                        provider_status="ERROR",
+                                        error=json.dumps(errors, ensure_ascii=False)[:500],
+                                    )
+                                elif provider_status == "POSTED":
+                                    self.content_amplification.update_post_provider(
+                                        int(row["id"]),
+                                        provider_status="POSTED",
+                                        provider_post_id=str(provider_post.get("id") or ""),
+                                        provider_permalink=bundle_client.permalink_for(
+                                            provider_post, str(row["platform"])
+                                        ),
+                                    )
+                                elif provider_status:
+                                    self.content_amplification.update_post_provider(
+                                        int(row["id"]), provider_status=provider_status
+                                    )
                 except Exception:
                     logger.exception("Amplification auto-publish cycle failed")
                 self._amplification_worker_stop.wait(max(60.0, float(interval_seconds)))

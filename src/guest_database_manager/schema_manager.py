@@ -1968,6 +1968,17 @@ class SchemaManager:
             "ON amplification_posts(created_at, platform)"
         )
 
+    @staticmethod
+    def _migration_050_amplification_provider_reconciliation(conn: sqlite3.Connection) -> None:
+        """Track the provider's post status and permalink separately from local queue state."""
+        for name, declaration in (
+            ("provider", "TEXT NOT NULL DEFAULT ''"),
+            ("provider_status", "TEXT NOT NULL DEFAULT ''"),
+            ("provider_post_id", "TEXT NOT NULL DEFAULT ''"),
+            ("provider_permalink", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            SchemaManager._add_column_if_missing(conn, "amplification_posts", name, declaration)
+
 
     @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -2024,6 +2035,7 @@ class SchemaManager:
             (47, "rss_transcript_ingestion", SchemaManager._migration_047_rss_transcript_ingestion),
             (48, "amplification_attribution", SchemaManager._migration_048_amplification_attribution),
             (49, "amplification_publish_queue", SchemaManager._migration_049_amplification_publish_queue),
+            (50, "amplification_provider_reconciliation", SchemaManager._migration_050_amplification_provider_reconciliation),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

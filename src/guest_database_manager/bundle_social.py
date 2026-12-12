@@ -116,6 +116,20 @@ class BundleSocialClient:
             raise BundleSocialError("Bundle.social media upload returned no id.")
         return upload_id
 
+    def get_post(self, reference_key: str) -> Dict[str, Any]:
+        """Fetch the provider post by our stable reference key."""
+        return self._request("GET", f"post/reference-key/{quote(reference_key, safe='')}")
+
+    @staticmethod
+    def network_for(platform: str) -> str:
+        return PLATFORM_MAP.get(str(platform or "").strip().lower(), "")
+
+    @classmethod
+    def permalink_for(cls, post: Dict[str, Any], platform: str) -> str:
+        network = cls.network_for(platform)
+        external = post.get("externalData") or {}
+        return str((external.get(network) or {}).get("permalink") or "").strip()
+
     def create_post(
         self,
         platform: str,

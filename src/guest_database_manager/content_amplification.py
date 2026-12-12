@@ -355,11 +355,28 @@ class ContentAmplification:
             conn.commit()
         return claimed
 
-    def mark_post_sent(self, post_id: int) -> None:
+    def mark_post_sent(
+        self,
+        post_id: int,
+        *,
+        provider: str = "",
+        provider_status: str = "",
+        provider_post_id: str = "",
+        provider_permalink: str = "",
+    ) -> None:
         with connect_database(self.db_path) as conn:
             conn.execute(
-                "UPDATE amplification_posts SET status = 'sent', sent_at = CURRENT_TIMESTAMP, last_error = '' WHERE id = ?",
-                (int(post_id),),
+                """UPDATE amplification_posts
+                   SET status = 'sent', sent_at = CURRENT_TIMESTAMP, last_error = '',
+                       provider = ?, provider_status = ?, provider_post_id = ?, provider_permalink = ?
+                   WHERE id = ?""",
+                (
+                    _text(provider)[:80],
+                    _text(provider_status)[:40],
+                    _text(provider_post_id)[:200],
+                    _text(provider_permalink)[:1000],
+                    int(post_id),
+                ),
             )
             conn.commit()
 
@@ -371,20 +388,68 @@ class ContentAmplification:
         attempts: int,
         next_attempt_at: Optional[str],
         terminal: bool,
+        provider_status: str = "",
     ) -> None:
         with connect_database(self.db_path) as conn:
             conn.execute(
                 """UPDATE amplification_posts
-                   SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ?
+                   SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ?, provider_status = ?
                    WHERE id = ?""",
                 (
                     "failed" if terminal else "queued",
                     int(attempts),
                     _text(error)[:500],
                     next_attempt_at,
+                    _text(provider_status)[:40],
                     int(post_id),
                 ),
             )
+            conn.commit()
+
+    def recent_posts_for_reconciliation(self, *, limit: int = 10) -> list[Dict[str, Any]]:
+        """Return accepted posts whose provider outcome still needs confirmation."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            return [dict(row) for row in conn.execute(
+                """SELECT * FROM amplification_posts
+                   WHERE status = 'sent'
+                     AND (provider_status = '' OR provider_status NOT IN ('POSTED', 'ERROR'))
+                   ORDER BY id DESC LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()]
+
+    def update_post_provider(
+        self,
+        post_id: int,
+        *,
+        provider_status: str,
+        provider_post_id: str = "",
+        provider_permalink: str = "",
+        error: str = "",
+    ) -> None:
+        """Reconcile a locally accepted post with the provider's final outcome."""
+        status = _text(provider_status).upper()
+        with connect_database(self.db_path) as conn:
+            if status == "ERROR":
+                conn.execute(
+                    """UPDATE amplification_posts
+                       SET status = 'failed', provider_status = 'ERROR', last_error = ?, provider_permalink = ''
+                       WHERE id = ?""",
+                    (_text(error)[:500], int(post_id)),
+                )
+            elif status == "POSTED":
+                conn.execute(
+                    """UPDATE amplification_posts
+                       SET status = 'sent', provider_status = 'POSTED', provider_post_id = ?,
+                           provider_permalink = ?, last_error = ''
+                       WHERE id = ?""",
+                    (_text(provider_post_id)[:200], _text(provider_permalink)[:1000], int(post_id)),
+                )
+            else:
+                conn.execute(
+                    "UPDATE amplification_posts SET provider_status = ? WHERE id = ?",
+                    (status[:40], int(post_id)),
+                )
             conn.commit()
 
     def publish_status(self) -> Dict[str, Any]:
@@ -398,7 +463,8 @@ class ContentAmplification:
                 ).fetchall()
             }
             recent = [dict(row) for row in conn.execute(
-                """SELECT id, episode_id, platform, status, attempts, last_error, created_at, sent_at
+                """SELECT id, episode_id, platform, status, attempts, last_error, created_at, sent_at,
+                          provider, provider_status, provider_post_id, provider_permalink
                    FROM amplification_posts ORDER BY id DESC LIMIT 8"""
             ).fetchall()]
         return {"counts": counts, "recent": recent, "total": sum(counts.values())}
