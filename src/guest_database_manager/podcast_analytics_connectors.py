@@ -350,14 +350,35 @@ class PodcastAnalyticsConnectors:
             raise AnalyticsConnectorError("Website player analytics is not configured in production.")
         end = end or _now().date() - timedelta(days=1)
         start = end - timedelta(days=WEBSITE_PLAYER_WINDOW_DAYS - 1)
-        url = f"{config['website_player_url']}{WEBSITE_PLAYER_ROUTE}?" + urlencode(
-            {"start": start.isoformat(), "end": end.isoformat()}
-        )
-        try:
-            payload = self._get_website_player_json(
-                url, config["website_player_user"], config["website_player_password"]
+        user = config["website_player_user"]
+        password = config["website_player_password"]
+
+        def fetch(period_start: date) -> dict[str, Any]:
+            url = f"{config['website_player_url']}{WEBSITE_PLAYER_ROUTE}?" + urlencode(
+                {"start": period_start.isoformat(), "end": end.isoformat()}
             )
+            return self._get_website_player_json(url, user, password)
+
+        try:
+            payload = fetch(start)
             observations = self._normalize_website_player(payload, start=start, end=end)
+            # Exact comparison windows are collected from first-party counters so the
+            # dashboard does not depend on GA4 retaining daily audio events.
+            window_counts: dict[str, int] = {}
+            for days in (7, 28, 90):
+                window_start = end - timedelta(days=days - 1)
+                window_payload = fetch(window_start)
+                window_observations = self._normalize_website_player(
+                    window_payload,
+                    start=window_start,
+                    end=end,
+                    source_reference=(
+                        f"{WEBSITE_PLAYER_SOURCE}:first-party-window:{days}d"
+                    ),
+                    include_episodes=False,
+                )
+                observations.extend(window_observations)
+                window_counts[str(days)] = len(window_observations)
         except AnalyticsConnectorError as exc:
             self._audit_website_player(actor, "analytics_sync_failed", {
                 "error_code": getattr(exc, "code", "") or "sync_failed",
@@ -375,6 +396,7 @@ class PodcastAnalyticsConnectors:
         return {
             **result, "status": "completed", "observations": len(observations),
             "period_start": start.isoformat(), "period_end": end.isoformat(),
+            "exact_windows": window_counts,
         }
 
     def _audit_website_player(self, actor: str, event_type: str, details: dict[str, Any]) -> None:
@@ -409,7 +431,14 @@ class PodcastAnalyticsConnectors:
         return payload
 
     @staticmethod
-    def _normalize_website_player(payload: dict[str, Any], *, start: date, end: date) -> list[dict[str, Any]]:
+    def _normalize_website_player(
+        payload: dict[str, Any],
+        *,
+        start: date,
+        end: date,
+        source_reference: str = "",
+        include_episodes: bool = True,
+    ) -> list[dict[str, Any]]:
         if (
             payload.get("period_start") != start.isoformat()
             or payload.get("period_end") != end.isoformat()
@@ -430,13 +459,15 @@ class PodcastAnalyticsConnectors:
         common = {
             "provider": "website", "period_start": start.isoformat(), "period_end": end.isoformat(),
             "traffic_scope": "all", "source_class": "website",
-            "source_reference": f"{WEBSITE_PLAYER_SOURCE}:first-party-player",
+            "source_reference": source_reference or f"{WEBSITE_PLAYER_SOURCE}:first-party-player",
         }
         # A verified zero is real evidence from this first-party source, so totals are always stored.
         observations = [
             {**common, "metric_name": metric, "metric_value": value}
             for metric, value in counts(payload["totals"]).items()
         ]
+        if not include_episodes:
+            return observations
         for episode in payload.get("episodes") or []:
             if not isinstance(episode, dict):
                 continue

@@ -25,6 +25,7 @@ CONTENT_NON_ADDITIVE_METRICS = {"unique_listeners", "engaged_listeners", "unique
 UNVERIFIED_UNIT_OVERLAP_GROUPS = {"apple_native_consumption_depth_pct"}
 DEVICE_PREFIX = "device_"
 COUNTRY_PREFIX = "country_"
+WEBSITE_PLAYER_WINDOW_REFERENCE_PREFIX = "mirror-talk-website:first-party-window:"
 
 
 def _canonical_country_key(value: Any) -> str:
@@ -66,6 +67,19 @@ class PodcastInsights:
                           , platform_content_id, platform_content_title
                    FROM current_growth_metric_observations ORDER BY period_end, id"""
             ).fetchall()]
+            window_rows = [
+                row for row in rows
+                if str(row.get("source_reference") or "").startswith(
+                    WEBSITE_PLAYER_WINDOW_REFERENCE_PREFIX
+                )
+            ]
+            if window_rows:
+                rows = [
+                    row for row in rows
+                    if not str(row.get("source_reference") or "").startswith(
+                        WEBSITE_PLAYER_WINDOW_REFERENCE_PREFIX
+                    )
+                ]
             platform_rows = [dict(row) for row in conn.execute(
                 """SELECT platform_key, display_name, kind, listing_url, discovery_method,
                           evidence_level, status, last_verified_at, last_error_code,
@@ -253,7 +267,7 @@ class PodcastInsights:
         traffic_sources.extend(self._structured_dimension_breakdown(
             rows, metric="web_player_referral_users", label_fields=("traffic_source",)
         ))
-        web_player_intelligence = self._web_player_intelligence(rows)
+        web_player_intelligence = self._web_player_intelligence(rows, window_rows=window_rows)
         listening_apps = self._structured_dimension_breakdown(
             [row for row in rows if row.get("source_class") == "host_rss_delivery"],
             metric="downloads", label_fields=("app_name",)
@@ -1623,7 +1637,12 @@ class PodcastInsights:
         return sorted(values, key=lambda item: (item["provider"], -item["value"]))
 
     @classmethod
-    def _web_player_intelligence(cls, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def _web_player_intelligence(
+        cls,
+        rows: list[dict[str, Any]],
+        *,
+        window_rows: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Calculate bounded listening intelligence without user-level data."""
         metrics = {
             "plays": "web_player_play_starts", "pauses": "web_player_pauses",
@@ -1645,7 +1664,6 @@ class PodcastInsights:
         ]
         aggregate_end = max((str(row.get("period_end") or "") for row in aggregate), default="")
         aggregate = [row for row in aggregate if str(row.get("period_end") or "") == aggregate_end]
-
         def summarize(selected: list[dict[str, Any]]) -> dict[str, Any]:
             values = {
                 key: int(round(sum(float(row.get("metric_value") or 0) for row in selected
@@ -1678,12 +1696,36 @@ class PodcastInsights:
             }
 
         def totals(days: int) -> dict[str, Any]:
+            exact = exact_windows.get(days)
+            if exact:
+                return {"days": days, **exact}
             if not latest:
                 selected: list[dict[str, Any]] = []
             else:
                 cutoff = (datetime.fromisoformat(latest).date() - timedelta(days=days - 1)).isoformat()
                 selected = [row for row in daily if cutoff <= str(row["period_end"]) <= latest]
             return {"days": days, **summarize(selected)}
+
+        exact_windows: dict[int, dict[str, Any]] = {}
+        for days in (7, 28, 90):
+            reference = f"{WEBSITE_PLAYER_WINDOW_REFERENCE_PREFIX}{days}d"
+            window_selection = [
+                row for row in (window_rows or [])
+                if row.get("source_reference") == reference
+                and row.get("metric_name") in metrics.values()
+            ]
+            if not window_selection:
+                continue
+            window_end = max(str(row.get("period_end") or "") for row in window_selection)
+            selected = [
+                row for row in window_selection
+                if str(row.get("period_end") or "") == window_end
+            ]
+            exact_windows[days] = {
+                **summarize(selected),
+                "period_start": min(str(row.get("period_start") or "") for row in selected),
+                "period_end": window_end,
+            }
 
         windows = {str(days): totals(days) for days in (7, 28, 90)}
 
@@ -1751,10 +1793,17 @@ class PodcastInsights:
                         "detail": f"Web-player starts are {abs(round(change))}% below the prior three-week weekly average. Review acquisition and player health before changing content.",
                     })
 
+        exact_end = max(
+            (str(item.get("period_end") or "") for item in exact_windows.values()), default=""
+        )
         return {
-            "available": bool(daily or aggregate or episodes or pages),
-            "daily_trends_available": bool(daily),
-            "latest_date": latest or aggregate_end or None, "windows": windows,
+            "available": bool(daily or aggregate or episodes or pages or exact_windows),
+            "daily_trends_available": bool(daily) or bool(exact_windows),
+            "window_source": (
+                "first-party-windows" if exact_windows else "ga4-daily" if daily else "aggregate"
+            ),
+            "exact_window_days": sorted(exact_windows),
+            "latest_date": latest or exact_end or aggregate_end or None, "windows": windows,
             "latest_measured_period": ({
                 "period_start": min((str(row.get("period_start") or "") for row in aggregate), default=None),
                 "period_end": aggregate_end or None,

@@ -721,7 +721,8 @@ def test_website_player_sync_imports_first_party_counts_into_web_player_card(tem
 
     def fake_get(url, user, password):
         requests.append((url, user, password))
-        return _website_player_report()
+        query = parse_qs(urlsplit(url).query)
+        return _website_player_report(start=query["start"][0], end=query["end"][0])
 
     monkeypatch.setattr(connectors, "_get_website_player_json", fake_get)
     assert connectors.status()["website_player"]["status"] == "ready"
@@ -730,12 +731,16 @@ def test_website_player_sync_imports_first_party_counts_into_web_player_card(tem
     first = connectors.sync_website_player(actor="admin", end=date(2026, 11, 27))
     second = connectors.sync_website_player(actor="admin", end=date(2026, 11, 27))
 
+    assert len(requests) == 8
     query = parse_qs(urlsplit(requests[0][0]).query)
     assert requests[0][0].startswith("https://mirrortalkpodcast.com/wp-json/mirror-talk/v1/intelligence/podcast-player?")
     assert query == {"start": ["2026-10-29"], "end": ["2026-11-27"]}
+    window_queries = [parse_qs(urlsplit(item[0]).query)["start"][0] for item in requests[:4]]
+    assert window_queries == ["2026-10-29", "2026-11-21", "2026-10-31", "2026-08-30"]
     assert requests[0][1:] == ("reach-reader", "abcdEFGHijklMNOP")
-    assert first["status"] == "completed" and first["inserted"] == first["observations"] == 11
-    assert second["inserted"] == 0 and second["duplicates"] == 11
+    assert first["status"] == "completed" and first["inserted"] == first["observations"] == 29
+    assert first["exact_windows"] == {"7": 6, "28": 6, "90": 6}
+    assert second["inserted"] == 0 and second["duplicates"] == 29
 
     status = connectors.status()["website_player"]
     assert status["status"] == "connected" and status["latest_period_end"] == "2026-11-27"
@@ -745,6 +750,12 @@ def test_website_player_sync_imports_first_party_counts_into_web_player_card(tem
     website = next(card for card in payload["provider_strength"] if card["provider"] == "website")
     assert website["metrics"]["web_player_play_starts"] == 12
     assert website["metrics"]["web_player_completions"] == 3
+    intelligence = payload["web_player_intelligence"]
+    assert intelligence["daily_trends_available"] is True
+    assert intelligence["window_source"] == "first-party-windows"
+    assert intelligence["exact_window_days"] == [7, 28, 90]
+    assert intelligence["windows"]["7"]["plays"] == 12
+    assert intelligence["windows"]["90"]["plays"] == 12
     episode = next(item for item in payload["top_platform_content"] if item["provider"] == "website")
     assert episode["title"] == "Rachel Richards on Making Finance Fun"
     assert episode["metrics"]["web_player_play_starts"] == 8
