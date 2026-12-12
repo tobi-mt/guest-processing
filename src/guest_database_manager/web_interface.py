@@ -90,6 +90,7 @@ from guest_database_manager.podcast_analytics_connectors import AnalyticsConnect
 from guest_database_manager.podcast_source_monitor import PodcastSourceMonitor
 from guest_database_manager.social_analytics import SocialAnalyticsCollector
 from guest_database_manager.social_engagement import SocialEngagementCollector
+from guest_database_manager.guest_reach import GuestReach
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -940,6 +941,7 @@ class GuestWebService:
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
             bundle_client_factory=self._bundle_social_client,
         )
+        self.guest_reach = GuestReach(self.db_path)
         self.public_ratings = PublicRatingsCollector(self.db_path)
         self.podcast_release_readiness = PodcastReachReleaseReadiness(self.db_path)
 
@@ -1250,6 +1252,9 @@ class GuestWebService:
         dashboard["source_coverage"] = coverage
         dashboard["social_media"] = self.social_analytics.dashboard()
         dashboard["social_engagement"] = self.social_engagement.dashboard()
+        dashboard["guest_reach"] = self.guest_reach.dashboard(
+            dashboard.get("episode_performance") or []
+        )
         dashboard["analytics_connectors"] = self.podcast_analytics_connectors.status()
         dashboard["analytics_connectors"]["public_ratings"] = self.public_ratings.status()
         dashboard["release_readiness"] = self.podcast_release_readiness.report()

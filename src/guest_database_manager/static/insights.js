@@ -568,6 +568,7 @@ function render(payload) {
   renderOverallPerformance(dailyAudio);
   renderPlatformPerformance(global, payload.monthly_trends || {}, payload.listening_apps || [], audio, platformMeasurement);
   renderSocialMedia(payload.social_media || {});
+  renderGuestReach(payload.guest_reach || {});
   renderSocialEngagement(payload.social_engagement || {});
   renderWebPlayerIntelligence(payload.web_player_intelligence || {});
   renderDecisionIntelligence(payload.decision_intelligence || {});
@@ -665,6 +666,41 @@ function renderSocialEngagement(payload) {
     const link = post.permalink ? `<a class="ghost-button" href="${escapeHtml(safeUrl(post.permalink))}" target="_blank" rel="noopener">View post</a>` : "";
     return `<article class="provider-row"><div><strong>${escapeHtml(post.episode_title || `Episode ${post.episode_id}`)}</strong><span class="freshness">${escapeHtml(labels[post.platform] || post.platform)} · ${escapeHtml(source)}</span></div>${pairs ? `<p class="metric-pairs">${pairs}</p>` : ""}${error}<small>Updated ${escapeHtml(String(post.captured_date || "").slice(0, 10))}</small>${link}</article>`;
   }).join("");
+}
+
+function renderGuestReach(payload) {
+  const target = document.getElementById("guest-reach-list");
+  if (!target) return;
+  const guests = payload.guests || [];
+  const summary = document.getElementById("guest-reach-summary");
+  if (summary) summary.textContent = `${Number(payload.measured_guests || 0)}/${Number(payload.total_guests || 0)} guests with measured reach`;
+  if (!guests.length) {
+    target.innerHTML = empty("Guest reach will appear once released episodes are linked to guests.");
+    return;
+  }
+  target.innerHTML = guests.map((guest) => {
+    const measured = guest.measurement_status === "measured";
+    const pairs = measured
+      ? [["Total reach", guest.total_reach], ["Podcast", guest.podcast_reach], ["Social", guest.social_reach], ["Engagement", guest.engagement]]
+          .map(([label, value]) => `<span>${label}<strong>${number(value)}</strong></span>`).join("")
+      : "";
+    const platforms = (guest.social_platforms || []).map(providerLabel).join(", ");
+    const meta = [
+      `${Number(guest.measured_episodes || 0)}/${Number(guest.episodes || 0)} episodes measured`,
+      platforms ? `Social: ${platforms}` : "",
+      guest.last_measured_period ? `Through ${String(guest.last_measured_period).slice(0, 10)}` : "",
+    ].filter(Boolean).map(escapeHtml).join(" · ");
+    return `<article class="provider-row" data-guest="${escapeHtml(String(guest.guest || "").toLowerCase())}"><div><strong>${escapeHtml(guest.guest)}</strong><span class="freshness ${measured ? "current" : "stale"}">${measured ? "Measured" : "Not measured"}</span></div>${pairs ? `<p class="metric-pairs">${pairs}</p>` : `<p class="field-hint">No measured podcast or social reach for this guest yet.</p>`}<small>${meta}</small></article>`;
+  }).join("") + `<p class="field-hint">${escapeHtml(payload.note || "")}</p>`;
+  const filter = document.getElementById("guest-reach-filter");
+  if (filter) {
+    filter.oninput = () => {
+      const query = filter.value.trim().toLowerCase();
+      target.querySelectorAll("article[data-guest]").forEach((article) => {
+        article.style.display = !query || article.dataset.guest.includes(query) ? "" : "none";
+      });
+    };
+  }
 }
 
 function renderAmplification(payload) {
