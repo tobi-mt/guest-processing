@@ -76,8 +76,10 @@
     target.innerHTML = `<div><p class="eyebrow">Next best action · ${escape(stageLabel[stage])}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(why)}</p><p class="field-hint">${escape(fit)}${escape(item.research_summary || 'Research is still being gathered.')}</p></div><div class="partner-next-actions"><button class="primary-button" type="button" data-next-step="${item.id}" data-next-action="${step.action}">${escape(step.label)}</button><button class="ghost-button" type="button" data-skip-next="${item.id}">Skip for now</button></div>`;
   }
   async function runNextStep(button, prospectId, action) {
+    const originalLabel = button.textContent;
     try {
       button.disabled = true;
+      button.textContent = 'Working…';
       if (action === 'select-best-contact') await request(`/api/partners/${prospectId}/select-best-contact`, {method:'POST', body:'{}'});
       else if (action === 'automate') await request(`/api/partners/${prospectId}/automate`, {method:'POST', body:'{}'});
       else if (action === 'research-contact') await request(`/api/partners/${prospectId}/research-contact`, {method:'POST', body:'{}'});
@@ -93,6 +95,7 @@
       $('#message').textContent = error.message;
     } finally {
       button.disabled = false;
+      button.textContent = originalLabel;
     }
   }
   async function reloadAndReveal(prospectId, {clearFilters = false} = {}) {
