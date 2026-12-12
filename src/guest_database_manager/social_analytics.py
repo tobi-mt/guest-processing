@@ -119,10 +119,10 @@ class SocialAnalyticsCollector:
             snapshot = latest.get(platform)
             if snapshot:
                 status = "current" if not snapshot.get("error_code") else str(snapshot["error_code"])
-            elif platform == "youtube":
-                status = "covered_by_youtube_analytics"
             else:
                 status = "not_collected"
+            if platform == "youtube" and status != "current":
+                status = "covered_by_youtube_analytics"
             channels.append(
                 {
                     "platform": platform,
@@ -275,12 +275,16 @@ class SocialAnalyticsCollector:
         updates = ", ".join(
             f"{column}=excluded.{column}" for column in columns if column not in {"platform", "snapshot_date"}
         )
+        guard = (
+            " WHERE social_audience_snapshots.error_code != ''"
+            if error_code else ""
+        )
         with connect_database(self.db_path) as conn:
             conn.execute(
                 f"""INSERT INTO social_audience_snapshots ({', '.join(columns)}, captured_at)
                     VALUES ({placeholders}, ?)
                     ON CONFLICT(platform, snapshot_date) DO UPDATE SET {updates},
-                        captured_at=excluded.captured_at""",
+                        captured_at=excluded.captured_at{guard}""",
                 (*params, datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")),
             )
             conn.commit()

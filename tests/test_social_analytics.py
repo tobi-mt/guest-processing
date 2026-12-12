@@ -108,3 +108,27 @@ def test_youtube_channel_is_marked_covered_when_analytics_live_elsewhere(temp_db
     assert youtube["status"] == "covered_by_youtube_analytics"
     assert dashboard["collected_platforms"] == 1
     assert dashboard["expected_platforms"] == 9
+
+
+def test_failed_channel_does_not_overwrite_a_good_snapshot(temp_db):
+    collector = SocialAnalyticsCollector(
+        temp_db.db_path,
+        http_get=lambda *args, **kwargs: FakeResponse(
+            {"followersCount": 26, "followsCount": 2, "postsCount": 10}
+        ),
+    )
+    collector.collect_bluesky(actor="test", handle="mirrortalk.bsky.social")
+    collector.collect_bundle(FakeBundle(blocked=True), actor="test")
+
+    bluesky = next(item for item in collector.dashboard()["channels"] if item["platform"] == "bluesky")
+    assert bluesky["status"] == "current"
+    assert bluesky["metrics"]["followers"] == 26
+
+
+def test_youtube_stays_covered_by_its_analytics_connector(temp_db):
+    collector = SocialAnalyticsCollector(temp_db.db_path)
+    collector.collect_bundle(FakeBundle(blocked=True), actor="test")
+
+    youtube = next(item for item in collector.dashboard()["channels"] if item["platform"] == "youtube")
+
+    assert youtube["status"] == "covered_by_youtube_analytics"
