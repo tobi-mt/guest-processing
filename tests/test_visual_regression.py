@@ -417,7 +417,7 @@ def test_reach_keeps_expanded_chart_and_episode_table_inside_a_narrow_viewport(v
     with playwright.sync_playwright() as runtime:
         browser = runtime.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 320, "height": 844})
-        page.route("**/api/podcast-insights", lambda route: route.fulfill(json={
+        page.route("**/api/podcast-insights*", lambda route: route.fulfill(json={
             "provider_strength": [{"provider": "spotify", "freshness": "current",
                                    "period_start": "2026-11-25", "period_end": "2026-11-26"}],
             "analytics_connectors": {

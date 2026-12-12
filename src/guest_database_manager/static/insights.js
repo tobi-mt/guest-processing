@@ -609,10 +609,51 @@ function render(payload) {
   });
 }
 
+function renderAmplification(payload) {
+  const target = document.getElementById("amplification-opportunities");
+  if (!target) return;
+  const items = payload?.opportunities || [];
+  if (!items.length) {
+    target.innerHTML = empty("No amplification opportunities yet. Episode-level reach evidence is still being collected.");
+    return;
+  }
+  const draftsById = Object.fromEntries(items.map((item) => [String(item.episode_id), item.drafts || {}]));
+  const platforms = [["linkedin", "LinkedIn"], ["instagram", "Instagram"], ["x", "X thread"], ["newsletter", "Newsletter"], ["youtube", "YouTube"], ["guest_co_promotion", "Guest kit"]];
+  target.innerHTML = `<div class="amplification-grid">${items.map((item) => `<article class="amplification-card"><header><div><p class="eyebrow">${item.measurement_status === "measured" ? "Measured opportunity" : "Measurement needed"}</p><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.guest_name || "Guest not linked")}</p></div><span class="amplification-score" aria-label="Opportunity score">${Number(item.score)}</span></header><p class="amplification-action"><strong>${escapeHtml(item.action)}</strong></p><p>${escapeHtml(item.reason)}</p><p class="field-hint">${escapeHtml(item.category || "Uncategorised")} · released ${escapeHtml(String(item.release_date || "").slice(0, 10) || "unknown")} · ${Number(item.provider_count || 0)} measured provider${Number(item.provider_count) === 1 ? "" : "s"}</p><div class="amplification-actions">${platforms.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}</div><details class="amplification-preview"><summary>Preview the LinkedIn draft</summary><pre>${escapeHtml((item.drafts || {}).linkedin || "")}</pre></details></article>`).join("")}</div><p class="field-hint">${escapeHtml(payload.guardrails?.requires_human_approval ? "Nothing is posted automatically. Review, edit, and publish through your approved channel." : "")}</p>`;
+  target.querySelectorAll("[data-copy-amplification]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const text = draftsById[button.dataset.episode]?.[button.dataset.copyAmplification] || "";
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        button.textContent = "Copied";
+        window.setTimeout(() => { button.textContent = button.dataset.label || "Copy"; }, 1500);
+      } catch (error) {
+        button.textContent = "Copy failed";
+      }
+    });
+  });
+}
+
 async function load() {
-  render(await connectorRequest("/api/podcast-insights"));
+  const payload = await connectorRequest("/api/podcast-insights?amplification=true");
+  render(payload);
+  renderAmplification(payload.amplification || null);
 }
 document.getElementById("insights-refresh")?.addEventListener("click", () => load().catch((error) => { document.getElementById("insights-quality").textContent = error.message; }));
+document.getElementById("amplification-refresh")?.addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  button.textContent = "Refreshing…";
+  try {
+    renderAmplification(await connectorRequest("/api/amplification/opportunities?limit=8"));
+  } catch (error) {
+    document.getElementById("amplification-opportunities").textContent = error.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Refresh opportunities";
+  }
+});
 window.addEventListener("growth-intelligence-changed", () => load().catch(() => {}));
 load()
   .catch((error) => { document.getElementById("insights-quality").textContent = error.message; })

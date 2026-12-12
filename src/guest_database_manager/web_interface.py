@@ -80,6 +80,7 @@ from guest_database_manager.partner_intelligence import PartnerIntelligence, Par
 from guest_database_manager.partner_discovery import curated_signals
 from guest_database_manager.partner_pitch_templates import list_pitch_templates
 from guest_database_manager.podcast_insights import PodcastInsights
+from guest_database_manager.content_amplification import ContentAmplification
 from guest_database_manager.public_ratings import PublicRatingsCollector
 from guest_database_manager.podcast_advisory import PodcastAdvisory
 from guest_database_manager.growth_decision_intelligence import GrowthDecisionIntelligence
@@ -918,6 +919,9 @@ class GuestWebService:
         self.rss_release_reconciler = RSSReleaseReconciler(self.db_path)
         self.growth_intelligence = GrowthIntelligence(self.db_path)
         self.podcast_insights = PodcastInsights(self.db_path)
+        self.content_amplification = ContentAmplification(
+            self.db_path, reach_proof_factory=self.get_partner_reach_proof
+        )
         self.podcast_advisory = PodcastAdvisory(self.db_path)
         self.growth_decision_intelligence = GrowthDecisionIntelligence(self.db_path)
         self.podcast_source_monitor = PodcastSourceMonitor(self.db_path)
@@ -928,7 +932,11 @@ class GuestWebService:
     def get_growth_intelligence(self) -> Dict[str, Any]:
         return self.growth_intelligence.dashboard()
 
-    def get_podcast_insights(self) -> Dict[str, Any]:
+    def list_amplification_opportunities(self, *, limit: int = 8) -> Dict[str, Any]:
+        """Return human-reviewable amplification opportunities from verified reach evidence."""
+        return self.content_amplification.opportunities(limit=limit)
+
+    def get_podcast_insights(self, *, include_amplification: bool = False) -> Dict[str, Any]:
         dashboard = self.podcast_insights.dashboard()
         coverage = self.podcast_source_monitor.status()
         apple = next((row for row in coverage["public"] if row["source_key"] == "apple_public"), {})
@@ -952,6 +960,10 @@ class GuestWebService:
             dashboard.get("monthly_trends") or {}, self.recommendation_learning.status()
         )
         dashboard["advisory"] = self.podcast_advisory.dashboard(dashboard)
+        if include_amplification:
+            dashboard["amplification"] = self.content_amplification.opportunities(
+                limit=8, dashboard=dashboard
+            )
         return dashboard
 
     def export_podcast_reach_csv(self) -> str:
@@ -9459,7 +9471,27 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
                 return
-            self._send_json(HTTPStatus.OK, self.service.get_podcast_insights())
+            query = self._query_params(self.path)
+            include_amplification = query.get("amplification", "").strip().lower() in {"1", "true", "yes"}
+            self._send_json(
+                HTTPStatus.OK,
+                self.service.get_podcast_insights(include_amplification=include_amplification),
+            )
+            return
+
+        if request_path == "/api/amplification/opportunities":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            query = self._query_params(self.path)
+            try:
+                limit = int(query.get("limit", "8"))
+            except (TypeError, ValueError):
+                limit = 8
+            self._send_json(
+                HTTPStatus.OK,
+                self.service.list_amplification_opportunities(limit=limit),
+            )
             return
 
         if request_path == "/api/podcast-insights/export":
