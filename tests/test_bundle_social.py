@@ -1,0 +1,96 @@
+from io import BytesIO
+
+import pytest
+from PIL import Image
+
+from guest_database_manager.bundle_social import BundleSocialClient, BundleSocialError
+
+
+def _png_bytes():
+    output = BytesIO()
+    Image.new("RGB", (20, 20), "#c43d00").save(output, format="PNG")
+    return output.getvalue()
+
+
+def test_bundle_social_creates_linkedin_post(monkeypatch):
+    captured = {}
+
+    class Response:
+        ok = True
+        status_code = 201
+
+        def json(self):
+            return {"id": "post_123", "status": "SCHEDULED"}
+
+    def fake_request(method, url, **kwargs):
+        captured.update({"method": method, "url": url, **kwargs})
+        return Response()
+
+    monkeypatch.setattr("guest_database_manager.bundle_social.requests.request", fake_request)
+    client = BundleSocialClient("key", "team_123")
+
+    result = client.create_post(
+        "linkedin", "A thoughtful conversation.", reference_key="ref-1", title="Episode"
+    )
+
+    assert result["status"] == "scheduled"
+    assert captured["method"] == "POST"
+    assert captured["url"].endswith("/post")
+    assert captured["headers"]["x-api-key"] == "key"
+    assert captured["json"]["teamId"] == "team_123"
+    assert captured["json"]["socialAccountTypes"] == ["LINKEDIN"]
+    assert captured["json"]["data"]["LINKEDIN"]["text"] == "A thoughtful conversation."
+    assert captured["json"]["referenceKey"] == "ref-1"
+
+
+def test_bundle_social_uploads_instagram_image(monkeypatch):
+    captured = {"upload": None, "post": None}
+
+    class UploadResponse:
+        ok = True
+        status_code = 201
+
+        def json(self):
+            return {"id": "upload_123"}
+
+    class PostResponse:
+        ok = True
+        status_code = 201
+
+        def json(self):
+            return {"id": "post_456", "status": "SCHEDULED"}
+
+    def fake_post(url, **kwargs):
+        captured["upload"] = {"url": url, **kwargs}
+        return UploadResponse()
+
+    def fake_request(method, url, **kwargs):
+        captured["post"] = {"method": method, "url": url, **kwargs}
+        return PostResponse()
+
+    monkeypatch.setattr("guest_database_manager.bundle_social.requests.post", fake_post)
+    monkeypatch.setattr("guest_database_manager.bundle_social.requests.request", fake_request)
+    client = BundleSocialClient("key", "team_123")
+
+    result = client.create_post(
+        "instagram",
+        "A visual conversation.",
+        reference_key="ref-2",
+        title="Episode",
+        image_bytes=_png_bytes(),
+    )
+
+    assert result["status"] == "scheduled"
+    assert captured["upload"]["url"].endswith("/upload/")
+    assert captured["upload"]["files"]["file"][0] == "mirror-talk-quote-card.png"
+    assert captured["post"]["json"]["data"]["INSTAGRAM"]["uploadIds"] == ["upload_123"]
+
+
+def test_bundle_social_rejects_video_only_channels_without_video():
+    client = BundleSocialClient("key", "team_123")
+
+    with pytest.raises(BundleSocialError, match="requires a video"):
+        client.create_post("youtube", "Text only", reference_key="ref-3", title="Episode")
+
+    with pytest.raises(BundleSocialError, match="requires a video"):
+        client.create_post("tiktok", "Text only", reference_key="ref-4", title="Episode")

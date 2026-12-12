@@ -9,11 +9,15 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from html import escape as html_escape
+from io import BytesIO
 import os
 from pathlib import Path
 from statistics import median
+import textwrap
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from PIL import Image, ImageDraw, ImageFont
 
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.episode_planner import build_episode_copy_assist
@@ -147,6 +151,53 @@ class ContentAmplification:
             "total_clicks": sum(int(row["clicks"]) for row in totals),
         }
 
+    def quote_card_png(self, episode_id: int) -> bytes:
+        """Build a 1080×1080 PNG quote card suitable for Instagram upload."""
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        title = _text(record.get("published_title")) or _text(record.get("episode_title")) or "Mirror Talk"
+        guest = _text(record.get("guest_name")) or "A Soulful Conversation"
+        quote = _text(record.get("published_description")) or _text(record.get("topic")) or "A conversation worth carrying forward."
+        quote = " ".join(quote.split())[:220]
+        category = _text(record.get("category")) or "Mirror Talk"
+        image = Image.new("RGB", (1080, 1080), "#1a120d")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((72, 72, 1008, 1008), outline="#c43d00", width=3)
+        title_font = self._card_font(28)
+        guest_font = self._card_font(52, bold=True)
+        quote_font = self._card_font(48)
+        footer_font = self._card_font(26)
+        draw.text((112, 132), f"MIRROR TALK · {category.upper()[:60]}", fill="#c43d00", font=title_font)
+        draw.text((112, 220), guest[:80], fill="#f4eadf", font=guest_font)
+        y = 340
+        for line in textwrap.wrap(f"“{quote}”", width=30)[:8]:
+            draw.text((112, y), line, fill="#fff7ee", font=quote_font)
+            y += 64
+        draw.text((112, 900), title[:90], fill="#f4eadf", font=footer_font)
+        draw.text((112, 958), "SOULFUL CONVERSATIONS FOR CLARITY & GROWTH", fill="#c43a00", font=title_font)
+        output = BytesIO()
+        image.save(output, format="PNG", optimize=True)
+        return output.getvalue()
+
+    @staticmethod
+    def _card_font(size: int, *, bold: bool = False):
+        candidates = (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+            else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold
+            else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        )
+        for path in candidates:
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
+
     def quote_card_svg(self, episode_id: int) -> str:
         """Build a simple, on-brand quote card SVG from verified episode metadata."""
         record = self.episode_record(episode_id)
@@ -184,18 +235,28 @@ class ContentAmplification:
         return bool(os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "").strip())
 
     @staticmethod
+    def bundle_social_configured() -> bool:
+        return bool(
+            os.environ.get("BUNDLE_SOCIAL_API_KEY", "").strip()
+            and os.environ.get("BUNDLE_SOCIAL_TEAM_ID", "").strip()
+        )
+
+    @staticmethod
     def autopublish_settings() -> Dict[str, Any]:
         enabled = os.environ.get(
             "MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "false"
         ).strip().lower() == "true"
         raw_platforms = os.environ.get(
             "MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS",
-            "linkedin,x,instagram,youtube",
+            "linkedin,x,instagram,facebook,threads,bluesky",
         )
         platforms = [
             item.strip().lower()
             for item in raw_platforms.split(",")
-            if item.strip().lower() in {"linkedin", "x", "instagram", "youtube", "newsletter"}
+            if item.strip().lower() in {
+                "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
+                "youtube", "tiktok", "reddit", "newsletter",
+            }
         ]
         try:
             min_score = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_MIN_SCORE", "85")))
@@ -205,12 +266,16 @@ class ContentAmplification:
             daily_limit = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "2")))
         except (TypeError, ValueError):
             daily_limit = 2
+        webhook_configured = ContentAmplification.publishing_webhook_configured()
+        bundle_configured = ContentAmplification.bundle_social_configured()
         return {
             "enabled": enabled,
             "allowed_platforms": platforms,
             "min_score": max(0, min(100, min_score)),
             "daily_limit": max(1, min(10, daily_limit)),
-            "webhook_configured": ContentAmplification.publishing_webhook_configured(),
+            "webhook_configured": webhook_configured,
+            "bundle_social_configured": bundle_configured,
+            "publishing_configured": webhook_configured or bundle_configured,
         }
 
     def queue_auto_publish(
@@ -224,7 +289,10 @@ class ContentAmplification:
         """Queue high-confidence drafts for the publishing worker, idempotently."""
         allowed = [
             platform for platform in allowed_platforms
-            if platform in {"linkedin", "x", "instagram", "youtube", "newsletter"}
+            if platform in {
+                "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
+                "newsletter",
+            }
         ]
         if not allowed:
             return {"queued": 0, "skipped": 0}
@@ -398,6 +466,21 @@ class ContentAmplification:
             f"{summary}\n\n"
             f"Listen: {links.get('x') or 'Mirror Talk Podcast'}"
         )
+        facebook = (
+            f"{summary}\n\n"
+            f"{activity_line}\n\n"
+            f"Listen here: {links.get('facebook') or 'Mirror Talk Podcast'}\n\n{hashtags}"
+        )
+        threads = (
+            f"{title}{category_line}\n\n"
+            f"{summary}\n\n"
+            f"Listen: {links.get('threads') or 'Mirror Talk Podcast'}"
+        )
+        bluesky = (
+            f"{title}{category_line}\n\n"
+            f"{summary[:180]}\n\n"
+            f"{links.get('bluesky') or 'Mirror Talk Podcast'}"
+        )
         youtube = (
             f"Title: {title}\n\n"
             f"Description:\n{summary}\n\n"
@@ -416,6 +499,9 @@ class ContentAmplification:
             "linkedin": linkedin.strip(),
             "instagram": instagram.strip(),
             "x": x_thread.strip(),
+            "facebook": facebook.strip(),
+            "threads": threads.strip(),
+            "bluesky": bluesky.strip(),
             "newsletter": newsletter.strip(),
             "youtube": youtube.strip(),
             "guest_co_promotion": guest_kit.strip(),
@@ -504,7 +590,10 @@ class ContentAmplification:
                     _redirect_link(public_base_url, episode_id=episode_id, platform=platform)
                     or _tracked_link(base_link, platform=platform, episode_id=episode_id)
                 )
-                for platform in ("linkedin", "instagram", "x", "newsletter", "youtube", "guest")
+                for platform in (
+                    "linkedin", "instagram", "x", "facebook", "threads", "bluesky",
+                    "newsletter", "youtube", "guest",
+                )
             }
             click_by_platform = click_performance["by_episode"].get(episode_id, {})
             opportunities.append({
@@ -555,6 +644,8 @@ class ContentAmplification:
                 if click_performance.get("by_platform") else None
             ),
             "publishing_webhook_configured": self.publishing_webhook_configured(),
+            "bundle_social_configured": self.bundle_social_configured(),
+            "publishing_configured": self.autopublish_settings()["publishing_configured"],
             "autopublish": self.autopublish_settings(),
             "publish_status": self.publish_status(),
             "opportunities": opportunities[: max(1, min(20, int(limit)))],

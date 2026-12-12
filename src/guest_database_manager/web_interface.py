@@ -82,6 +82,7 @@ from guest_database_manager.partner_discovery import curated_signals
 from guest_database_manager.partner_pitch_templates import list_pitch_templates
 from guest_database_manager.podcast_insights import PodcastInsights
 from guest_database_manager.content_amplification import ContentAmplification
+from guest_database_manager.bundle_social import BundleSocialClient, BundleSocialError
 from guest_database_manager.public_ratings import PublicRatingsCollector
 from guest_database_manager.podcast_advisory import PodcastAdvisory
 from guest_database_manager.growth_decision_intelligence import GrowthDecisionIntelligence
@@ -941,24 +942,134 @@ class GuestWebService:
 
     def amplification_publish_status(self) -> Dict[str, Any]:
         """Return auto-publish settings and queue state for operators."""
+        settings = self.content_amplification.autopublish_settings()
+        client = self._bundle_social_client()
+        channels: Dict[str, Any] = {}
+        if client:
+            try:
+                channels = {
+                    platform: {
+                        "username": account.get("username"),
+                        "display_name": account.get("displayName"),
+                    }
+                    for platform, account in client.accounts().items()
+                    if account
+                }
+            except BundleSocialError as exc:
+                channels = {"error": str(exc)}
         return {
-            "settings": self.content_amplification.autopublish_settings(),
+            "settings": settings,
             "queue": self.content_amplification.publish_status(),
+            "bundle_social": {"configured": bool(client), "channels": channels},
         }
+
+    def _bundle_social_client(self) -> Optional[BundleSocialClient]:
+        key = os.environ.get("BUNDLE_SOCIAL_API_KEY", "").strip()
+        team_id = os.environ.get("BUNDLE_SOCIAL_TEAM_ID", "").strip()
+        if not key or not team_id:
+            return None
+        return BundleSocialClient(key, team_id)
+
+    def publish_amplification_draft(
+        self, episode_id: int, platform: str, text: str, *, actor: str
+    ) -> Dict[str, Any]:
+        """Publish one human-approved draft through Bundle.social or the configured webhook."""
+        record = self.content_amplification.episode_record(episode_id)
+        if not record:
+            raise WebInterfaceError("Episode not found.")
+        normalized = _normalize_text(platform).lower()
+        if normalized not in {"linkedin", "x", "instagram", "facebook", "threads", "bluesky"}:
+            raise WebInterfaceError("This channel is not enabled for auto-publishing.")
+        body = _normalize_text(text)
+        if not body or len(body) > 6000:
+            raise WebInterfaceError("A complete draft is required before publishing.")
+        title = (
+            _normalize_text(record.get("published_title"))
+            or _normalize_text(record.get("episode_title"))
+            or "Mirror Talk"
+        )
+        reference_key = f"manual-amplify:{episode_id}:{normalized}:{date.today().isoformat()}"
+        client = self._bundle_social_client()
+        if client:
+            image = (
+                self.content_amplification.quote_card_png(episode_id)
+                if normalized == "instagram" else None
+            )
+            try:
+                result = client.create_post(
+                    normalized,
+                    body,
+                    reference_key=reference_key,
+                    title=title,
+                    image_bytes=image,
+                )
+            except BundleSocialError as exc:
+                raise WebInterfaceError(str(exc)) from exc
+            return {
+                "status": result.get("status"),
+                "provider": "bundle.social",
+                "platform": normalized,
+                "post": result.get("post"),
+            }
+        webhook_url = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "").strip()
+        if not webhook_url:
+            raise WebInterfaceError(
+                "No publishing connector is configured. Add Bundle.social credentials or MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL."
+            )
+        headers = {"Content-Type": "application/json"}
+        token = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        tracked_link = (
+            f"{self._public_base_url()}/r/amplify?"
+            + urlencode({"episode": episode_id, "platform": normalized, "campaign": f"amplify_episode_{episode_id}"})
+        )
+        try:
+            response = requests.post(
+                webhook_url,
+                headers=headers,
+                json={
+                    "episode_id": episode_id,
+                    "title": title,
+                    "guest_name": _normalize_text(record.get("guest_name")),
+                    "platform": normalized,
+                    "campaign": f"amplify_episode_{episode_id}",
+                    "text": body,
+                    "tracked_link": tracked_link,
+                    "idempotency_key": reference_key,
+                    "requires_human_approval": True,
+                },
+                timeout=15,
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            logger.warning("Amplification publishing webhook failed for episode %s", episode_id)
+            raise WebInterfaceError(
+                "The publishing webhook could not accept this draft. Nothing was published."
+            ) from exc
+        return {"status": "accepted_by_webhook", "provider": "webhook", "platform": normalized}
+
+    @staticmethod
+    def _public_base_url() -> str:
+        return (
+            os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
+            or "https://guest-processing-production.up.railway.app"
+        )
 
     def start_amplification_publish_worker(self, *, interval_seconds: float = 300.0) -> None:
         """Process the approved amplification queue when auto-publish is explicitly enabled."""
         settings = self.content_amplification.autopublish_settings()
         if not settings.get("enabled"):
             return
-        if not settings.get("webhook_configured"):
-            logger.warning("Amplification auto-publish is enabled but no publishing webhook is configured")
+        if not settings.get("publishing_configured"):
+            logger.warning("Amplification auto-publish is enabled but no publishing connector is configured")
             return
         if self._amplification_worker_thread and self._amplification_worker_thread.is_alive():
             return
         self._amplification_worker_stop = Event()
         webhook_url = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "").strip()
         webhook_token = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_TOKEN", "").strip()
+        bundle_client = self._bundle_social_client()
         public_base_url = (
             os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
             or "https://guest-processing-production.up.railway.app"
@@ -969,7 +1080,7 @@ class GuestWebService:
             while not self._amplification_worker_stop.is_set():
                 try:
                     current = self.content_amplification.autopublish_settings()
-                    if current.get("enabled") and current.get("webhook_configured"):
+                    if current.get("enabled") and current.get("publishing_configured"):
                         opportunities = self.content_amplification.opportunities(
                             limit=8, public_base_url=public_base_url
                         )
@@ -981,26 +1092,45 @@ class GuestWebService:
                         )
                         for post in self.content_amplification.claim_due_posts(limit=5):
                             attempts = int(post.get("attempts") or 0) + 1
-                            headers = {"Content-Type": "application/json"}
-                            if webhook_token:
-                                headers["Authorization"] = f"Bearer {webhook_token}"
                             try:
-                                response = requests.post(
-                                    webhook_url,
-                                    headers=headers,
-                                    json={
-                                        "episode_id": int(post["episode_id"]),
-                                        "platform": post["platform"],
-                                        "campaign": post["campaign"],
-                                        "text": post["text"],
-                                        "tracked_link": post.get("tracked_link") or "",
-                                        "idempotency_key": post["idempotency_key"],
-                                        "requires_human_approval": False,
-                                    },
-                                    timeout=15,
-                                )
-                                response.raise_for_status()
-                            except requests.RequestException as exc:
+                                if bundle_client:
+                                    record = self.content_amplification.episode_record(int(post["episode_id"])) or {}
+                                    title = (
+                                        _normalize_text(record.get("published_title"))
+                                        or _normalize_text(record.get("episode_title"))
+                                        or "Mirror Talk"
+                                    )
+                                    image = (
+                                        self.content_amplification.quote_card_png(int(post["episode_id"]))
+                                        if str(post["platform"]) == "instagram" else None
+                                    )
+                                    bundle_client.create_post(
+                                        str(post["platform"]),
+                                        str(post["text"]),
+                                        reference_key=str(post["idempotency_key"]),
+                                        title=title,
+                                        image_bytes=image,
+                                    )
+                                else:
+                                    headers = {"Content-Type": "application/json"}
+                                    if webhook_token:
+                                        headers["Authorization"] = f"Bearer {webhook_token}"
+                                    response = requests.post(
+                                        webhook_url,
+                                        headers=headers,
+                                        json={
+                                            "episode_id": int(post["episode_id"]),
+                                            "platform": post["platform"],
+                                            "campaign": post["campaign"],
+                                            "text": post["text"],
+                                            "tracked_link": post.get("tracked_link") or "",
+                                            "idempotency_key": post["idempotency_key"],
+                                            "requires_human_approval": False,
+                                        },
+                                        timeout=15,
+                                    )
+                                    response.raise_for_status()
+                            except (BundleSocialError, requests.RequestException) as exc:
                                 next_attempt = (
                                     datetime.now(timezone.utc) + timedelta(minutes=15 * attempts)
                                 ).replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
@@ -10427,60 +10557,22 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 episode_id = 0
             platform = _normalize_text(payload.get("platform")).lower()
             text = _normalize_text(payload.get("text"))
-            if platform not in {"linkedin", "instagram", "x", "newsletter", "youtube", "guest"}:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Choose a supported publishing channel."})
-                return
-            if not text or len(text) > 6000:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "A complete draft is required before publishing."})
-                return
-            record = self.service.content_amplification.episode_record(episode_id)
-            if not record:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found."})
-                return
-            webhook_url = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "").strip()
-            if not webhook_url:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": "Publishing webhook is not configured. Add MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL."},
-                )
-                return
-            campaign = f"amplify_episode_{episode_id}"
-            tracked_link = (
-                f"{self._current_service_origin()}/r/amplify?"
-                + urlencode({"episode": episode_id, "platform": platform, "campaign": campaign})
-            )
-            headers = {"Content-Type": "application/json"}
-            token = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_TOKEN", "").strip()
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
             try:
-                response = requests.post(
-                    webhook_url,
-                    headers=headers,
-                    json={
-                        "episode_id": episode_id,
-                        "title": _normalize_text(record.get("published_title")) or _normalize_text(record.get("episode_title")),
-                        "guest_name": _normalize_text(record.get("guest_name")),
-                        "platform": platform,
-                        "campaign": campaign,
-                        "text": text,
-                        "tracked_link": tracked_link,
-                        "requires_human_approval": True,
-                    },
-                    timeout=15,
+                result = self.service.publish_amplification_draft(
+                    episode_id, platform, text, actor=actor
                 )
-                response.raise_for_status()
-            except requests.RequestException:
-                logger.warning("Amplification publishing webhook failed for episode %s", episode_id)
+            except WebInterfaceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            except Exception:
+                logger.exception("Amplification publish failed for episode %s", episode_id)
                 self._send_json(
                     HTTPStatus.BAD_GATEWAY,
-                    {"error": "The publishing webhook could not accept this draft. Nothing was published."},
+                    {"error": "The publishing provider could not accept this draft. Nothing was published."},
                 )
                 return
-            self._send_json(
-                HTTPStatus.OK,
-                {"status": "accepted_by_webhook", "platform": platform, "episode_id": episode_id},
-            )
+            self._send_json(HTTPStatus.OK, result)
             return
 
         if self.path == "/api/partners/engine/run":
