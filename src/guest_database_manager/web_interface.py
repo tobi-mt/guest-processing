@@ -89,6 +89,7 @@ from guest_database_manager.growth_decision_intelligence import GrowthDecisionIn
 from guest_database_manager.podcast_analytics_connectors import AnalyticsConnectorError, PodcastAnalyticsConnectors
 from guest_database_manager.podcast_source_monitor import PodcastSourceMonitor
 from guest_database_manager.social_analytics import SocialAnalyticsCollector
+from guest_database_manager.social_engagement import SocialEngagementCollector
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -934,6 +935,11 @@ class GuestWebService:
             self.db_path, bundle_factory=self._bundle_social_client
         )
         self.podcast_analytics_connectors = PodcastAnalyticsConnectors(self.db_path)
+        self.social_engagement = SocialEngagementCollector(
+            self.db_path,
+            youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
+            bundle_client_factory=self._bundle_social_client,
+        )
         self.public_ratings = PublicRatingsCollector(self.db_path)
         self.podcast_release_readiness = PodcastReachReleaseReadiness(self.db_path)
 
@@ -1009,6 +1015,20 @@ class GuestWebService:
                 )
             except BundleSocialError as exc:
                 raise WebInterfaceError(str(exc)) from exc
+            provider_post = result.get("post") or {}
+            try:
+                self.content_amplification.record_external_post(
+                    episode_id=episode_id,
+                    platform=normalized,
+                    text=body,
+                    idempotency_key=reference_key,
+                    provider="bundle.social",
+                    provider_status=str(provider_post.get("status") or result.get("status") or ""),
+                    provider_post_id=str(provider_post.get("id") or ""),
+                    provider_permalink=client.permalink_for(provider_post, normalized),
+                )
+            except Exception:
+                logger.warning("Published post could not be added to engagement tracking")
             return {
                 "status": result.get("status"),
                 "provider": "bundle.social",
@@ -1229,6 +1249,7 @@ class GuestWebService:
             dashboard["quality"]["status"] = "public_only"
         dashboard["source_coverage"] = coverage
         dashboard["social_media"] = self.social_analytics.dashboard()
+        dashboard["social_engagement"] = self.social_engagement.dashboard()
         dashboard["analytics_connectors"] = self.podcast_analytics_connectors.status()
         dashboard["analytics_connectors"]["public_ratings"] = self.public_ratings.status()
         dashboard["release_readiness"] = self.podcast_release_readiness.report()
@@ -1342,6 +1363,11 @@ class GuestWebService:
         except Exception:
             logger.exception("Social analytics collection failed")
             result["social"] = {"status": "failed"}
+        try:
+            result["social_engagement"] = self.social_engagement.collect(actor=actor)
+        except Exception:
+            logger.exception("Social post engagement collection failed")
+            result["social_engagement"] = {"status": "failed"}
         result["local_collectors"] = self.podcast_analytics_connectors.status()["local_collectors"]
         return result
 
@@ -2183,6 +2209,11 @@ class GuestWebService:
                             self.social_analytics.collect(actor="podcast-analytics-automation")
                     except Exception:
                         logger.exception("Social analytics collection failed")
+                    try:
+                        if self.social_engagement.due():
+                            self.social_engagement.collect(actor="podcast-analytics-automation")
+                    except Exception:
+                        logger.exception("Social post engagement collection failed")
                 try:
                     self._schedule_public_ratings(actor="podcast-analytics-automation")
                 except Exception:

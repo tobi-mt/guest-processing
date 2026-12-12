@@ -927,6 +927,30 @@ class PodcastAnalyticsConnectors:
             "observations": sum(int(item.get("observations") or 0) for item in results),
         }
 
+    def google_youtube_access_tokens(self) -> list[dict[str, Any]]:
+        """Return short-lived OAuth tokens for connected YouTube channels.
+
+        Used by first-party social engagement collection so statistics come
+        straight from the YouTube Data API instead of a third-party aggregator.
+        """
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT id, refresh_token_ciphertext FROM analytics_oauth_connections
+                   WHERE provider='google' AND status='connected' AND refresh_token_ciphertext != ''
+                   ORDER BY id"""
+            ).fetchall()
+        tokens: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                refresh = self._cipher().decrypt(str(row["refresh_token_ciphertext"]).encode()).decode()
+                access = self._refresh_access_token(refresh)
+            except Exception:
+                continue
+            if access:
+                tokens.append({"connection_id": int(row["id"]), "access_token": access})
+        return tokens
+
     def _sync_google_connection(self, row: Any, *, actor: str, force: bool) -> dict[str, Any]:
         connection_id = int(row["id"])
         if row["status"] == "revoked":

@@ -233,3 +233,31 @@ def test_amplification_provider_reconciliation_marks_failed_and_published(temp_d
     assert posted["status"] == "sent"
     assert posted["provider_status"] == "POSTED"
     assert posted["provider_permalink"] == "https://linkedin.com/feed/update/123"
+
+
+def test_manual_published_post_is_tracked_for_reconciliation(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({"guest_name": "Manual Guest", "episode_title": "Manual Episode"})
+
+    service.content_amplification.record_external_post(
+        episode_id=episode["id"],
+        platform="linkedin",
+        text="Approved draft",
+        idempotency_key="manual-amplify:test",
+        provider="bundle.social",
+        provider_status="SCHEDULED",
+        provider_post_id="bundle-post-1",
+    )
+
+    pending = service.content_amplification.recent_posts_for_reconciliation()
+    assert len(pending) == 1
+    assert pending[0]["idempotency_key"] == "manual-amplify:test"
+    assert pending[0]["provider_post_id"] == "bundle-post-1"
+
+    service.content_amplification.update_post_provider(
+        int(pending[0]["id"]),
+        provider_status="POSTED",
+        provider_post_id="bundle-post-1",
+        provider_permalink="https://www.linkedin.com/feed/update/urn:li:share:1",
+    )
+    assert service.content_amplification.recent_posts_for_reconciliation() == []

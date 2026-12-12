@@ -131,6 +131,17 @@ class BundleSocialClient:
             params={"teamId": self.team_id, "platformType": network},
         )
 
+    def post_analytics(self, platform: str, post_id: str) -> Dict[str, Any]:
+        """Return normalized engagement for one published post; paid plans only."""
+        network = PLATFORM_MAP.get(str(platform or "").strip().lower())
+        if not network:
+            raise BundleSocialError("Unsupported analytics platform.")
+        return self._request(
+            "GET",
+            "analytics/post",
+            params={"postId": str(post_id), "platformType": network},
+        )
+
     @staticmethod
     def network_for(platform: str) -> str:
         return PLATFORM_MAP.get(str(platform or "").strip().lower(), "")

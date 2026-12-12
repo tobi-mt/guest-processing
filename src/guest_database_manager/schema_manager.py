@@ -2011,6 +2011,41 @@ class SchemaManager:
             "ON social_audience_snapshots(snapshot_date DESC)"
         )
 
+    @staticmethod
+    def _migration_052_social_post_engagement(conn: sqlite3.Connection) -> None:
+        """Persist daily first-party engagement for every published social post."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_post_engagement (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                amplification_post_id INTEGER NOT NULL,
+                episode_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                permalink TEXT NOT NULL DEFAULT '',
+                platform_post_id TEXT NOT NULL DEFAULT '',
+                captured_date TEXT NOT NULL,
+                impressions INTEGER,
+                views INTEGER,
+                likes INTEGER,
+                comments INTEGER,
+                shares INTEGER,
+                saves INTEGER,
+                source TEXT NOT NULL,
+                error_code TEXT NOT NULL DEFAULT '',
+                captured_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(amplification_post_id, captured_date),
+                FOREIGN KEY (amplification_post_id) REFERENCES amplification_posts(id) ON DELETE CASCADE,
+                FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_post_engagement_date "
+            "ON social_post_engagement(captured_date DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_post_engagement_episode "
+            "ON social_post_engagement(episode_id, captured_date DESC)"
+        )
+
 
     @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -2069,6 +2104,7 @@ class SchemaManager:
             (49, "amplification_publish_queue", SchemaManager._migration_049_amplification_publish_queue),
             (50, "amplification_provider_reconciliation", SchemaManager._migration_050_amplification_provider_reconciliation),
             (51, "social_analytics_and_registry_cleanup", SchemaManager._migration_051_social_analytics),
+            (52, "social_post_engagement", SchemaManager._migration_052_social_post_engagement),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

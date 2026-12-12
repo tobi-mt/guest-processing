@@ -568,6 +568,7 @@ function render(payload) {
   renderOverallPerformance(dailyAudio);
   renderPlatformPerformance(global, payload.monthly_trends || {}, payload.listening_apps || [], audio, platformMeasurement);
   renderSocialMedia(payload.social_media || {});
+  renderSocialEngagement(payload.social_engagement || {});
   renderWebPlayerIntelligence(payload.web_player_intelligence || {});
   renderDecisionIntelligence(payload.decision_intelligence || {});
   renderPodcastAdvisory(payload.advisory || {});
@@ -639,6 +640,31 @@ function renderSocialMedia(social) {
     const meta = [channel.account, channel.captured_at ? `Updated ${String(channel.captured_at).slice(0, 10)}` : ""].filter(Boolean).map(escapeHtml).join(" · ");
     return `<article class="provider-row"><div><strong>${escapeHtml(labels[channel.platform] || channel.platform)}</strong><span class="freshness">${escapeHtml(statusText(channel.status))}</span></div>${pairs ? `<p class="metric-pairs">${pairs}</p>` : `<p class="field-hint">${escapeHtml(note)}</p>`}${meta ? `<small>${meta}</small>` : ""}</article>`;
   }).join("") : empty("Social analytics will appear after the first collection.");
+}
+
+function renderSocialEngagement(payload) {
+  const target = document.getElementById("social-engagement-list");
+  if (!target) return;
+  const posts = payload.posts || [];
+  const summary = document.getElementById("social-engagement-summary");
+  if (summary) {
+    summary.textContent = `${Number(payload.collected_posts || 0)}/${Number(payload.eligible_posts || 0)} published posts measured`;
+  }
+  if (!posts.length) {
+    target.innerHTML = empty("No published posts with a stored permalink yet. Engagement will appear after the next post publishes.");
+    return;
+  }
+  const labels = {instagram:"Instagram",facebook:"Facebook",threads:"Threads",linkedin:"LinkedIn",x:"X",tiktok:"TikTok",bluesky:"Bluesky",youtube:"YouTube",reddit:"Reddit"};
+  target.innerHTML = posts.map((post) => {
+    const metrics = post.metrics || {};
+    const pairs = [["likes","Likes"],["comments","Comments"],["shares","Shares"],["views","Views"],["impressions","Impressions"],["saves","Saves"]]
+      .filter(([key]) => metrics[key] != null)
+      .map(([key, label]) => `<span>${label}<strong>${number(metrics[key])}</strong></span>`).join("");
+    const source = post.source === "bundle_social" ? "Bundle fallback" : "Direct platform API";
+    const error = post.error_code ? `<p class="field-hint">${escapeHtml(post.error_code)}</p>` : "";
+    const link = post.permalink ? `<a class="ghost-button" href="${escapeHtml(safeUrl(post.permalink))}" target="_blank" rel="noopener">View post</a>` : "";
+    return `<article class="provider-row"><div><strong>${escapeHtml(post.episode_title || `Episode ${post.episode_id}`)}</strong><span class="freshness">${escapeHtml(labels[post.platform] || post.platform)} · ${escapeHtml(source)}</span></div>${pairs ? `<p class="metric-pairs">${pairs}</p>` : ""}${error}<small>Updated ${escapeHtml(String(post.captured_date || "").slice(0, 10))}</small>${link}</article>`;
+  }).join("");
 }
 
 function renderAmplification(payload) {

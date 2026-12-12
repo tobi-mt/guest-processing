@@ -369,6 +369,40 @@ class ContentAmplification:
             conn.commit()
         return claimed
 
+    def record_external_post(
+        self,
+        *,
+        episode_id: int,
+        platform: str,
+        text: str,
+        idempotency_key: str,
+        provider: str,
+        provider_status: str,
+        provider_post_id: str = "",
+        provider_permalink: str = "",
+    ) -> None:
+        """Persist a human-approved post so engagement can be tracked later."""
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO amplification_posts
+                   (episode_id, platform, campaign, text, tracked_link, idempotency_key,
+                    status, attempts, sent_at, provider, provider_status,
+                    provider_post_id, provider_permalink)
+                   VALUES (?, ?, ?, ?, '', ?, 'sent', 0, CURRENT_TIMESTAMP, ?, ?, ?, ?)""",
+                (
+                    int(episode_id),
+                    str(platform),
+                    f"amplify_episode_{int(episode_id)}",
+                    _text(text),
+                    _text(idempotency_key)[:200],
+                    _text(provider)[:80],
+                    _text(provider_status)[:40],
+                    _text(provider_post_id)[:200],
+                    _text(provider_permalink)[:1000],
+                ),
+            )
+            conn.commit()
+
     def mark_post_sent(
         self,
         post_id: int,
