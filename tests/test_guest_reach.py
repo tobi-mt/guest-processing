@@ -138,3 +138,13 @@ def test_guest_reach_sorts_by_total_and_limits_results(temp_db):
 
     assert [row["guest"] for row in report["guests"]] == ["High Reach"]
     assert report["total_guests"] == 2
+
+
+def test_series_labels_are_excluded_from_guest_ranking(temp_db):
+    _episode(temp_db.db_path, guest_name="Confessions Series", title="Series One")
+    _episode(temp_db.db_path, guest_name="Real Guest", title="Real Episode")
+
+    report = GuestReach(temp_db.db_path).dashboard([])
+
+    assert [row["guest"] for row in report["guests"]] == ["Real Guest"]
+    assert report["excluded_episodes"] == 1

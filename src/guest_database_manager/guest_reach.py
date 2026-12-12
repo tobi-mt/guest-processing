@@ -8,6 +8,7 @@ views are already counted in the episode total.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable
@@ -21,11 +22,22 @@ def normalize_guest_name(value: Any) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+DEFAULT_NON_GUEST_LABELS = {
+    "confessions series",
+    "mirror talk",
+    "mirror talk soulful conversations",
+}
+
+
 class GuestReach:
     """Aggregate measured content reach for every guest with released work."""
 
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
+        configured = os.environ.get("MIRROR_TALK_NON_GUEST_NAMES", "")
+        self.non_guest_labels = DEFAULT_NON_GUEST_LABELS | {
+            normalize_guest_name(item) for item in configured.split(",") if item.strip()
+        }
 
     def dashboard(
         self,
@@ -78,6 +90,7 @@ class GuestReach:
             posts_by_episode.setdefault(int(post["episode_id"]), []).append(post)
 
         groups: Dict[str, Dict[str, Any]] = {}
+        excluded_episodes = 0
         for episode in episodes:
             episode_id = int(episode["id"])
             measured = performance.get(episode_id)
@@ -86,6 +99,9 @@ class GuestReach:
             guest_id = episode.get("guest_id")
             guest_name = str(episode.get("guest_name") or "").strip()
             if not guest_name and guest_id in (None, ""):
+                continue
+            if guest_id in (None, "") and normalize_guest_name(guest_name) in self.non_guest_labels:
+                excluded_episodes += 1
                 continue
             if guest_id not in (None, "") and int(guest_id) in guests:
                 key = f"id:{int(guest_id)}"
@@ -163,11 +179,13 @@ class GuestReach:
             "guests": rows[: max(1, int(limit))],
             "total_guests": len(rows),
             "measured_guests": sum(1 for row in rows if row["measurement_status"] == "measured"),
+            "excluded_episodes": excluded_episodes,
             "limit": max(1, int(limit)),
             "note": (
                 "Reach combines non-overlapping episode activity (host downloads, Spotify-native plays, "
                 "YouTube views, web-player starts) with impressions or views from non-YouTube social posts. "
                 "Likes, comments, and shares are engagement, not reach. YouTube social posts are excluded "
-                "because their views are already inside the episode total."
+                "because their views are already inside the episode total. Series labels such as "
+                "'Confessions Series' are excluded because they are not individual guests."
             ),
         }

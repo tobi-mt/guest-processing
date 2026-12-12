@@ -681,7 +681,10 @@ function renderGuestReach(payload) {
   target.innerHTML = guests.map((guest) => {
     const measured = guest.measurement_status === "measured";
     const pairs = measured
-      ? [["Total reach", guest.total_reach], ["Podcast", guest.podcast_reach], ["Social", guest.social_reach], ["Engagement", guest.engagement]]
+      ? [["Total reach", guest.total_reach], ["Podcast", guest.podcast_reach]]
+          .concat((guest.social_platforms || []).length
+            ? [["Social", guest.social_reach], ["Engagement", guest.engagement]]
+            : [])
           .map(([label, value]) => `<span>${label}<strong>${number(value)}</strong></span>`).join("")
       : "";
     const platforms = (guest.social_platforms || []).map(providerLabel).join(", ");
