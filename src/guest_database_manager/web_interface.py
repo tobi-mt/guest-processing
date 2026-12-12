@@ -1858,6 +1858,7 @@ class GuestWebService:
             if item.get("id") is not None
         }
         items: list[Dict[str, Any]] = []
+        link_indexes: Optional[Dict[str, Dict[str, Dict[Any, list[Dict[str, Any]]]]]] = None
 
         def add_item(
             *,
@@ -1897,17 +1898,22 @@ class GuestWebService:
             # Review Queue is for intake only. Downstream records are maintained
             # independently, so is_processed may still be false after the guest
             # has moved into interview operations or episode planning.
-            has_downstream_work = any(
-                self._interview_belongs_to_guest(interview, guest) for interview in interviews
-            ) or any(self._episode_belongs_to_guest(episode, guest) for episode in episodes)
             if (
                 bool(guest.get("is_processed"))
-                or has_downstream_work
                 or application_status not in {
                     "submitted",
                     "triage",
                 }
             ):
+                continue
+            if link_indexes is None:
+                link_indexes = self._build_guest_link_indexes(interviews, episodes)
+            link_keys = self._guest_link_keys(guest)
+            has_downstream_work = bool(
+                self._linked_guest_records(link_indexes["interviews"], link_keys)
+                or self._linked_guest_records(link_indexes["episodes"], link_keys)
+            )
+            if has_downstream_work:
                 continue
             submitted_at = self._parse_datetime_static(application.get("submitted_at"))
             age_days = max(0, (reference - submitted_at).days) if submitted_at else 0
@@ -2167,9 +2173,10 @@ class GuestWebService:
             guests = [serialize_guest(guest) for guest in enrich_guests_with_recommendations(raw_guests)]
         
         # Build guest context (optimized to reuse episodes/interviews lists)
+        link_indexes = self._build_guest_link_indexes(interviews, episodes)
+        application_summaries = self.database.list_guest_application_summaries()
         for guest in guests:
-            applications = self.database.list_guest_applications(int(guest["id"]))
-            latest_application = applications[0] if applications else None
+            latest_application = application_summaries.get(int(guest["id"]))
             if latest_application:
                 submitted_at = self._parse_datetime_static(latest_application.get("submitted_at"))
                 age_days = max(0, (datetime.now() - submitted_at).days) if submitted_at else None
@@ -2184,16 +2191,25 @@ class GuestWebService:
                         and age_days >= 7
                         and latest_application["status"] in {"submitted", "triage"}
                     ),
-                    "submission_count": len(applications),
+                    "submission_count": int(latest_application.get("submission_count") or 1),
                 }
             else:
                 guest["application_summary"] = None
+            link_keys = self._guest_link_keys(guest)
+            guest_interviews = self._linked_guest_records(link_indexes["interviews"], link_keys)
+            guest_episodes = self._linked_guest_records(link_indexes["episodes"], link_keys)
             if not skip_expensive_enrichment:
                 guest["promotion_profile"] = self._build_guest_promotion_profile(guest)
-            guest["planning_summary"] = self._build_guest_planning_summary(guest, episodes)
-            guest["workflow_context"] = self._build_guest_workflow_context(guest, interviews, episodes)
-            guest_interviews = [item for item in interviews if self._interview_belongs_to_guest(item, guest)]
-            guest_episodes = [item for item in episodes if self._episode_belongs_to_guest(item, guest)]
+            guest["planning_summary"] = self._build_guest_planning_summary(
+                guest, episodes, linked_episodes=guest_episodes
+            )
+            guest["workflow_context"] = self._build_guest_workflow_context(
+                guest,
+                interviews,
+                episodes,
+                linked_interviews=guest_interviews,
+                linked_episodes=guest_episodes,
+            )
             guest["workflow"] = build_guest_workflow(
                 guest,
                 guest.get("application_summary"),
@@ -2232,13 +2248,12 @@ class GuestWebService:
             result["recommendation_stats"] = build_guest_recommendation_stats(guests)
             result["recommendation_evaluation"] = evaluate_guest_recommendations(guests)
         else:
-            # Provide dummy stats for lite mode
-            result["recommendation_stats"] = {
-                "strong_fits": 0,
-                "review_queue": 0,
-                "high_risk": 0,
-                "average_score": 0,
-            }
+            # The fast path skips attaching per-guest scoring to the payload, but
+            # the dashboard's AI summary must still show real (advisory) numbers
+            # instead of a misleading set of zeros.
+            scored_guests = enrich_guests_with_recommendations(guests)
+            result["recommendation_stats"] = build_guest_recommendation_stats(scored_guests)
+            result["recommendation_evaluation"] = evaluate_guest_recommendations(scored_guests)
         
         return self._store_cached_payload(cache_key, result)
 
@@ -2280,7 +2295,6 @@ class GuestWebService:
             "operational_metrics": build_operational_metrics(self.db_path),
             "action_queue": self._build_action_queue(),
             "team_members": self._team_members_payload(),
-            "podcast_advisory": self.podcast_advisory.dashboard(self.podcast_insights.dashboard()).get("operations"),
         })
 
     def retry_dead_letter_email(self, outbox_id: int) -> Dict[str, Any]:
@@ -2440,7 +2454,6 @@ class GuestWebService:
             "weekly_system": self._build_weekly_system_payload(),
             "action_queue": self._build_action_queue(),
             "team_members": self._team_members_payload(),
-            "podcast_advisory": self.podcast_advisory.dashboard(self.podcast_insights.dashboard()),
         })
 
     def list_planning_ai_copilot(self) -> Dict[str, Any]:
@@ -2965,9 +2978,15 @@ class GuestWebService:
         self,
         guest: Dict[str, Any],
         episodes: list[Dict[str, Any]],
+        *,
+        linked_episodes: Optional[list[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Attach compact planning context to a dashboard guest card."""
-        linked = [episode for episode in episodes if self._episode_belongs_to_guest(episode, guest)]
+        linked = (
+            linked_episodes
+            if linked_episodes is not None
+            else [episode for episode in episodes if self._episode_belongs_to_guest(episode, guest)]
+        )
         if not linked:
             return None
 
@@ -3026,10 +3045,21 @@ class GuestWebService:
         guest: Dict[str, Any],
         interviews: list[Dict[str, Any]],
         episodes: list[Dict[str, Any]],
+        *,
+        linked_interviews: Optional[list[Dict[str, Any]]] = None,
+        linked_episodes: Optional[list[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Summarize whether a dashboard guest is already active beyond intake review."""
-        linked_interviews = [item for item in interviews if self._interview_belongs_to_guest(item, guest)]
-        linked_episodes = [item for item in episodes if self._episode_belongs_to_guest(item, guest)]
+        linked_interviews = (
+            linked_interviews
+            if linked_interviews is not None
+            else [item for item in interviews if self._interview_belongs_to_guest(item, guest)]
+        )
+        linked_episodes = (
+            linked_episodes
+            if linked_episodes is not None
+            else [item for item in episodes if self._episode_belongs_to_guest(item, guest)]
+        )
         reference = datetime.now(timezone.utc)
 
         def as_reference(value: Any) -> Optional[datetime]:
@@ -3262,6 +3292,74 @@ class GuestWebService:
             "website_index": website_index,
             "all_guests": guests,
         }
+
+    def _build_guest_link_indexes(
+        self,
+        interviews: list[Dict[str, Any]],
+        episodes: list[Dict[str, Any]],
+    ) -> Dict[str, Dict[str, Dict[Any, list[Dict[str, Any]]]]]:
+        """Index interviews and episodes by the same safe identity keys used for matching.
+
+        Dashboard rendering needs each guest's linked records. Scanning every
+        episode/interview per guest is O(guests × records); these buckets make it
+        a handful of dictionary lookups while preserving the exact match rules.
+        """
+        episode_index: Dict[str, Dict[Any, list[Dict[str, Any]]]] = {
+            "guest_id": {}, "email": {}, "host": {}, "name": {},
+        }
+        interview_index: Dict[str, Dict[Any, list[Dict[str, Any]]]] = {
+            "guest_id": {}, "email": {}, "name": {},
+        }
+
+        def add(bucket: Dict[Any, list[Dict[str, Any]]], key: Any, record: Dict[str, Any]) -> None:
+            if key:
+                bucket.setdefault(key, []).append(record)
+
+        for episode in episodes:
+            add(episode_index["guest_id"], str(episode.get("guest_id") or "").strip(), episode)
+            add(episode_index["email"], _normalize_text(episode.get("guest_email")).casefold(), episode)
+            add(episode_index["host"], self._website_host(episode.get("website")), episode)
+            add(episode_index["name"], tuple(self._name_tokens(episode.get("guest_name"))), episode)
+
+        for interview in interviews:
+            add(interview_index["guest_id"], str(interview.get("guest_id") or "").strip(), interview)
+            add(interview_index["email"], _normalize_text(interview.get("guest_email")).casefold(), interview)
+            add(
+                interview_index["name"],
+                tuple(self._name_tokens(interview.get("guest_name") or interview.get("title"))),
+                interview,
+            )
+
+        return {"interviews": interview_index, "episodes": episode_index}
+
+    def _guest_link_keys(self, guest: Dict[str, Any]) -> Dict[str, Any]:
+        """Return the identity keys used to look up a guest's linked records."""
+        return {
+            "guest_id": str(guest.get("id") or "").strip(),
+            "email": _normalize_text(guest.get("email")).casefold(),
+            "host": self._website_host(guest.get("website")),
+            "name": tuple(self._name_tokens(guest.get("full_name") or guest.get("name"))),
+        }
+
+    @staticmethod
+    def _linked_guest_records(
+        index: Dict[str, Dict[Any, list[Dict[str, Any]]]],
+        keys: Dict[str, Any],
+    ) -> list[Dict[str, Any]]:
+        """Union the records that safely match any of a guest's identity keys."""
+        linked: list[Dict[str, Any]] = []
+        seen: set[int] = set()
+        for dimension, bucket in index.items():
+            key = keys.get(dimension)
+            if not key:
+                continue
+            for record in bucket.get(key, ()):
+                marker = id(record)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                linked.append(record)
+        return linked
 
     def _guest_name_compatible(self, episode: Dict[str, Any], guest: Dict[str, Any], *, minimum_score: int = 85) -> bool:
         """Return whether an episode name safely points at a specific guest."""
@@ -3804,12 +3902,35 @@ class GuestWebService:
             summarized["transcript_omitted"] = True
         else:
             summarized["transcript_omitted"] = False
-        
+
+        # List payloads are transferred for every episode on each planning load.
+        # Drop fields that the planning workspace never renders (they remain
+        # available from /api/episodes/{id}) so the queue stays fast to open.
+        for field_name in (
+            "published_description",
+            "guest_profile_context",
+            "audio_enclosure_url",
+            "public_episode_url",
+            "rss_artwork_url",
+        ):
+            summarized.pop(field_name, None)
+
+        # The card only renders the next step; the full outreach summary is
+        # reserved for the detail/editor surfaces.
+        outreach_summary = summarized.get("outreach_summary")
+        if isinstance(outreach_summary, dict):
+            summarized["outreach_summary"] = {"next_step": outreach_summary.get("next_step")}
+
+        # Recommendation history is displayed as a short recent-activity list.
+        history = summarized.get("recommendation_history")
+        if isinstance(history, list) and len(history) > 5:
+            summarized["recommendation_history"] = history[:5]
+
         # Remove other large text fields to reduce payload size
         for field_name in ["recommendation_reason", "show_notes", "promotional_copy"]:
             if field_name in summarized and len(str(summarized.get(field_name, ""))) > 500:
                 summarized[field_name] = str(summarized[field_name])[:500] + "..."
-        
+
         return summarized
 
     def get_episode(self, episode_id: int) -> Dict[str, Any]:

@@ -131,13 +131,35 @@ def _website_host(value: Any) -> str:
     return re.sub(r"^www\.", "", host)
 
 
-def _identity_conflict_signals(guest: Dict[str, Any], all_guests: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
-    """Detect suspicious shared-email and shared-domain patterns across guest records."""
+def _identity_conflict_signals(
+    guest: Dict[str, Any],
+    all_guests: Iterable[Dict[str, Any]],
+    index: Dict[str, Dict[str, list[str]]] | None = None,
+) -> Dict[str, Any]:
+    """Detect suspicious shared-email and shared-domain patterns across guest records.
+
+    ``index`` is an optional lookup built once by :func:`_build_identity_index`.
+    Passing it turns the per-guest scan into O(1) lookups during bulk enrichment.
+    """
     current_name = _normalize_text(guest.get("full_name") or guest.get("name"))
     current_email = _normalize_text(guest.get("email"))
     current_host = _website_host(guest.get("website"))
     email_conflicts: list[str] = []
     host_conflicts: list[str] = []
+
+    if index is not None:
+        email_conflicts = [
+            name for name in index["by_email"].get(current_email, [])
+            if _normalize_text(name) != current_name
+        ][:3]
+        host_conflicts = [
+            name for name in index["by_host"].get(current_host, [])
+            if _normalize_text(name) != current_name
+        ][:3]
+        return {
+            "email_conflicts": email_conflicts,
+            "host_conflicts": host_conflicts,
+        }
 
     for other in all_guests:
         other_name = _normalize_text(other.get("full_name") or other.get("name"))
@@ -154,19 +176,54 @@ def _identity_conflict_signals(guest: Dict[str, Any], all_guests: Iterable[Dict[
     }
 
 
-def _accepted_history_signal(guest: Dict[str, Any], accepted_history: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+def _build_identity_index(all_guests: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, list[str]]]:
+    """Index guest names by normalized email and website host once per enrichment run."""
+    index: Dict[str, Dict[str, list[str]]] = {"by_email": {}, "by_host": {}}
+    for other in all_guests:
+        name = _clean_text(other.get("full_name") or other.get("name"))
+        if not name:
+            continue
+        email = _normalize_text(other.get("email"))
+        if email:
+            index["by_email"].setdefault(email, []).append(name)
+        host = _website_host(other.get("website"))
+        if host:
+            index["by_host"].setdefault(host, []).append(name)
+    return index
+
+
+def _build_accepted_index(
+    accepted_history: Iterable[Dict[str, Any]],
+) -> list[tuple[str, set[str]]]:
+    """Precompute accepted-guest name and theme tokens once per enrichment run."""
+    entries: list[tuple[str, set[str]]] = []
+    for accepted_guest in accepted_history:
+        accepted_name = _clean_text(accepted_guest.get("full_name") or accepted_guest.get("name"))
+        if not accepted_name:
+            continue
+        entries.append((accepted_name, _theme_tokens(accepted_guest)))
+    return entries
+
+
+def _accepted_history_signal(
+    guest: Dict[str, Any],
+    accepted_history: Iterable[Dict[str, Any]],
+    index: list[tuple[str, set[str]]] | None = None,
+) -> Dict[str, Any]:
     """Compare a guest with previously accepted guests using only stored profile themes."""
     current_name = _normalize_text(guest.get("full_name") or guest.get("name"))
     current_tokens = _theme_tokens(guest)
     if not current_tokens:
         return {"bonus": 0.0, "reason": "", "matches": []}
 
+    if index is None:
+        index = _build_accepted_index(accepted_history)
+
     ranked_matches: list[tuple[int, str]] = []
-    for accepted_guest in accepted_history:
-        accepted_name = _clean_text(accepted_guest.get("full_name") or accepted_guest.get("name"))
+    for accepted_name, accepted_tokens in index:
         if not accepted_name or _normalize_text(accepted_name) == current_name:
             continue
-        overlap = current_tokens.intersection(_theme_tokens(accepted_guest))
+        overlap = current_tokens.intersection(accepted_tokens)
         if len(overlap) >= 2:
             ranked_matches.append((len(overlap), accepted_name))
 
@@ -265,8 +322,15 @@ def score_guest(
     guest: Dict[str, Any],
     accepted_history: Iterable[Dict[str, Any]] | None = None,
     all_guests: Iterable[Dict[str, Any]] | None = None,
+    *,
+    identity_index: Dict[str, Dict[str, list[str]]] | None = None,
+    accepted_index: list[tuple[str, set[str]]] | None = None,
 ) -> Dict[str, Any]:
-    """Return an explainable recommendation payload for a single guest."""
+    """Return an explainable recommendation payload for a single guest.
+
+    Passing ``identity_index``/``accepted_index`` is optional and only affects
+    performance for bulk callers; results are identical to the full scan.
+    """
     background = _clean_text(guest.get("background"))
     profession = _clean_text(guest.get("profession"))
     passionate_topics = _clean_text(guest.get("passionate_topics"))
@@ -384,12 +448,12 @@ def score_guest(
         score -= 6
         cautions.append("listener takeaway is not clearly stated")
 
-    accepted_history_signal = _accepted_history_signal(guest, accepted_history or [])
+    accepted_history_signal = _accepted_history_signal(guest, accepted_history or [], index=accepted_index)
     if accepted_history_signal["bonus"] > 0:
         score += accepted_history_signal["bonus"]
         strengths.append(accepted_history_signal["reason"])
 
-    identity_conflicts = _identity_conflict_signals(guest, all_guests or [])
+    identity_conflicts = _identity_conflict_signals(guest, all_guests or [], index=identity_index)
     if identity_conflicts["email_conflicts"]:
         score -= 8
         cautions.append("same email appears on other guest records, which may indicate an agency or shared inbox submission")
@@ -455,9 +519,17 @@ def enrich_guests_with_recommendations(guests: Iterable[Dict[str, Any]]) -> list
         guest for guest in guest_list
         if _normalize_text(guest.get("email_status")) == "accepted"
     ]
+    identity_index = _build_identity_index(guest_list)
+    accepted_index = _build_accepted_index(accepted_history)
     enriched: list[Dict[str, Any]] = []
     for guest in guest_list:
-        recommendation = score_guest(guest, accepted_history=accepted_history, all_guests=guest_list)
+        recommendation = score_guest(
+            guest,
+            accepted_history=accepted_history,
+            all_guests=guest_list,
+            identity_index=identity_index,
+            accepted_index=accepted_index,
+        )
         enriched_guest = dict(guest)
         enriched_guest["decision_support"] = recommendation
         enriched.append(enriched_guest)

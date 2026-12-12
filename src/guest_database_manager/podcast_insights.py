@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
+from bisect import bisect_left, bisect_right
 from typing import Any
 
 import pycountry
@@ -691,18 +692,66 @@ class PodcastInsights:
         *, expected_youtube_channels: int = 0,
     ) -> list[dict[str, Any]]:
         """Reconcile audio and video into exact, comparable reporting windows."""
-        youtube_periods = sorted({
-            (row["period_start"], row["period_end"])
-            for row in youtube_rows if row["metric_name"] in {"plays", "streams"}
-        })
+        play_metrics = {"plays", "streams"}
+        host_metrics = {"downloads", "downloads_7d"}
+
+        youtube_period_rows_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in youtube_rows:
+            if row["metric_name"] in play_metrics:
+                key = (row["period_start"], row["period_end"])
+                youtube_period_rows_by_key.setdefault(key, []).append(row)
+        youtube_periods = sorted(youtube_period_rows_by_key)
+
+        # Bucket the audio rows once. The previous implementation re-parsed every
+        # date and re-scanned every row for each video period, which made large
+        # audience histories quadratic.
+        host_exact: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        spotify_exact: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        host_daily: dict[Any, list[dict[str, Any]]] = {}
+        spotify_daily: dict[Any, list[dict[str, Any]]] = {}
+        for row in rows:
+            metric = row["metric_name"]
+            source_class = row.get("source_class")
+            is_host = metric in host_metrics and source_class == "host_rss_delivery"
+            is_spotify = (
+                metric in play_metrics
+                and source_class == "provider_native"
+                and str(row["provider"]).casefold() == "spotify"
+            )
+            if not (is_host or is_spotify):
+                continue
+            key = (row["period_start"], row["period_end"])
+            if is_host:
+                host_exact.setdefault(key, []).append(row)
+            if is_spotify:
+                spotify_exact.setdefault(key, []).append(row)
+            if row["period_start"] == row["period_end"]:
+                day = datetime.fromisoformat(row["period_end"]).date()
+                if is_host:
+                    host_daily.setdefault(day, []).append(row)
+                else:
+                    spotify_daily.setdefault(day, []).append(row)
+        host_days = sorted(host_daily)
+        spotify_days = sorted(spotify_daily)
+
+        def daily_rows(
+            by_day: dict[Any, list[dict[str, Any]]],
+            days: list[Any],
+            start: Any,
+            end: Any,
+        ) -> list[dict[str, Any]]:
+            if not days:
+                return []
+            collected: list[dict[str, Any]] = []
+            for day in days[bisect_left(days, start):bisect_right(days, end)]:
+                collected.extend(by_day[day])
+            return collected
+
         points = []
         for period_start, period_end in youtube_periods:
             start = datetime.fromisoformat(period_start).date()
             end = datetime.fromisoformat(period_end).date()
-            youtube_period_rows = [
-                row for row in youtube_rows
-                if (row["period_start"], row["period_end"]) == (period_start, period_end)
-            ]
+            youtube_period_rows = youtube_period_rows_by_key[(period_start, period_end)]
             youtube_providers = {
                 str(row["provider"]) for row in youtube_period_rows
                 if str(row["provider"]).startswith("youtube:")
@@ -713,22 +762,11 @@ class PodcastInsights:
             )
             video = sum(
                 cls._metric_total(youtube_period_rows, metric)
-                for metric in {"plays", "streams"}
+                for metric in play_metrics
             )
 
-            daily_host = [
-                row for row in rows
-                if row["period_start"] == row["period_end"]
-                and start <= datetime.fromisoformat(row["period_end"]).date() <= end
-                and row["metric_name"] in {"downloads", "downloads_7d"}
-                and row.get("source_class") == "host_rss_delivery"
-            ]
-            exact_host = [
-                row for row in rows
-                if (row["period_start"], row["period_end"]) == (period_start, period_end)
-                and row["metric_name"] in {"downloads", "downloads_7d"}
-                and row.get("source_class") == "host_rss_delivery"
-            ]
+            daily_host = daily_rows(host_daily, host_days, start, end)
+            exact_host = host_exact.get((period_start, period_end), [])
             window_days = (end - start).days + 1
 
             def covers_window(daily: list[dict[str, Any]]) -> bool:
@@ -741,21 +779,8 @@ class PodcastInsights:
                 cls._metric_total(host_rows, metric) for metric in {"downloads", "downloads_7d"}
             )
 
-            daily_spotify = [
-                row for row in rows
-                if str(row["provider"]).casefold() == "spotify"
-                and row["period_start"] == row["period_end"]
-                and start <= datetime.fromisoformat(row["period_end"]).date() <= end
-                and row["metric_name"] in {"plays", "streams"}
-                and row.get("source_class") == "provider_native"
-            ]
-            exact_spotify = [
-                row for row in rows
-                if str(row["provider"]).casefold() == "spotify"
-                and (row["period_start"], row["period_end"]) == (period_start, period_end)
-                and row["metric_name"] in {"plays", "streams"}
-                and row.get("source_class") == "provider_native"
-            ]
+            daily_spotify = daily_rows(spotify_daily, spotify_days, start, end)
+            exact_spotify = spotify_exact.get((period_start, period_end), [])
             spotify_rows = cls._prefer_aggregate_rows(
                 daily_spotify if covers_window(daily_spotify) else exact_spotify
             )

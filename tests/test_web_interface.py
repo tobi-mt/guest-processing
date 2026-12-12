@@ -9561,3 +9561,115 @@ def test_operator_schedule_action_enforces_readiness_and_allows_reasoned_overrid
     episode = service.create_episode(payload)
     assert episode["release_status"] == "scheduled"
     assert "Sponsor date" in service.database.list_audit_events("episode", episode["id"])[0]["reason"]
+
+
+def test_fast_guest_payload_reports_real_recommendation_stats(temp_db):
+    """The fast dashboard path must not present measured-looking zeros for AI fit."""
+    service = GuestWebService(temp_db.db_path)
+    service.create_guest(
+        {
+            "full_name": "Amina Hart",
+            "email": "amina@example.com",
+            "background": "I help people heal and rebuild meaning after difficult seasons through honest storytelling.",
+            "profession": "Coach and speaker focused on healing, resilience, and emotional honesty.",
+            "passionate_topics": "Healing, faith, identity, purpose, and resilient growth.",
+            "message_takeaway": "Listeners can leave feeling hopeful and more courageous about their next step.",
+        }
+    )
+    service.create_guest(
+        {
+            "full_name": "Promo Person",
+            "background": "SEO backlink opportunity.",
+            "profession": "Growth hacker",
+            "passionate_topics": "Lead generation and sales funnel wins.",
+        }
+    )
+
+    fast = service.list_guests(skip_expensive_enrichment=True)
+    full = service.list_guests()
+
+    assert fast["recommendation_stats"] == full["recommendation_stats"]
+    stats = fast["recommendation_stats"]
+    assert stats["strong_fits"] + stats["review_queue"] + stats["high_risk"] == 2
+    assert stats["average_score"] > 0
+
+
+def test_episode_list_summary_drops_payload_only_fields():
+    """Compact planning payloads keep list fields and discard detail-only bloat."""
+    episode = {
+        "id": 1,
+        "episode_title": "Episode",
+        "published_description": "x" * 2000,
+        "guest_profile_context": {"profession": "Coach"},
+        "audio_enclosure_url": "https://example.com/audio.mp3",
+        "public_episode_url": "https://example.com/episode",
+        "rss_artwork_url": "https://example.com/art.jpg",
+        "outreach_summary": {"next_step": "Confirm guest follow-up", "steps": ["a", "b"]},
+        "recommendation_history": [{"id": index} for index in range(9)],
+        "transcript_text": "Long transcript",
+    }
+
+    summarized = GuestWebService._summarize_episode_for_list(None, episode)
+
+    for field_name in (
+        "published_description",
+        "guest_profile_context",
+        "audio_enclosure_url",
+        "public_episode_url",
+        "rss_artwork_url",
+    ):
+        assert field_name not in summarized
+    assert summarized["outreach_summary"] == {"next_step": "Confirm guest follow-up"}
+    assert len(summarized["recommendation_history"]) == 5
+    assert summarized["transcript_omitted"] is True
+    assert episode["published_description"] == "x" * 2000
+
+
+def test_planning_and_operations_skip_unused_podcast_insights(temp_db, monkeypatch):
+    """Page payloads must not pay for podcast advisory data they never render."""
+    service = GuestWebService(temp_db.db_path)
+
+    def fail_if_called():
+        raise AssertionError("podcast insights dashboard should not run for planning/operations")
+
+    monkeypatch.setattr(service.podcast_insights, "dashboard", fail_if_called)
+
+    planning = service.list_planning(compact=True, force_refresh=True)
+    operations = service.list_operations()
+
+    assert "podcast_advisory" not in planning
+    assert "podcast_advisory" not in operations
+
+
+def test_indexed_guest_links_match_conservative_scan(temp_db):
+    """The dashboard link index must reproduce the exact safe matching rules."""
+    service = GuestWebService(temp_db.db_path)
+    guests = [
+        {"id": "1", "full_name": "Amina Hart", "email": "amina@example.com", "website": "https://amina.example.com"},
+        {"id": "2", "full_name": "John Graham", "email": "john@example.com", "website": "https://john.example.com"},
+        {"id": "3", "full_name": "Dr. Jordan Rivers", "email": "", "website": ""},
+    ]
+    episodes = [
+        {"id": 10, "guest_id": "1", "guest_name": "Someone Else", "guest_email": "", "website": ""},
+        {"id": 11, "guest_id": None, "guest_name": "Amina Hart", "guest_email": "AMINA@example.com", "website": ""},
+        {"id": 12, "guest_id": None, "guest_name": "", "guest_email": "", "website": "https://www.amina.example.com/"},
+        {"id": 13, "guest_id": None, "guest_name": "John Graham Harper", "guest_email": "", "website": ""},
+        {"id": 14, "guest_id": None, "guest_name": "Jordan Rivers", "guest_email": "", "website": ""},
+    ]
+    interviews = [
+        {"id": 20, "guest_id": "2", "guest_name": "Wrong Name", "guest_email": ""},
+        {"id": 21, "guest_id": None, "guest_name": "", "guest_email": "john@example.com"},
+        {"id": 22, "guest_id": None, "guest_name": "Jordan Rivers", "guest_email": ""},
+    ]
+
+    indexes = service._build_guest_link_indexes(interviews, episodes)
+
+    for guest in guests:
+        keys = service._guest_link_keys(guest)
+        for collection, index_name, matcher in (
+            (episodes, "episodes", service._episode_belongs_to_guest),
+            (interviews, "interviews", service._interview_belongs_to_guest),
+        ):
+            fast = service._linked_guest_records(indexes[index_name], keys)
+            scanned = [record for record in collection if matcher(record, guest)]
+            assert {id(record) for record in fast} == {id(record) for record in scanned}

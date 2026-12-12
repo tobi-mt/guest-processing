@@ -1,4 +1,5 @@
 import json
+from datetime import date
 
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.growth_intelligence import GrowthIntelligence
@@ -1003,13 +1004,14 @@ def test_provider_card_does_not_add_per_video_average_durations(temp_db):
 
 
 def test_top_platform_content_prefers_lifetime_video_activity():
+    current_period = date.today().isoformat()
     rows = [
         {"provider": "youtube:one", "metric_name": "video_views", "metric_value": 12,
-         "platform_content_id": "video-1", "platform_content_title": "Episode one", "period_end": "2026-11-27"},
+         "platform_content_id": "video-1", "platform_content_title": "Episode one", "period_end": current_period},
         {"provider": "youtube:one", "metric_name": "video_lifetime_views", "metric_value": 1200,
-         "platform_content_id": "video-1", "platform_content_title": "Episode one", "period_end": "2026-11-27"},
+         "platform_content_id": "video-1", "platform_content_title": "Episode one", "period_end": current_period},
         {"provider": "youtube:one", "metric_name": "video_lifetime_views", "metric_value": 800,
-         "platform_content_id": "video-2", "platform_content_title": "Episode two", "period_end": "2026-11-27"},
+         "platform_content_id": "video-2", "platform_content_title": "Episode two", "period_end": current_period},
     ]
 
     result = PodcastInsights._top_platform_content(rows)

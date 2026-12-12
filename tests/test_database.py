@@ -654,3 +654,24 @@ def test_identity_merge_rejects_unrelated_guests(temp_db):
 
     with pytest.raises(ValueError, match="do not share"):
         temp_db.merge_guest_identities(first, second, reason="No match")
+
+
+def test_application_summaries_match_per_guest_latest_and_count(temp_db):
+    guest_id = temp_db.insert_guest({"full_name": "Summary Applicant", "email": "summary@example.com"})
+    temp_db.transition_latest_guest_application(guest_id, "accepted", reason="First decision")
+    temp_db.upsert_guest(
+        {
+            "full_name": "Summary Applicant",
+            "email": "summary@example.com",
+            "original_file_name": "Website Intake Questionnaire",
+            "original_data": '{"submission":2}',
+        }
+    )
+
+    latest = temp_db.list_guest_applications(guest_id)[0]
+    summary = temp_db.list_guest_application_summaries()[guest_id]
+
+    assert summary["id"] == latest["id"]
+    assert summary["status"] == latest["status"]
+    assert summary["submitted_at"] == latest["submitted_at"]
+    assert summary["submission_count"] == 2

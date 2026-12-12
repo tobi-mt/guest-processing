@@ -509,6 +509,24 @@ class GuestDatabase:
             ).fetchall()
             return {int(row["guest_id"]): dict(row) for row in rows}
 
+    def list_guest_application_summaries(self) -> Dict[int, Dict[str, Any]]:
+        """Return each guest's newest application plus its total submission count in one query."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT * FROM (
+                       SELECT application.*,
+                              COUNT(*) OVER (PARTITION BY guest_id) AS submission_count,
+                              ROW_NUMBER() OVER (
+                                  PARTITION BY guest_id
+                                  ORDER BY submitted_at DESC, id DESC
+                              ) AS application_rank
+                       FROM guest_applications AS application
+                   )
+                   WHERE application_rank = 1"""
+            ).fetchall()
+            return {int(row["guest_id"]): dict(row) for row in rows}
+
     def transition_latest_guest_application(
         self,
         guest_id: int,

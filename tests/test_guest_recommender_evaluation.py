@@ -81,3 +81,53 @@ def test_focus_classification_does_not_force_a_pillar_without_evidence():
     assert result["confidence_pct"] == 0
     assert result["insufficient_evidence"] is True
     assert result["conversation_angles"] == []
+
+
+def test_bulk_enrichment_matches_brute_force_scoring():
+    """The indexed bulk path must return exactly the same advisory scores."""
+    from guest_database_manager.guest_recommender import enrich_guests_with_recommendations
+
+    guests = [
+        {
+            "id": "1", "full_name": "Amina Hart", "email": "amina@example.com",
+            "website": "https://studio.example.com", "email_status": "accepted",
+            "background": "After grief and recovery I help families heal through honest conversations about purpose.",
+            "profession": "Therapist and author working in trauma healing and family resilience.",
+            "passionate_topics": "healing, grief, family, purpose",
+            "message_takeaway": "Recovery is possible and listeners can take a grounded first step.",
+            "core_values": "honesty compassion faith service",
+        },
+        {
+            "id": "2", "full_name": "Jordan Rivers", "email": "shared@example.com",
+            "website": "https://studio.example.com", "email_status": "submitted",
+            "background": "I rebuilt my life after loss and now mentor people through transformation.",
+            "profession": "Mentor and community builder focused on resilience and purpose.",
+            "passionate_topics": "healing, resilience, purpose, community",
+            "message_takeaway": "Small honest steps can restore hope after loss.",
+            "core_values": "honesty community service",
+        },
+        {
+            "id": "3", "full_name": "Casey Lee", "email": "shared@example.com",
+            "website": "https://studio.example.com", "email_status": "submitted",
+            "background": "A short story about family and legacy.",
+            "profession": "Writer",
+            "passionate_topics": "family, legacy",
+            "message_takeaway": "Legacy starts at home.",
+            "core_values": "family",
+        },
+        {
+            "id": "4", "full_name": "Priya Shah", "email": "priya@example.com",
+            "website": "", "email_status": "rejected",
+            "background": "", "profession": "", "passionate_topics": "",
+            "message_takeaway": "", "core_values": "",
+        },
+    ]
+    accepted_history = [guests[0]]
+
+    indexed = enrich_guests_with_recommendations(guests)
+    brute = [
+        score_guest(guest, accepted_history=accepted_history, all_guests=guests)
+        for guest in guests
+    ]
+
+    assert [item["decision_support"] for item in indexed] == brute

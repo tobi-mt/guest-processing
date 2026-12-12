@@ -427,10 +427,20 @@ function render(payload) {
   if (connectors.public_ratings?.status === "error") notices.push("Apple public ratings: last check failed.");
   if (connectors.public_ratings?.status === "waiting" && !connectors.public_ratings.last_run_at) notices.push("Apple public ratings: awaiting first check.");
   const measuredSourcesCurrent = !notices.length && providers.length > 0 && providers.every((item) => item.freshness === "current");
+  const coveredCount = Number(platformMeasurement.covered_count || 0);
+  const availableCount = Number(platformMeasurement.available_count || 0);
+  const allDestinationsMeasured = availableCount > 0 && coveredCount >= availableCount;
+  const collectionLabel = measuredSourcesCurrent
+    ? "Live data"
+    : allDestinationsMeasured
+      ? "All destinations measured"
+      : notices.length
+        ? "Collection incomplete"
+        : "Connecting data";
   const rawSetupItems = release.blockers || [];
   const sourceSetupPending = rawSetupItems.some((item) => ["youtube_analytics_not_ready", "provider_collectors_not_ready"].includes(item.code));
   const visibleSetupItems = rawSetupItems.filter((item) => item.code !== "analytics_evidence_incomplete" || !sourceSetupPending);
-  document.getElementById("insights-quality").innerHTML = `<div class="overview-status"><span class="coverage-pill ${measuredSourcesCurrent ? "covered" : "building"}">${measuredSourcesCurrent ? "Live data" : notices.length ? "Collection incomplete" : "Connecting data"}</span><div><strong>${number(platformMeasurement.covered_count)} of ${number(platformMeasurement.available_count)} confirmed destinations measured</strong><p>${escapeHtml(platformMeasurement.note || "Unavailable source details are never estimated.")}</p>${notices.length ? `<p>${escapeHtml(notices.join(" "))}</p>` : ""}</div></div><div><strong>Latest audience data</strong><p>${escapeHtml(quality.latest_period_end || "Automatic collection is starting")}</p></div><button id="refresh-podcast-reach" class="primary-button" type="button">Refresh now</button>`;
+  document.getElementById("insights-quality").innerHTML = `<div class="overview-status"><span class="coverage-pill ${measuredSourcesCurrent ? "covered" : "building"}">${collectionLabel}</span><div><strong>${number(coveredCount)} of ${number(availableCount)} confirmed destinations measured</strong><p>${escapeHtml(platformMeasurement.note || "Unavailable source details are never estimated.")}</p>${notices.length ? `<p>${escapeHtml(notices.join(" "))}</p>` : ""}</div></div><div><strong>Latest audience data</strong><p>${escapeHtml(quality.latest_period_end || "Automatic collection is starting")}</p></div><button id="refresh-podcast-reach" class="primary-button" type="button">Refresh now</button>`;
   const releaseChecks = Object.entries(release.checks || {});
   const setupLabels = {
     distribution_incomplete: ["Refresh platform availability", "We will recheck every known listing and podcast app."],
