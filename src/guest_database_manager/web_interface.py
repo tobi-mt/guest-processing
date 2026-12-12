@@ -9,6 +9,7 @@ import logging
 import mimetypes
 import os
 import re
+import requests
 import secrets
 import sqlite3
 import tempfile
@@ -932,11 +933,13 @@ class GuestWebService:
     def get_growth_intelligence(self) -> Dict[str, Any]:
         return self.growth_intelligence.dashboard()
 
-    def list_amplification_opportunities(self, *, limit: int = 8) -> Dict[str, Any]:
+    def list_amplification_opportunities(self, *, limit: int = 8, public_base_url: str = "") -> Dict[str, Any]:
         """Return human-reviewable amplification opportunities from verified reach evidence."""
-        return self.content_amplification.opportunities(limit=limit)
+        return self.content_amplification.opportunities(limit=limit, public_base_url=public_base_url)
 
-    def get_podcast_insights(self, *, include_amplification: bool = False) -> Dict[str, Any]:
+    def get_podcast_insights(
+        self, *, include_amplification: bool = False, public_base_url: str = ""
+    ) -> Dict[str, Any]:
         dashboard = self.podcast_insights.dashboard()
         coverage = self.podcast_source_monitor.status()
         apple = next((row for row in coverage["public"] if row["source_key"] == "apple_public"), {})
@@ -962,7 +965,7 @@ class GuestWebService:
         dashboard["advisory"] = self.podcast_advisory.dashboard(dashboard)
         if include_amplification:
             dashboard["amplification"] = self.content_amplification.opportunities(
-                limit=8, dashboard=dashboard
+                limit=8, dashboard=dashboard, public_base_url=public_base_url
             )
         return dashboard
 
@@ -9195,6 +9198,47 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._redirect("/insights?connector=connected")
             return
 
+        if request_path == "/r/amplify":
+            query = self._query_params(self.path)
+            platform = _normalize_text(query.get("platform")).lower()
+            campaign = _normalize_text(query.get("campaign"))[:120]
+            try:
+                episode_id = int(query.get("episode", "0"))
+            except (TypeError, ValueError):
+                episode_id = 0
+            if platform not in {"linkedin", "instagram", "x", "newsletter", "youtube", "guest"} or episode_id <= 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid amplification link"})
+                return
+            record = self.service.content_amplification.episode_record(episode_id)
+            if not record:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found"})
+                return
+            destination = self.service.content_amplification.episode_destination(record)
+            if not destination:
+                self._redirect("/insights?amplification=missing-link")
+                return
+            try:
+                parts = urlsplit(destination)
+                destination_query = dict(parse_qsl(parts.query, keep_blank_values=True))
+                destination_query.update({
+                    "utm_source": platform,
+                    "utm_medium": "social",
+                    "utm_campaign": campaign or f"amplify_episode_{episode_id}",
+                    "utm_content": "reach_engine",
+                })
+                destination = parts._replace(query=urlencode(destination_query)).geturl()
+                self.service.content_amplification.record_click(
+                    episode_id=episode_id,
+                    platform=platform,
+                    campaign=campaign or f"amplify_episode_{episode_id}",
+                    destination=destination,
+                    referrer=_normalize_text(self.headers.get("Referer")),
+                )
+            except Exception:
+                logger.exception("Amplification click could not be recorded")
+            self._redirect(destination)
+            return
+
         if request_path in {"/", "/intake", "/intake/", "/intake.html"}:
             self._serve_static("intake.html")
             return
@@ -9475,7 +9519,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             include_amplification = query.get("amplification", "").strip().lower() in {"1", "true", "yes"}
             self._send_json(
                 HTTPStatus.OK,
-                self.service.get_podcast_insights(include_amplification=include_amplification),
+                self.service.get_podcast_insights(
+                    include_amplification=include_amplification,
+                    public_base_url=self._current_service_origin(),
+                ),
             )
             return
 
@@ -9490,7 +9537,32 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 limit = 8
             self._send_json(
                 HTTPStatus.OK,
-                self.service.list_amplification_opportunities(limit=limit),
+                self.service.list_amplification_opportunities(
+                    limit=limit, public_base_url=self._current_service_origin()
+                ),
+            )
+            return
+
+        if request_path.startswith("/api/amplification/") and request_path.endswith("/quote-card.svg"):
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            episode_id = self._extract_record_id(
+                request_path.removesuffix("/quote-card.svg"), "/api/amplification/"
+            )
+            if episode_id is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid episode id"})
+                return
+            try:
+                svg = self.service.content_amplification.quote_card_svg(episode_id)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            self._send_file(
+                HTTPStatus.OK,
+                svg.encode("utf-8"),
+                filename=f"mirror-talk-quote-card-{episode_id}.svg",
+                content_type="image/svg+xml",
             )
             return
 
@@ -10247,6 +10319,70 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(HTTPStatus.CREATED, guest)
+            return
+
+        if self.path == "/api/amplification/publish":
+            payload = self._read_json_payload()
+            try:
+                episode_id = int(payload.get("episode_id") or 0)
+            except (TypeError, ValueError):
+                episode_id = 0
+            platform = _normalize_text(payload.get("platform")).lower()
+            text = _normalize_text(payload.get("text"))
+            if platform not in {"linkedin", "instagram", "x", "newsletter", "youtube", "guest"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Choose a supported publishing channel."})
+                return
+            if not text or len(text) > 6000:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "A complete draft is required before publishing."})
+                return
+            record = self.service.content_amplification.episode_record(episode_id)
+            if not record:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found."})
+                return
+            webhook_url = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "").strip()
+            if not webhook_url:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Publishing webhook is not configured. Add MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL."},
+                )
+                return
+            campaign = f"amplify_episode_{episode_id}"
+            tracked_link = (
+                f"{self._current_service_origin()}/r/amplify?"
+                + urlencode({"episode": episode_id, "platform": platform, "campaign": campaign})
+            )
+            headers = {"Content-Type": "application/json"}
+            token = os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_TOKEN", "").strip()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            try:
+                response = requests.post(
+                    webhook_url,
+                    headers=headers,
+                    json={
+                        "episode_id": episode_id,
+                        "title": _normalize_text(record.get("published_title")) or _normalize_text(record.get("episode_title")),
+                        "guest_name": _normalize_text(record.get("guest_name")),
+                        "platform": platform,
+                        "campaign": campaign,
+                        "text": text,
+                        "tracked_link": tracked_link,
+                        "requires_human_approval": True,
+                    },
+                    timeout=15,
+                )
+                response.raise_for_status()
+            except requests.RequestException:
+                logger.warning("Amplification publishing webhook failed for episode %s", episode_id)
+                self._send_json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": "The publishing webhook could not accept this draft. Nothing was published."},
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"status": "accepted_by_webhook", "platform": platform, "episode_id": episode_id},
+            )
             return
 
         if self.path == "/api/partners/engine/run":

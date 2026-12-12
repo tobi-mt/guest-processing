@@ -619,7 +619,13 @@ function renderAmplification(payload) {
   }
   const draftsById = Object.fromEntries(items.map((item) => [String(item.episode_id), item.drafts || {}]));
   const platforms = [["linkedin", "LinkedIn"], ["instagram", "Instagram"], ["x", "X thread"], ["newsletter", "Newsletter"], ["youtube", "YouTube"], ["guest_co_promotion", "Guest kit"]];
-  target.innerHTML = `<div class="amplification-grid">${items.map((item) => `<article class="amplification-card"><header><div><p class="eyebrow">${item.measurement_status === "measured" ? "Measured opportunity" : "Measurement needed"}</p><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.guest_name || "Guest not linked")}</p></div><span class="amplification-score" aria-label="Opportunity score">${Number(item.score)}</span></header><p class="amplification-action"><strong>${escapeHtml(item.action)}</strong></p><p>${escapeHtml(item.reason)}</p><p class="field-hint">${escapeHtml(item.category || "Uncategorised")} · released ${escapeHtml(String(item.release_date || "").slice(0, 10) || "unknown")} · ${Number(item.provider_count || 0)} measured provider${Number(item.provider_count) === 1 ? "" : "s"}</p><div class="amplification-actions">${platforms.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}</div><details class="amplification-preview"><summary>Preview the LinkedIn draft</summary><pre>${escapeHtml((item.drafts || {}).linkedin || "")}</pre></details></article>`).join("")}</div><p class="field-hint">${escapeHtml(payload.guardrails?.requires_human_approval ? "Nothing is posted automatically. Review, edit, and publish through your approved channel." : "")}</p>`;
+  const webhookReady = Boolean(payload?.publishing_webhook_configured);
+  const best = payload?.best_platform;
+  target.innerHTML = `<div class="amplification-grid">${items.map((item) => {
+    const clicks = Object.entries(item.clicks || {}).map(([platform, count]) => `${platform}: ${count}`).join(" · ");
+    const clickLine = item.click_total ? `${item.click_total} tracked click${item.click_total === 1 ? "" : "s"}${clicks ? ` · ${clicks}` : ""}` : "No tracked clicks yet";
+    return `<article class="amplification-card"><header><div><p class="eyebrow">${item.measurement_status === "measured" ? "Measured opportunity" : "Measurement needed"}</p><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.guest_name || "Guest not linked")}</p></div><span class="amplification-score" aria-label="Opportunity score">${Number(item.score)}</span></header><p class="amplification-action"><strong>${escapeHtml(item.action)}</strong></p><p>${escapeHtml(item.reason)}</p><p class="field-hint">${escapeHtml(item.category || "Uncategorised")} · released ${escapeHtml(String(item.release_date || "").slice(0, 10) || "unknown")} · ${Number(item.provider_count || 0)} measured provider${Number(item.provider_count) === 1 ? "" : "s"} · ${escapeHtml(clickLine)}</p><div class="amplification-actions">${platforms.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}<a class="ghost-button" href="/api/amplification/${item.episode_id}/quote-card.svg" download>Quote card</a></div>${webhookReady ? `<div class="amplification-publish"><label>Publish via webhook<select data-publish-platform="${item.episode_id}">${platforms.filter(([key]) => key !== "guest_co_promotion").map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label><button type="button" class="secondary-button" data-publish-amplification="${item.episode_id}">Send approved draft</button></div>` : ''}<details class="amplification-preview"><summary>Preview the LinkedIn draft</summary><pre>${escapeHtml((item.drafts || {}).linkedin || "")}</pre></details></article>`;
+  }).join("")}</div><p class="field-hint">${escapeHtml(best ? `Best tracked channel so far: ${best.platform} (${best.clicks} click${best.clicks === 1 ? "" : "s"}). ` : "")}${escapeHtml(payload.guardrails?.requires_human_approval ? "Nothing is posted automatically. Review, edit, and publish through your approved channel." : "")}</p>`;
   target.querySelectorAll("[data-copy-amplification]").forEach((button) => {
     button.addEventListener("click", async () => {
       const text = draftsById[button.dataset.episode]?.[button.dataset.copyAmplification] || "";
@@ -630,6 +636,27 @@ function renderAmplification(payload) {
         window.setTimeout(() => { button.textContent = button.dataset.label || "Copy"; }, 1500);
       } catch (error) {
         button.textContent = "Copy failed";
+      }
+    });
+  });
+  target.querySelectorAll("[data-publish-amplification]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const episodeId = button.dataset.publishAmplification;
+      const platform = button.closest(".amplification-card")?.querySelector("[data-publish-platform]")?.value;
+      const text = draftsById[String(episodeId)]?.[platform] || "";
+      if (!platform || !text) return;
+      if (!window.confirm(`Send the ${platform} draft to the publishing webhook? This is the approval step.`)) return;
+      button.disabled = true;
+      button.textContent = "Sending…";
+      try {
+        await connectorRequest("/api/amplification/publish", {
+          method: "POST",
+          body: JSON.stringify({episode_id: Number(episodeId), platform, text}),
+        });
+        button.textContent = "Accepted";
+      } catch (error) {
+        button.textContent = "Send failed";
+        window.setTimeout(() => { button.textContent = "Send approved draft"; button.disabled = false; }, 2500);
       }
     });
   });

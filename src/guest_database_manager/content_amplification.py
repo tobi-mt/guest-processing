@@ -8,6 +8,8 @@ schedules, contacts a guest, or buys reach on its own.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from html import escape as html_escape
+import os
 from pathlib import Path
 from statistics import median
 from typing import Any, Callable, Dict, Optional
@@ -41,6 +43,19 @@ def _tracked_link(url: str, *, platform: str, episode_id: int) -> str:
         "utm_content": "reach_engine",
     })
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def _redirect_link(base_url: str, *, episode_id: int, platform: str) -> str:
+    """Return a first-party redirect that logs the click before forwarding."""
+    base = _text(base_url).rstrip("/")
+    if not base:
+        return ""
+    query = urlencode({
+        "episode": episode_id,
+        "platform": platform,
+        "campaign": f"amplify_episode_{episode_id}",
+    })
+    return f"{base}/r/amplify?{query}"
 
 
 class ContentAmplification:
@@ -79,6 +94,94 @@ class ContentAmplification:
                 episode_ids,
             ).fetchall()
         return {int(row["id"]): dict(row) for row in rows}
+
+    def episode_record(self, episode_id: int) -> Optional[Dict[str, Any]]:
+        return self._episode_records([int(episode_id)]).get(int(episode_id))
+
+    @staticmethod
+    def episode_destination(record: Dict[str, Any]) -> str:
+        return _text(record.get("public_episode_url")) or _text(record.get("show_notes_url"))
+
+    def record_click(
+        self,
+        *,
+        episode_id: int,
+        platform: str,
+        campaign: str,
+        destination: str,
+        referrer: str = "",
+    ) -> None:
+        """Persist one first-party amplification click without storing personal data."""
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO amplification_clicks
+                   (episode_id, platform, campaign, destination, referrer)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (int(episode_id), _text(platform)[:40], _text(campaign)[:120], _text(destination)[:2000], _text(referrer)[:500]),
+            )
+            conn.commit()
+
+    def performance(self) -> Dict[str, Any]:
+        """Return first-party click attribution by platform and campaign."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = [dict(row) for row in conn.execute(
+                """SELECT platform, campaign, episode_id, COUNT(*) AS clicks,
+                          MAX(clicked_at) AS last_click_at
+                   FROM amplification_clicks
+                   GROUP BY platform, campaign, episode_id
+                   ORDER BY clicks DESC, platform"""
+            ).fetchall()]
+            totals = [dict(row) for row in conn.execute(
+                """SELECT platform, COUNT(*) AS clicks
+                   FROM amplification_clicks GROUP BY platform ORDER BY clicks DESC"""
+            ).fetchall()]
+        by_episode: Dict[int, Dict[str, int]] = {}
+        for row in rows:
+            episode_id = int(row["episode_id"])
+            by_episode.setdefault(episode_id, {})[str(row["platform"])] = int(row["clicks"])
+        return {
+            "by_platform": totals,
+            "by_episode": by_episode,
+            "rows": rows,
+            "total_clicks": sum(int(row["clicks"]) for row in totals),
+        }
+
+    def quote_card_svg(self, episode_id: int) -> str:
+        """Build a simple, on-brand quote card SVG from verified episode metadata."""
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        title = _text(record.get("published_title")) or _text(record.get("episode_title")) or "Mirror Talk"
+        guest = _text(record.get("guest_name")) or "A Soulful Conversation"
+        quote = _text(record.get("published_description")) or _text(record.get("topic")) or "A conversation worth carrying forward."
+        quote = " ".join(quote.split())[:220]
+        category = _text(record.get("category")) or "Mirror Talk"
+        title = html_escape(title[:120])
+        guest = html_escape(guest[:80])
+        quote = html_escape(quote)
+        category = html_escape(category[:60])
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1080" viewBox="0 0 1080 1080" role="img" aria-label="Mirror Talk quote card for {title}">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1a120d"/>
+      <stop offset="1" stop-color="#3a1a0c"/>
+    </linearGradient>
+  </defs>
+  <rect width="1080" height="1080" fill="url(#bg)"/>
+  <rect x="72" y="72" width="936" height="936" rx="42" fill="none" stroke="#c43d00" stroke-width="3"/>
+  <text x="112" y="170" fill="#c43d00" font-family="Georgia, serif" font-size="30" letter-spacing="6">MIRROR TALK · {category.upper()}</text>
+  <text x="112" y="300" fill="#f4eadf" font-family="Georgia, serif" font-size="54" font-weight="bold">{guest}</text>
+  <foreignObject x="112" y="360" width="856" height="430">
+    <div xmlns="http://www.w3.org/1999/xhtml" style="font-family:Georgia,serif;font-size:52px;line-height:1.18;color:#fff7ee;">“{quote}”</div>
+  </foreignObject>
+  <text x="112" y="900" fill="#f4eadf" font-family="Georgia, serif" font-size="36">{title}</text>
+  <text x="112" y="958" fill="#c43a00" font-family="Helvetica, Arial, sans-serif" font-size="26" letter-spacing="3">SOULFUL CONVERSATIONS FOR CLARITY &amp; GROWTH</text>
+</svg>"""
+
+    @staticmethod
+    def publishing_webhook_configured() -> bool:
+        return bool(os.environ.get("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "").strip())
 
     @staticmethod
     def _category_medians(performance: list[dict[str, Any]]) -> tuple[Dict[str, float], float]:
@@ -171,9 +274,11 @@ class ContentAmplification:
         *,
         limit: int = 8,
         dashboard: Optional[Dict[str, Any]] = None,
+        public_base_url: str = "",
     ) -> Dict[str, Any]:
         """Return ranked, human-reviewable amplification opportunities."""
         dashboard = dashboard if dashboard is not None else self.insights.dashboard()
+        click_performance = self.performance()
         performance = [
             item for item in (dashboard.get("episode_performance") or [])
             if item.get("release_date")
@@ -243,9 +348,13 @@ class ContentAmplification:
                 or _text(record.get("show_notes_url"))
             )
             tracked_links = {
-                platform: _tracked_link(base_link, platform=platform, episode_id=episode_id)
+                platform: (
+                    _redirect_link(public_base_url, episode_id=episode_id, platform=platform)
+                    or _tracked_link(base_link, platform=platform, episode_id=episode_id)
+                )
                 for platform in ("linkedin", "instagram", "x", "newsletter", "youtube", "guest")
             }
+            click_by_platform = click_performance["by_episode"].get(episode_id, {})
             opportunities.append({
                 "episode_id": episode_id,
                 "title": title,
@@ -263,6 +372,8 @@ class ContentAmplification:
                 "action": action,
                 "reason": reason,
                 "tracked_links": tracked_links,
+                "clicks": click_by_platform,
+                "click_total": sum(click_by_platform.values()),
                 "drafts": self._drafts(
                     record,
                     copy_assist,
@@ -286,6 +397,12 @@ class ContentAmplification:
                 "requires_human_approval": True,
             },
             "reach_proof": self._reach_proof(),
+            "performance": click_performance,
+            "best_platform": (
+                click_performance["by_platform"][0]
+                if click_performance.get("by_platform") else None
+            ),
+            "publishing_webhook_configured": self.publishing_webhook_configured(),
             "opportunities": opportunities[: max(1, min(20, int(limit)))],
         }
 

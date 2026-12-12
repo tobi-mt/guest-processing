@@ -1913,6 +1913,30 @@ class SchemaManager:
             "ON rss_feed_items(transcript_status, transcript_next_attempt_at)"
         )
 
+    @staticmethod
+    def _migration_048_amplification_attribution(conn: sqlite3.Connection) -> None:
+        """Persist first-party amplification clicks for channel attribution."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS amplification_clicks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                episode_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                campaign TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                referrer TEXT NOT NULL DEFAULT '',
+                clicked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_amplification_clicks_campaign "
+            "ON amplification_clicks(campaign, platform, clicked_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_amplification_clicks_episode "
+            "ON amplification_clicks(episode_id, platform)"
+        )
+
 
     @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -1967,6 +1991,7 @@ class SchemaManager:
             (45, "expanded_podcast_distribution", SchemaManager._migration_045_expanded_podcast_distribution),
             (46, "podcast_reach_release_hardening", SchemaManager._migration_046_podcast_reach_release_hardening),
             (47, "rss_transcript_ingestion", SchemaManager._migration_047_rss_transcript_ingestion),
+            (48, "amplification_attribution", SchemaManager._migration_048_amplification_attribution),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

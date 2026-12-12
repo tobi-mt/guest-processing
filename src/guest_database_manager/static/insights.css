@@ -313,3 +313,6 @@
 .amplification-preview{margin-top:8px}
 .amplification-preview summary{cursor:pointer;color:var(--accent);font-weight:700}
 .amplification-preview pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.78rem;line-height:1.55;margin:8px 0 0;padding:12px;border-radius:12px;background:rgba(0,0,0,.16);border:1px solid var(--border)}
+.amplification-publish{display:flex;flex-wrap:wrap;align-items:end;gap:8px;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)}
+.amplification-publish label{display:grid;gap:4px;font-size:.78rem;color:var(--muted);min-width:170px}
+.amplification-publish select{padding:8px 10px;border-radius:10px}

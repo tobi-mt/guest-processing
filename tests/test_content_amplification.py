@@ -84,3 +84,35 @@ def test_amplification_opportunities_are_review_only(temp_db):
     assert result["guardrails"]["schedules_posts_automatically"] is False
     assert result["guardrails"]["contacts_guests_automatically"] is False
     assert result["guardrails"]["requires_human_approval"] is True
+
+
+def test_amplification_click_attribution_and_quote_card(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {
+            "guest_name": "Quote Guest",
+            "episode_title": "A Conversation Worth Sharing",
+            "topic": "Healing and purpose",
+            "category": "Healing",
+            "show_notes_url": "https://example.com/episodes/quote",
+        }
+    )
+    amplifier = service.content_amplification
+    amplifier.record_click(
+        episode_id=episode["id"],
+        platform="linkedin",
+        campaign=f"amplify_episode_{episode['id']}",
+        destination="https://example.com/episodes/quote?utm_source=linkedin",
+        referrer="https://www.linkedin.com/",
+    )
+
+    performance = amplifier.performance()
+    svg = amplifier.quote_card_svg(episode["id"])
+
+    assert performance["by_platform"][0]["platform"] == "linkedin"
+    assert performance["by_platform"][0]["clicks"] == 1
+    assert performance["by_episode"][episode["id"]]["linkedin"] == 1
+    assert performance["total_clicks"] == 1
+    assert "<svg" in svg
+    assert "Quote Guest" in svg
+    assert "A Conversation Worth Sharing" in svg
