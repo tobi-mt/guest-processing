@@ -2046,6 +2046,30 @@ class SchemaManager:
             "ON social_post_engagement(episode_id, captured_date DESC)"
         )
 
+    @staticmethod
+    def _migration_053_youtube_video_attribution(conn: sqlite3.Connection) -> None:
+        """Map channel uploads to the episode released in the surrounding window."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS youtube_video_attribution (
+                video_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                channel_title TEXT NOT NULL DEFAULT '',
+                episode_id INTEGER,
+                published_at TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                views INTEGER,
+                likes INTEGER,
+                comments INTEGER,
+                matched_by TEXT NOT NULL DEFAULT 'release-window',
+                captured_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_youtube_attribution_episode "
+            "ON youtube_video_attribution(episode_id, published_at DESC)"
+        )
+
 
     @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -2105,6 +2129,7 @@ class SchemaManager:
             (50, "amplification_provider_reconciliation", SchemaManager._migration_050_amplification_provider_reconciliation),
             (51, "social_analytics_and_registry_cleanup", SchemaManager._migration_051_social_analytics),
             (52, "social_post_engagement", SchemaManager._migration_052_social_post_engagement),
+            (53, "youtube_video_attribution", SchemaManager._migration_053_youtube_video_attribution),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

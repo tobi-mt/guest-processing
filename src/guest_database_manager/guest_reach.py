@@ -120,6 +120,8 @@ class GuestReach:
                     "episodes": 0,
                     "measured_episodes": 0,
                     "podcast_reach": 0.0,
+                    "youtube_reach": 0,
+                    "youtube_videos": 0,
                     "social_reach": 0,
                     "likes": 0,
                     "comments": 0,
@@ -131,7 +133,10 @@ class GuestReach:
             bucket["episodes"] += 1
             if measured and measured.get("measurement_status") == "measured" and measured.get("activity") is not None:
                 bucket["measured_episodes"] += 1
-                bucket["podcast_reach"] += float(measured["activity"])
+                youtube_views = int(measured.get("youtube_attributed_views") or 0)
+                bucket["youtube_reach"] += youtube_views
+                bucket["youtube_videos"] += int(measured.get("youtube_video_count") or 0)
+                bucket["podcast_reach"] += max(0.0, float(measured["activity"]) - youtube_views)
                 period_end = str(measured.get("period_end") or "")
                 if period_end > bucket["last_measured_period"]:
                     bucket["last_measured_period"] = period_end
@@ -149,6 +154,7 @@ class GuestReach:
             if not bucket["guest"]:
                 continue
             podcast = int(round(bucket["podcast_reach"]))
+            youtube = int(bucket["youtube_reach"])
             social = int(bucket["social_reach"])
             rows.append(
                 {
@@ -156,8 +162,10 @@ class GuestReach:
                     "episodes": bucket["episodes"],
                     "measured_episodes": bucket["measured_episodes"],
                     "podcast_reach": podcast,
+                    "youtube_reach": youtube,
+                    "youtube_videos": bucket["youtube_videos"],
                     "social_reach": social,
-                    "total_reach": podcast + social,
+                    "total_reach": podcast + youtube + social,
                     "likes": bucket["likes"],
                     "comments": bucket["comments"],
                     "shares": bucket["shares"],
@@ -184,8 +192,9 @@ class GuestReach:
             "note": (
                 "Reach combines non-overlapping episode activity (host downloads, Spotify-native plays, "
                 "YouTube views, web-player starts) with impressions or views from non-YouTube social posts. "
-                "Likes, comments, and shares are engagement, not reach. YouTube social posts are excluded "
-                "because their views are already inside the episode total. Series labels such as "
-                "'Confessions Series' are excluded because they are not individual guests."
+                "YouTube videos uploaded from one day before through seven days after an episode release are "
+                "attributed to that episode. Likes, comments, and shares are engagement, not reach. YouTube "
+                "social posts are excluded because their views are already inside the episode total. Series "
+                "labels such as 'Confessions Series' are excluded because they are not individual guests."
             ),
         }

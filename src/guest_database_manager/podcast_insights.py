@@ -287,7 +287,9 @@ class PodcastInsights:
             )
         listening_apps.sort(key=lambda item: -float(item["value"]))
         top_videos = self._top_platform_content(rows)
-        episode_performance = self._episode_performance(rows, episode_titles, released_episodes)
+        episode_performance = self._apply_youtube_attribution(
+            self._episode_performance(rows, episode_titles, released_episodes)
+        )
         trend = []
         trend_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in spotify_rows:
@@ -497,6 +499,61 @@ class PodcastInsights:
                 "Separate platform figures appear only where a source provides them."
             ),
         }
+
+    def _apply_youtube_attribution(
+        self, episode_performance: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Add channel uploads attributed to each episode's release window.
+
+        Episodes that already carry native YouTube episode metrics are skipped so
+        the same video views are never counted twice.
+        """
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            native = {
+                int(row[0])
+                for row in conn.execute(
+                    """SELECT DISTINCT episode_id FROM current_growth_metric_observations
+                       WHERE episode_id IS NOT NULL AND provider LIKE 'youtube%'"""
+                ).fetchall()
+            }
+            attributed = {
+                int(row["episode_id"]): {
+                    "views": int(row["views"] or 0),
+                    "videos": int(row["videos"] or 0),
+                    "first_published": str(row["first_published"] or ""),
+                    "captured_at": str(row["captured_at"] or ""),
+                }
+                for row in conn.execute(
+                    """SELECT episode_id, SUM(views) AS views, COUNT(*) AS videos,
+                              MIN(published_at) AS first_published, MAX(captured_at) AS captured_at
+                       FROM youtube_video_attribution
+                       WHERE episode_id IS NOT NULL
+                       GROUP BY episode_id"""
+                ).fetchall()
+            }
+        for item in episode_performance:
+            episode_id = int(item["episode_id"])
+            if episode_id in native or episode_id not in attributed:
+                continue
+            record = attributed[episode_id]
+            if not record["videos"]:
+                continue
+            views = record["views"]
+            item["youtube_attributed_views"] = views
+            item["youtube_video_count"] = record["videos"]
+            item["activity"] = float(item.get("activity") or 0) + views
+            item["metrics"] = {
+                **(item.get("metrics") or {}),
+                "video_lifetime_views": float((item.get("metrics") or {}).get("video_lifetime_views", 0)) + views,
+            }
+            item["measurement_status"] = "measured"
+            item["freshness"] = "current"
+            item["period_start"] = item.get("period_start") or record["first_published"] or None
+            item["period_end"] = max(
+                str(item.get("period_end") or ""), record["captured_at"][:10]
+            ) or record["captured_at"][:10]
+        return episode_performance
 
     @classmethod
     def _episode_performance(

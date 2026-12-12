@@ -91,6 +91,7 @@ from guest_database_manager.podcast_source_monitor import PodcastSourceMonitor
 from guest_database_manager.social_analytics import SocialAnalyticsCollector
 from guest_database_manager.social_engagement import SocialEngagementCollector
 from guest_database_manager.guest_reach import GuestReach
+from guest_database_manager.youtube_attribution import YouTubeAttributionCollector
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -942,6 +943,10 @@ class GuestWebService:
             bundle_client_factory=self._bundle_social_client,
         )
         self.guest_reach = GuestReach(self.db_path)
+        self.youtube_attribution = YouTubeAttributionCollector(
+            self.db_path,
+            youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
+        )
         self.public_ratings = PublicRatingsCollector(self.db_path)
         self.podcast_release_readiness = PodcastReachReleaseReadiness(self.db_path)
 
@@ -1373,6 +1378,11 @@ class GuestWebService:
         except Exception:
             logger.exception("Social post engagement collection failed")
             result["social_engagement"] = {"status": "failed"}
+        try:
+            result["youtube_attribution"] = self.youtube_attribution.collect(actor=actor)
+        except Exception:
+            logger.exception("YouTube episode attribution failed")
+            result["youtube_attribution"] = {"status": "failed"}
         result["local_collectors"] = self.podcast_analytics_connectors.status()["local_collectors"]
         return result
 
@@ -2219,6 +2229,11 @@ class GuestWebService:
                             self.social_engagement.collect(actor="podcast-analytics-automation")
                     except Exception:
                         logger.exception("Social post engagement collection failed")
+                    try:
+                        if self.youtube_attribution.due():
+                            self.youtube_attribution.collect(actor="podcast-analytics-automation")
+                    except Exception:
+                        logger.exception("YouTube episode attribution failed")
                 try:
                     self._schedule_public_ratings(actor="podcast-analytics-automation")
                 except Exception:
