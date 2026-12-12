@@ -372,49 +372,68 @@ class OpenAISchedulingCopilot:
             "Only use a very low score and strong caution when the supplied evidence is genuinely too generic or contradictory. "
             "Be concise and evidence-led."
         )
-        try:
-            response = requests.post(
-                self.base_url,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": self.model,
-                    "input": [
-                        {"role": "system", "content": [{"type": "input_text", "text": instructions}]},
-                        {"role": "user", "content": [{"type": "input_text", "text": json.dumps(payload, ensure_ascii=False)}]},
-                    ],
-                    "text": {
-                        "format": {
-                            "type": "json_schema",
-                            "name": schema["name"],
-                            "schema": schema["schema"],
-                            "strict": True,
-                        }
+        last_error: Exception | None = None
+        # Four grounded analyses need more than 700 output tokens. If the model
+        # still returns truncated JSON, retry once with a larger budget instead
+        # of discarding the whole copilot result.
+        for max_output_tokens in (1200, 2400):
+            try:
+                response = requests.post(
+                    self.base_url,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
                     },
-                    "max_output_tokens": 700,
-                },
-                timeout=self.timeout_seconds,
-            )
-            response.raise_for_status()
-            data = response.json()
-            text_output = self._extract_output_text(data)
-            return {"status": "active", "analyses": json.loads(text_output).get("analyses", []) if text_output else []}
-        except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
-            if isinstance(exc, requests.HTTPError) and exc.response is not None:
-                logger.warning(
-                    "OpenAI scheduling copilot unavailable, falling back to deterministic planning: %s | body=%s",
-                    exc,
-                    exc.response.text[:400],
+                    json={
+                        "model": self.model,
+                        "input": [
+                            {"role": "system", "content": [{"type": "input_text", "text": instructions}]},
+                            {"role": "user", "content": [{"type": "input_text", "text": json.dumps(payload, ensure_ascii=False)}]},
+                        ],
+                        "text": {
+                            "format": {
+                                "type": "json_schema",
+                                "name": schema["name"],
+                                "schema": schema["schema"],
+                                "strict": True,
+                            }
+                        },
+                        "max_output_tokens": max_output_tokens,
+                    },
+                    timeout=self.timeout_seconds,
                 )
-            else:
-                logger.warning("OpenAI scheduling copilot unavailable, falling back to deterministic planning: %s", exc)
-            return {
-                "status": "fallback",
-                "message": f"OpenAI scheduling copilot fell back to deterministic planning: {exc}",
-                "analyses": [],
-            }
+                response.raise_for_status()
+                data = response.json()
+                text_output = self._extract_output_text(data)
+                if not text_output:
+                    return {"status": "active", "analyses": []}
+                try:
+                    return {"status": "active", "analyses": json.loads(text_output).get("analyses", [])}
+                except json.JSONDecodeError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "OpenAI scheduling copilot returned truncated JSON at %s output tokens; retrying.",
+                        max_output_tokens,
+                    )
+                    continue
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+                break
+
+        exc = last_error or ValueError("OpenAI scheduling copilot returned no usable output")
+        if isinstance(exc, requests.HTTPError) and exc.response is not None:
+            logger.warning(
+                "OpenAI scheduling copilot unavailable, falling back to deterministic planning: %s | body=%s",
+                exc,
+                exc.response.text[:400],
+            )
+        else:
+            logger.warning("OpenAI scheduling copilot unavailable, falling back to deterministic planning: %s", exc)
+        return {
+            "status": "fallback",
+            "message": f"OpenAI scheduling copilot fell back to deterministic planning: {exc}",
+            "analyses": [],
+        }
 
     @staticmethod
     def _extract_output_text(data: Dict[str, Any]) -> str:

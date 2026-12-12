@@ -346,3 +346,61 @@ def test_email_subjects_are_stable_human_and_free_of_clickbait():
     assert follow_up == "Checking in about our Mirror Talk conversation, Amina"
     assert "!" not in acceptance
     assert "🎙️" not in acceptance
+
+
+class _CopilotResponse:
+    def __init__(self, text):
+        self._text = text
+        self.text = text
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {"output": [{"content": [{"text": self._text}]}]}
+
+
+def test_scheduling_copilot_retries_truncated_json_with_larger_budget(monkeypatch):
+    from guest_database_manager.openai_scheduling_copilot import OpenAISchedulingCopilot
+
+    budgets = []
+    responses = iter([
+        _CopilotResponse('{"analyses": [{"id": 1, "summary": "truncated'),
+        _CopilotResponse('{"analyses": [{"id": 1, "summary": "complete"}]}'),
+    ])
+
+    def fake_post(*args, **kwargs):
+        budgets.append(kwargs["json"]["max_output_tokens"])
+        return next(responses)
+
+    monkeypatch.setattr(
+        "guest_database_manager.openai_scheduling_copilot.requests.post", fake_post
+    )
+    copilot = OpenAISchedulingCopilot(api_key="test", model="gpt-6-luna")
+
+    result = copilot._call_openai({"recommendations": []})
+
+    assert budgets == [1200, 2400]
+    assert result["status"] == "active"
+    assert result["analyses"][0]["summary"] == "complete"
+
+
+def test_scheduling_copilot_falls_back_after_repeated_truncation(monkeypatch):
+    from guest_database_manager.openai_scheduling_copilot import OpenAISchedulingCopilot
+
+    budgets = []
+
+    def fake_post(*args, **kwargs):
+        budgets.append(kwargs["json"]["max_output_tokens"])
+        return _CopilotResponse('{"analyses": [{"id": 1')
+
+    monkeypatch.setattr(
+        "guest_database_manager.openai_scheduling_copilot.requests.post", fake_post
+    )
+    copilot = OpenAISchedulingCopilot(api_key="test", model="gpt-6-luna")
+
+    result = copilot._call_openai({"recommendations": []})
+
+    assert budgets == [1200, 2400]
+    assert result["status"] == "fallback"
+    assert result["analyses"] == []
