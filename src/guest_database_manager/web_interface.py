@@ -905,7 +905,8 @@ class GuestWebService:
         for username, record in _configured_dashboard_users().items():
             self.accounts.bootstrap(username, record["password"], role=record["role"])
         self.partner_intelligence = PartnerIntelligence(
-            self.database, ai_factory=self._get_ai_assistant, apollo_factory=self._get_apollo_client
+            self.database, ai_factory=self._get_ai_assistant, apollo_factory=self._get_apollo_client,
+            reach_proof_factory=self.get_partner_reach_proof,
         )
         self.recommendation_learning = RecommendationLearning(self.db_path)
         self.rss_release_reconciler = RSSReleaseReconciler(self.db_path)
@@ -1394,6 +1395,36 @@ class GuestWebService:
             idempotency_key=_normalize_text(payload.get("idempotency_key")),
         )
 
+    def get_partner_reach_proof(self) -> Dict[str, Any]:
+        """Return a sponsor-safe, source-backed audience snapshot for pitches."""
+        try:
+            dashboard = self.podcast_insights.dashboard()
+        except Exception:
+            logger.exception("Partner reach proof could not be assembled")
+            return {}
+        summary = dashboard.get("summary") or {}
+        topline = summary.get("topline") or dashboard.get("topline") or {}
+        episodes = dashboard.get("episode_performance") or []
+        released_episodes = sum(1 for item in episodes if item.get("release_date"))
+        return {
+            "generated_at": dashboard.get("generated_at"),
+            "latest_period_end": summary.get("latest_period_end"),
+            "lifetime_downloads_plays_views": topline.get("downloads_plays"),
+            "open_rss_downloads": topline.get("open_rss_downloads"),
+            "spotify_native_plays": topline.get("spotify_native_plays"),
+            "video_views": topline.get("video_views"),
+            "listening_watch_hours": topline.get("listening_watch_hours"),
+            "countries_reached": topline.get("countries_reached"),
+            "platforms_available": topline.get("platforms_available"),
+            "audience_relationships": topline.get("audience_relationships"),
+            "released_episodes": released_episodes,
+            "coverage_status": (dashboard.get("quality") or {}).get("status"),
+            "source_note": (
+                "Source-backed lifetime figures from connected hosting, Spotify, YouTube, "
+                "and confirmed distribution checks. Figures are not estimates."
+            ),
+        }
+
     def list_partner_prospects(self) -> Dict[str, Any]:
         prospects = self.partner_intelligence.list_prospects()
         apollo_key_present = bool(os.environ.get("APOLLO_API_KEY", "").strip())
@@ -1402,6 +1433,7 @@ class GuestWebService:
                 "apollo_configured": apollo_key_present,
                 "apollo_live_enabled": apollo_key_present and apollo_live_enabled,
                 "apollo_csv_import_enabled": True,
+                "reach_proof": self.get_partner_reach_proof(),
                 "pitch_templates": list_pitch_templates(),
                 "pitch_performance": self.partner_intelligence.pitch_performance()}
 
@@ -1872,6 +1904,7 @@ class GuestWebService:
             owner: Any,
             score: int,
             due_at: Any = None,
+            bucket: str = "active",
         ) -> None:
             normalized_owner = _normalize_text(owner)
             items.append(
@@ -1888,6 +1921,7 @@ class GuestWebService:
                     "priority": self._action_priority(score),
                     "priority_score": score,
                     "due_at": due_at,
+                    "bucket": bucket,
                 }
             )
 
@@ -2000,6 +2034,48 @@ class GuestWebService:
                     due_at=interview.get("scheduled_for"),
                 )
 
+        # Group unreleased records that share the same guest and title so the
+        # queue surfaces one review decision instead of four competing ones.
+        duplicate_primary_by_id: Dict[int, tuple[int, int]] = {}
+        duplicate_groups: Dict[tuple[str, str], list[Dict[str, Any]]] = {}
+        for candidate in episodes:
+            candidate_id = int(candidate.get("id") or 0)
+            if not candidate_id:
+                continue
+            if _normalize_text(candidate.get("release_status")).lower() == "released":
+                continue
+            if _normalize_text(candidate.get("editorial_disposition") or "active").lower() != "active":
+                continue
+            if rss_release_evidence.get(candidate_id):
+                continue
+            title_key = self._episode_match_key(
+                candidate.get("episode_title") or candidate.get("working_title")
+            )
+            guest_key = (
+                _normalize_text(candidate.get("guest_email")).casefold()
+                or self._episode_match_key(candidate.get("guest_name"))
+            )
+            if not title_key or not guest_key:
+                continue
+            duplicate_groups.setdefault((guest_key, title_key), []).append(candidate)
+        for group in duplicate_groups.values():
+            if len(group) < 2:
+                continue
+            primary = max(
+                group,
+                key=lambda item: (
+                    _normalize_text(item.get("release_status")).lower() == "scheduled",
+                    _normalize_text(item.get("production_status")).lower() == "ready",
+                    _normalize_text(item.get("promotion_status")).lower() == "ready",
+                    int(item.get("id") or 0),
+                ),
+            )
+            primary_id = int(primary.get("id") or 0)
+            for duplicate in group:
+                duplicate_id = int(duplicate.get("id") or 0)
+                if duplicate_id:
+                    duplicate_primary_by_id[duplicate_id] = (primary_id, len(group))
+
         for episode in episodes:
             episode_id = int(episode.get("id") or 0)
             release_status = _normalize_text(episode.get("release_status")).lower()
@@ -2018,6 +2094,67 @@ class GuestWebService:
                 # A unique episode link in the canonical feed is sufficient to
                 # remove the episode from the operational scheduling queue. Any
                 # lifecycle cleanup remains explicit in RSS reconciliation.
+                continue
+            interview_date = self._parse_datetime_static(episode.get("interview_date"))
+            age_days = (reference - interview_date).days if interview_date else None
+            duplicate_info = duplicate_primary_by_id.get(episode_id)
+            if duplicate_info:
+                primary_id, group_size = duplicate_info
+                lead = (
+                    "This record is the strongest candidate to keep."
+                    if episode_id == primary_id
+                    else f"This record duplicates episode #{primary_id}."
+                )
+                add_item(
+                    key=f"episode:{episode_id}:duplicate",
+                    domain="episode",
+                    title=title,
+                    next_action="Review duplicate episode group",
+                    reason=(
+                        f"{group_size} records share this guest and title. {lead} "
+                        "Keep one canonical episode and archive the others before scheduling."
+                    ),
+                    href=f"/planning?{urlencode({'q': title})}",
+                    action_label="Review duplicates",
+                    owner=episode.get("owner"),
+                    score=45,
+                    due_at=episode.get("interview_date"),
+                    bucket="duplicate",
+                )
+                continue
+            if promotion_status == "released" and release_status != "released":
+                add_item(
+                    key=f"episode:{episode_id}:status",
+                    domain="episode",
+                    title=title,
+                    next_action="Reconcile release status",
+                    reason="Promotion is marked released but the release status is still unplanned.",
+                    href=href,
+                    action_label="Fix status",
+                    owner=episode.get("owner"),
+                    score=65,
+                    due_at=episode.get("release_date") or episode.get("interview_date"),
+                    bucket="data_quality",
+                )
+                continue
+            if release_status == "unplanned" and not release_date and age_days is not None and age_days > 540:
+                years = max(1, age_days // 365)
+                add_item(
+                    key=f"episode:{episode_id}:backlog",
+                    domain="episode",
+                    title=title,
+                    next_action="Review legacy backlog",
+                    reason=(
+                        f"Recorded about {years} year{'s' if years != 1 else ''} ago and still unscheduled. "
+                        "Archive, revive, or schedule it deliberately."
+                    ),
+                    href=href,
+                    action_label="Review backlog",
+                    owner=episode.get("owner"),
+                    score=30,
+                    due_at=episode.get("interview_date"),
+                    bucket="backlog",
+                )
                 continue
             if release_status == "scheduled" and (days_until_release is None or days_until_release <= 14):
                 if readiness.get("blockers"):
@@ -2143,6 +2280,10 @@ class GuestWebService:
                 "guest": sum(1 for item in items if item["domain"] == "guest"),
                 "interview": sum(1 for item in items if item["domain"] == "interview"),
                 "episode": sum(1 for item in items if item["domain"] == "episode"),
+                "active": sum(1 for item in items if item.get("bucket", "active") == "active"),
+                "backlog": sum(1 for item in items if item.get("bucket") == "backlog"),
+                "duplicate": sum(1 for item in items if item.get("bucket") == "duplicate"),
+                "data_quality": sum(1 for item in items if item.get("bucket") == "data_quality"),
             },
         }
 

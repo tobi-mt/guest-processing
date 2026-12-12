@@ -298,6 +298,7 @@ def test_cancelled_interview_and_mixed_action_queue_regression(visual_server):
             assert {value.strip().lower() for value in domains} == {domain}
 
         page.locator('[data-action-category="all"]').click()
+        page.locator('[data-action-bucket="all"]').click()
         page.locator("[data-action-sort]").select_option("category")
         expand = page.locator("[data-action-expand]")
         if expand.count():
@@ -335,6 +336,7 @@ def test_cancelled_interview_and_mixed_action_queue_regression(visual_server):
 
         page.set_viewport_size({"width": 390, "height": 844})
         page.locator('[data-action-category="all"]').click()
+        page.locator('[data-action-bucket="all"]').click()
         assert page.evaluate("document.documentElement.scrollWidth - innerWidth") == 0
         assert page.locator("#workspace-action-queue .action-queue-item").count() <= 3
         category_columns = page.locator(".action-category-filters").evaluate(

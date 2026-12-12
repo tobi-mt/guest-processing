@@ -687,7 +687,7 @@ def test_rss_confirms_legacy_archive_episode_without_release_date(temp_db):
     assert episode["release_status"] == "unplanned"
     assert episode["production_status"] == "ready"
     assert any(
-        item["key"] == f"episode:{episode['id']}:schedule"
+        item["key"].startswith(f"episode:{episode['id']}:")
         for item in service._build_action_queue(limit=100)["items"]
     )
 
@@ -757,7 +757,7 @@ def test_reviewed_rss_duplicate_is_archived_without_merging_or_losing_metadata(t
     RSSReleaseReconciler(temp_db.db_path, feed_url=feed_url).reconcile(actor="test", payload=feed)
 
     before_queue = service._build_action_queue()
-    assert any(item["key"] == f"episode:{duplicate_id}:schedule" for item in before_queue["items"])
+    assert any(item["key"].startswith(f"episode:{duplicate_id}:") for item in before_queue["items"])
     candidate = temp_db.list_released_duplicate_candidates(feed_url)[0]
     assert candidate["episode_id"] == duplicate_id
     assert candidate["canonical_id"] == canonical_id
@@ -9673,3 +9673,74 @@ def test_indexed_guest_links_match_conservative_scan(temp_db):
             fast = service._linked_guest_records(indexes[index_name], keys)
             scanned = [record for record in collection if matcher(record, guest)]
             assert {id(record) for record in fast} == {id(record) for record in scanned}
+
+
+def test_action_queue_separates_active_backlog_duplicates_and_data_quality(temp_db):
+    """The default queue should focus active work and hide legacy/duplicate noise behind filters."""
+    service = GuestWebService(temp_db.db_path)
+    active = service.create_episode(
+        {
+            "guest_name": "Active Guest",
+            "guest_email": "active@example.com",
+            "episode_title": "Active Ready Episode",
+            "interview_date": "2026-11-01",
+            "production_status": "ready",
+            "promotion_status": "ready",
+        }
+    )
+    backlog = service.create_episode(
+        {
+            "guest_name": "Legacy Guest",
+            "guest_email": "legacy@example.com",
+            "episode_title": "Legacy Unscheduled Episode",
+            "interview_date": "2020-01-01",
+            "production_status": "ready",
+            "promotion_status": "ready",
+        }
+    )
+    duplicate_one = service.create_episode(
+        {
+            "guest_name": "Duplicate Guest",
+            "guest_email": "duplicate@example.com",
+            "episode_title": "Duplicate Episode",
+            "interview_date": "2026-10-01",
+            "production_status": "ready",
+            "promotion_status": "ready",
+        }
+    )
+    with temp_db._connect() as conn:
+        duplicate_two_id = conn.execute(
+            """INSERT INTO episodes
+               (guest_name, guest_email, episode_title, interview_date,
+                release_status, production_status, promotion_status, source_type)
+               VALUES ('Duplicate Guest', 'duplicate@example.com', 'Duplicate Episode',
+                       '2026-10-01', 'unplanned', 'recorded', 'needs_assets', 'release_queue')"""
+        ).lastrowid
+        conn.commit()
+    data_quality = service.create_episode(
+        {
+            "guest_name": "Status Guest",
+            "guest_email": "status@example.com",
+            "episode_title": "Status Mismatch Episode",
+            "interview_date": "2026-09-01",
+            "production_status": "ready",
+            "promotion_status": "released",
+        }
+    )
+
+    queue = service._build_action_queue(limit=100)
+    by_episode = {}
+    for item in queue["items"]:
+        if item["domain"] != "episode":
+            continue
+        episode_id = int(item["key"].split(":")[1])
+        by_episode.setdefault(episode_id, []).append(item)
+
+    assert by_episode[active["id"]][0]["bucket"] == "active"
+    assert by_episode[backlog["id"]][0]["bucket"] == "backlog"
+    assert by_episode[data_quality["id"]][0]["bucket"] == "data_quality"
+    duplicate_items = by_episode[duplicate_one["id"]] + by_episode[duplicate_two_id]
+    assert {item["bucket"] for item in duplicate_items} == {"duplicate"}
+    assert queue["counts"]["backlog"] >= 1
+    assert queue["counts"]["duplicate"] >= 1
+    assert queue["counts"]["data_quality"] >= 1

@@ -1138,3 +1138,56 @@ def test_headline_comparison_uses_prior_non_overlapping_window():
     assert comparison["previous_period_end"] == "2026-10-28"
     assert comparison["total"]["delta_pct"] == -13.2
     assert PodcastInsights._performance_comparison(rolling[-2:]) == {"available": False}
+
+
+def test_episode_performance_lists_every_released_episode_and_marks_unmeasured(temp_db):
+    """Every released episode should appear, with unmeasured reach shown as unknown rather than zero."""
+    service = GuestWebService(temp_db.db_path)
+    measured = service.create_episode(
+        {
+            "guest_name": "Measured Guest",
+            "guest_email": "measured@example.com",
+            "episode_title": "Measured Released Episode",
+            "release_date": "2026-11-01",
+            "release_status": "released",
+            "production_status": "released",
+            "promotion_status": "released",
+        }
+    )
+    unmeasured = service.create_episode(
+        {
+            "guest_name": "Unmeasured Guest",
+            "guest_email": "unmeasured@example.com",
+            "episode_title": "Unmeasured Released Episode",
+            "release_date": "2026-10-01",
+            "release_status": "released",
+            "production_status": "released",
+            "promotion_status": "released",
+        }
+    )
+    service.record_growth_observations(
+        {
+            "observations": [
+                {
+                    "episode_id": measured["id"],
+                    "provider": "spotify",
+                    "metric_name": "plays_downloads",
+                    "metric_value": 123,
+                    "period_start": "2026-11-01",
+                    "period_end": "2026-12-01",
+                    "source_reference": "spotify.csv",
+                }
+            ]
+        },
+        actor="test",
+    )
+
+    result = PodcastInsights(temp_db.db_path).dashboard()
+    by_id = {item["episode_id"]: item for item in result["episode_performance"]}
+
+    assert by_id[measured["id"]]["activity"] == 123
+    assert by_id[measured["id"]]["measurement_status"] == "measured"
+    assert by_id[measured["id"]]["release_date"] == "2026-11-01"
+    assert by_id[unmeasured["id"]]["activity"] is None
+    assert by_id[unmeasured["id"]]["measurement_status"] == "not_measured"
+    assert by_id[unmeasured["id"]]["release_date"] == "2026-10-01"

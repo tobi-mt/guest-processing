@@ -120,7 +120,7 @@ def test_partner_async_submit_handlers_retain_the_form_reference() -> None:
 
     assert javascript.count("const target = event.currentTarget;") == 2
     assert "event.currentTarget.reset()" not in javascript
-    assert 'partners.js?v=20261016.1' in html
+    assert 'partners.js?v=20261212.2' in html
 
 
 def test_intake_continue_uses_immediate_browser_validation_feedback() -> None:
@@ -412,8 +412,8 @@ def test_insight_freshness_badges_have_explicit_dark_theme_contrast() -> None:
     html = (STATIC_ROOT / "insights.html").read_text(encoding="utf-8")
     javascript = (STATIC_ROOT / "insights.js").read_text(encoding="utf-8")
 
-    assert "insights.css?v=20261128.4" in html
-    assert "insights.js?v=20261212.1" in html
+    assert "insights.css?v=20261212.2" in html
+    assert "insights.js?v=20261212.2" in html
     assert "Copy browser reset" in javascript
     assert "MirrorTalkAnalyticsCollector/${profileName}" in javascript
     assert 'provider === "apple_podcasts" ? "apple_podcasts"' in javascript
@@ -426,7 +426,7 @@ def test_web_player_analytics_contract_is_copyable_and_tracks_completion_milesto
     javascript = insights
     styles = (STATIC_ROOT / "insights.css").read_text(encoding="utf-8")
 
-    assert "insights.js?v=20261212.1" in html
+    assert "insights.js?v=20261212.2" in html
     assert "Copy player tracking snippet" in insights
     assert "web-player-analytics.js?v=20261127.1" in insights
     for event in ("audio_play", "audio_pause", "audio_progress_25", "audio_progress_50", "audio_progress_75", "audio_complete"):
@@ -543,7 +543,7 @@ def test_partner_recipient_filter_reveals_actions_and_preserves_selected_recipie
     assert "revealProspect(prospectId)" in javascript
     assert "Continue: ${stageLabel[stage]}" in javascript
     assert "cards.length === 0 || visible !== 0" in javascript
-    assert "partners.js?v=20261016.1" in html
+    assert "partners.js?v=20261212.2" in html
 
 
 def test_growth_dashboard_preserves_zero_values_without_manual_import_ui() -> None:
@@ -569,8 +569,8 @@ def test_authenticated_workspaces_share_search_personal_view_and_mobile_navigati
         html = (STATIC_ROOT / name).read_text(encoding="utf-8")
         assert 'workspace-shell.js?v=20261120.2' in html
         assert 'brand-system.css?v=20261018.1' in html
-        assert 'styles.css?v=20261203.1' in html
-        assert 'performance-utils.js?v=20261203.1' in html
+        assert 'styles.css?v=20261212.4' in html
+        assert 'performance-utils.js?v=20261212.2' in html
     assert 'id="workspace-command-dialog"' in shell
     assert "/api/search?q=" in shell
     assert "/api/personal-briefing?window=" in shell
@@ -668,7 +668,8 @@ def test_podcast_reach_uses_automatic_collection_and_keeps_reviews_in_planning()
     assert 'id="outcome-review-message" class="message" aria-live="polite"' in planning_html
     assert "planning-intelligence.js?v=20261018.1" in planning_html
     assert "Import provider reports" not in html
-    assert "What content is driving reach" in html
+    assert "Reach of every released episode" in html
+    assert "not measured" in html
     assert "renderImportHistory" in javascript
     assert "renderOutcomeReviews" in javascript
     assert 'setMessage(message, "Saving your assessment…", "pending")' in javascript
@@ -750,6 +751,10 @@ def test_action_queue_supports_category_filtering_and_sorting() -> None:
     assert 'data-action-category="guest"' in javascript
     assert 'data-action-category="interview"' in javascript
     assert 'data-action-category="episode"' in javascript
+    assert 'data-action-bucket="${key}"' in javascript
+    assert 'data-action-bucket="backlog"' not in javascript
+    assert '["backlog", "Backlog"]' in javascript
+    assert 'action-bucket-filters' in javascript
     assert 'data-action-sort' in javascript
     assert '<option value="category"' in javascript
     assert 'aria-label="Filter action queue by work type"' in javascript

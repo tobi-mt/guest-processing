@@ -227,3 +227,58 @@ def test_existing_asset_like_contact_candidates_are_hidden(intelligence: Partner
             (prospect["id"], "ecom-swiper@11.0.5.js", "https://hope.example", "first_party", "medium", "published", "Asset reference"))
         conn.commit()
     assert intelligence.get_prospect(prospect["id"])["contact_candidates"] == []
+
+
+def test_pitch_includes_source_backed_reach_proof(tmp_path: Path):
+    """Pitches should use verified reach proof instead of vague audience claims."""
+    service = PartnerIntelligence(
+        GuestDatabase(tmp_path / "reach-proof.db"),
+        reach_proof_factory=lambda: {
+            "lifetime_downloads_plays_views": 1_953_569,
+            "listening_watch_hours": 12_233.1,
+            "countries_reached": 89,
+            "platforms_available": 35,
+            "released_episodes": 458,
+            "source_note": "Source-backed lifetime figures.",
+        },
+    )
+    prospect = _prospect(service)
+    _add_two_sources(service, prospect["id"])
+    service.add_contact_research(
+        prospect["id"],
+        {
+            "contact_name": "Ava",
+            "source_url": "https://hope.example/ava",
+            "source_title": "Ava profile",
+            "fact_text": "Ava leads partnerships and community programmes at Hope Press.",
+        },
+        actor="tester",
+    )
+
+    drafted = service.draft_pitch(prospect["id"], actor="tester")
+    body = drafted["drafts"][0]["body"]
+
+    assert "1,953,569 lifetime downloads, plays and views" in body
+    assert "12,233 listening and watch hours" in body
+    assert "listeners in 89 countries" in body
+    assert "35 confirmed listening and watching destinations" in body
+    assert "458 released episodes" in body
+    assert "source-backed summary" in body
+
+
+def test_partner_prospect_suggests_relevant_decision_maker_roles(tmp_path: Path):
+    """The recipient step should suggest realistic roles instead of starting blank."""
+    service = PartnerIntelligence(GuestDatabase(tmp_path / "roles.db"))
+    prospect = service.create_prospect(
+        {
+            "organisation_name": "Community Hope Network",
+            "website": "https://communityhope.example",
+            "partner_type": "faith_community",
+        },
+        actor="tester",
+    )
+
+    roles = service.get_prospect(prospect["id"])["suggested_roles"]
+
+    assert "Programme Director" in roles
+    assert "Partnerships Manager" in roles

@@ -358,31 +358,68 @@ function renderEpisodePerformance(episodes, platformItems) {
       consumption_depth_pct:item.metrics?.web_player_play_starts ? Number(item.metrics?.web_player_completions || 0) * 100 / Number(item.metrics.web_player_play_starts) : null,
     },
     providers:[item.provider],period_end:item.period_end,freshness:item.freshness || "unknown",
+    measurement_status:"measured",release_date:"",category:"",
   }));
-  const rows = [...episodes, ...platformRows].sort((left, right) => Number(right.activity || 0) - Number(left.activity || 0));
+  const isMeasured = (item) => item.measurement_status !== "not_measured" && item.activity != null;
+  const rows = [...episodes, ...platformRows].sort((left, right) => {
+    const leftMeasured = isMeasured(left);
+    const rightMeasured = isMeasured(right);
+    if (leftMeasured !== rightMeasured) return leftMeasured ? -1 : 1;
+    if (leftMeasured) return Number(right.activity || 0) - Number(left.activity || 0);
+    return String(right.release_date || "").localeCompare(String(left.release_date || ""));
+  });
   if (!rows.length) { target.innerHTML = empty("Connected sources have not returned episode-level performance yet."); return; }
   const titleCounts = new Map();
   rows.forEach((item) => {
     const key = String(item.title || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     titleCounts.set(key, (titleCounts.get(key) || 0) + 1);
   });
-  target.innerHTML = `<div class="episode-table-wrap"><table class="episode-table"><thead><tr><th>Episode</th><th>Activity</th><th>Depth</th><th>Coverage</th></tr></thead><tbody>${rows.slice(0, 12).map((item) => {
+  const releaseLabel = (value) => String(value || "").slice(0, 10) || "Not recorded";
+  const rowMarkup = (item) => {
     const metrics = item.metrics || {};
-    const depth = metrics.consumption_depth_pct != null ? `${percentage(metrics.consumption_depth_pct)}% consumed` : metrics.average_view_duration_seconds != null ? duration(metrics.average_view_duration_seconds) : "Not provided";
+    const measured = isMeasured(item);
+    const depth = !measured ? "Not provided" : metrics.consumption_depth_pct != null ? `${percentage(metrics.consumption_depth_pct)}% consumed` : metrics.average_view_duration_seconds != null ? duration(metrics.average_view_duration_seconds) : "Not provided";
     const providerText = (item.providers || []).map(providerLabel).join(", ");
     const titleKey = String(item.title || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-    const coverage = [providerText];
-    if (titleCounts.get(titleKey) > 1) {
-      if (item.episode_id != null) {
-        coverage.push(`Episode record ${item.episode_id}`);
-      } else {
-        if (item.period_start) coverage.push(`period starts ${item.period_start}`);
-        if (item.platform_content_id) coverage.push(item.platform_content_id);
+    const coverage = [];
+    if (measured) {
+      coverage.push(providerText || "Measured source");
+      if (titleCounts.get(titleKey) > 1) {
+        if (item.episode_id != null) {
+          coverage.push(`Episode record ${item.episode_id}`);
+        } else {
+          if (item.period_start) coverage.push(`period starts ${item.period_start}`);
+          if (item.platform_content_id) coverage.push(item.platform_content_id);
+        }
       }
+    } else {
+      coverage.push("No episode-level provider rows");
     }
     const identity = coverage.filter(Boolean).join(" · ");
-    return `<tr><td><strong>${escapeHtml(item.title)}</strong><small>Lifetime through ${escapeHtml(item.period_end || "unknown")}</small></td><td><strong>${number(item.activity)}</strong><small>measured lifetime downloads, plays or views</small></td><td>${escapeHtml(depth)}</td><td><span class="freshness ${escapeHtml(item.freshness || "unknown")}">${escapeHtml(freshnessLabel(item.freshness))}</span><small>${escapeHtml(identity)}</small></td></tr>`;
-  }).join("")}</tbody></table></div>`;
+    const activity = measured
+      ? `<strong>${number(item.activity)}</strong><small>measured lifetime downloads, plays or views</small>`
+      : `<strong>Not measured</strong><small>No provider rows linked yet</small>`;
+    const freshness = measured
+      ? `<span class="freshness ${escapeHtml(item.freshness || "unknown")}">${escapeHtml(freshnessLabel(item.freshness))}</span>`
+      : `<span class="freshness unknown">Awaiting data</span>`;
+    const context = measured
+      ? `${item.category || "Category not set"} · lifetime through ${item.period_end || "unknown"}`
+      : `${item.category || "Category not set"} · released ${releaseLabel(item.release_date)}`;
+    return `<tr><td><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(context)}</small></td><td>${escapeHtml(releaseLabel(item.release_date))}</td><td>${activity}</td><td>${escapeHtml(depth)}</td><td>${freshness}<small>${escapeHtml(identity)}</small></td></tr>`;
+  };
+  const measuredCount = rows.filter(isMeasured).length;
+  const awaitingCount = rows.length - measuredCount;
+  const summary = `${rows.length} episode${rows.length === 1 ? "" : "s"} · ${measuredCount} with measured lifetime activity${awaitingCount ? ` · ${awaitingCount} awaiting episode-level data` : ""}`;
+  target.innerHTML = `<div class="episode-table-tools"><p class="episode-table-summary">${escapeHtml(summary)}</p><label class="toolbar-field episode-search-field"><span>Find episode</span><input type="search" data-episode-search placeholder="Search title, category, or release year" /></label></div><div class="episode-table-scroll"><table class="episode-table"><thead><tr><th>Episode</th><th>Released</th><th>Activity</th><th>Depth</th><th>Coverage</th></tr></thead><tbody>${rows.map(rowMarkup).join("")}</tbody></table></div><p class="field-hint">Every released episode is listed. “Not measured” means no provider has returned episode-level rows yet; it is not shown as zero.</p>`;
+  const search = target.querySelector?.("[data-episode-search]");
+  if (search) {
+    search.addEventListener("input", () => {
+      const query = search.value.trim().toLowerCase();
+      const filtered = rows.filter((item) => !query || `${item.title || ""} ${item.category || ""} ${item.release_date || ""}`.toLowerCase().includes(query));
+      const body = target.querySelector("tbody");
+      if (body) body.innerHTML = filtered.length ? filtered.map(rowMarkup).join("") : `<tr><td colspan="5">No episodes match this search.</td></tr>`;
+    });
+  }
 }
 
 function renderPodcastAdvisory(advisory) {

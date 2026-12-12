@@ -42,6 +42,15 @@ ALLOWED_PARTNER_TYPES = {
 }
 BLOCKED_TERMS = {"casino", "gambling", "betting", "payday loan", "adult", "crypto scam"}
 OUTCOMES = {"handed_off", "contacted", "replied", "meeting", "booked", "declined", "opted_out"}
+PARTNER_RECIPIENT_ROLES: dict[str, tuple[str, ...]] = {
+    "author_publisher": ("Partnerships Director", "Marketing Director", "Publicity Manager", "Brand Partnerships Lead"),
+    "wellbeing": ("Partnerships Lead", "Head of Community", "Programme Director", "Marketing Manager"),
+    "faith_community": ("Programme Director", "Community Engagement Lead", "Partnerships Manager", "Communications Director"),
+    "leadership": ("Head of Partnerships", "Programme Director", "Community Lead", "Marketing Director"),
+    "education_tool": ("Partnerships Lead", "Head of Growth", "Community Manager", "Education Partnerships Manager"),
+    "charity": ("Partnerships Manager", "Development Director", "Corporate Partnerships Lead", "Communications Lead"),
+    "other": ("Partnerships Lead", "Marketing Director", "Community Manager"),
+}
 
 
 def _text(value: Any) -> str:
@@ -65,11 +74,23 @@ class PartnerIntelligence:
 
     def __init__(self, database: GuestDatabase, ai_factory: Optional[Callable[[], Any]] = None,
                  apollo_factory: Optional[Callable[[], Any]] = None,
-                 public_source_factory: Optional[Callable[[], PublicSourceClient]] = None):
+                 public_source_factory: Optional[Callable[[], PublicSourceClient]] = None,
+                 reach_proof_factory: Optional[Callable[[], Dict[str, Any]]] = None):
         self.database = database
         self.ai_factory = ai_factory
         self.apollo_factory = apollo_factory
         self.public_source_factory = public_source_factory or PublicSourceClient
+        self.reach_proof_factory = reach_proof_factory
+
+    def reach_proof(self) -> Dict[str, Any]:
+        """Return a sponsor-safe, source-backed audience snapshot when available."""
+        if not self.reach_proof_factory:
+            return {}
+        try:
+            proof = self.reach_proof_factory() or {}
+        except Exception:
+            return {}
+        return proof if isinstance(proof, dict) else {}
 
     @staticmethod
     def _score(evidence: List[Dict[str, Any]], partner_type: str, website: str, contact_email: str) -> Dict[str, int]:
@@ -167,6 +188,12 @@ class PartnerIntelligence:
                 "needs_contact_research": bool(_text(prospect.get("contact_name"))) and not prospect["contact_research"],
                 "pitch_ready": len(domains) >= 2 and bool(prospect["contact_research"] or not _text(prospect.get("contact_name"))),
             }
+            prospect["suggested_roles"] = list(
+                PARTNER_RECIPIENT_ROLES.get(
+                    _text(prospect.get("partner_type")).lower(),
+                    PARTNER_RECIPIENT_ROLES["other"],
+                )
+            )
             return prospect
 
     def enrich_from_free_sources(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
@@ -425,6 +452,7 @@ class PartnerIntelligence:
                           "evidence_type": item.get("evidence_type")} for item in prospect["evidence"]],
             "recipient_research": [{"fact": item["fact_text"], "source": item["source_url"]} for item in prospect["contact_research"]],
             "recent_mirror_talk_episodes": (episode_context or [])[:8],
+            "reach_proof": self.reach_proof(),
             "aggregate_outreach_outcomes": outcome_history,
             "recent_editorial_feedback": review_feedback,
             "pitch_preferences": pitch_preferences or {},
@@ -573,6 +601,28 @@ class PartnerIntelligence:
         factual_hook = _text(evidence[0]["fact_text"]).rstrip(".")
         recipient_hook = _text(contact_research[0]["fact_text"]).rstrip(".") if contact_research else ""
         themes = "faith, resilience, purpose, relationships, healing, and personal growth"
+        reach = self.reach_proof()
+        proof_line = ""
+        lifetime = reach.get("lifetime_downloads_plays_views")
+        if lifetime:
+            proof_parts = [f"{int(lifetime):,} lifetime downloads, plays and views"]
+            hours = reach.get("listening_watch_hours")
+            countries = reach.get("countries_reached")
+            platforms = reach.get("platforms_available")
+            episodes = reach.get("released_episodes")
+            if hours:
+                proof_parts.append(f"{float(hours):,.0f} listening and watch hours")
+            if countries:
+                proof_parts.append(f"listeners in {int(countries)} countries")
+            if platforms:
+                proof_parts.append(f"{int(platforms)} confirmed listening and watching destinations")
+            if episodes:
+                proof_parts.append(f"{int(episodes)} released episodes")
+            proof_line = (
+                "For context, Mirror Talk's connected sources currently report "
+                + ", ".join(proof_parts)
+                + ". I am happy to share the source-backed summary rather than make unsupported claims."
+            )
         subject = f"A thoughtful Mirror Talk conversation on {prospect['organisation_name']}’s work"
         body = (
             f"Hello {contact_name or 'there'},\n\n"
@@ -580,6 +630,7 @@ class PartnerIntelligence:
         ) + (f"I also saw that {recipient_hook}.\n\n" if recipient_hook else "") + (
             f"Mirror Talk: Soulful Conversations creates thoughtful conversations around {themes}. "
             "We believe there may be an audience-first conversation here that gives listeners practical clarity while allowing your work to be understood in depth.\n\n"
+        ) + (f"{proof_line}\n\n" if proof_line else "") + (
             "Would you be open to exploring a 30–45 minute conversation focused on the human problem your work addresses, what is timely now, and the insight you most want people to carry forward?\n\n"
             "Warmly,\nTobi\nMirror Talk: Soulful Conversations"
         )
@@ -611,6 +662,7 @@ class PartnerIntelligence:
                 + (f"I also saw that {recipient_hook}.\n\n" if recipient_hook else "")
                 + f"I have {template['name'].lower()} in mind: {template['objective']} "
                   f"The value, if the fit is genuine, would be {template['value'][0].lower() + template['value'][1:]}\n\n"
+                + (f"{proof_line}\n\n" if proof_line else "")
                 + f"{fallback_asks[index]}\n\nWarmly,\nTobi\nMirror Talk: Soulful Conversations"
             )
             variants.append((fallback_subjects[index], variant_body, title, rationale))

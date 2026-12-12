@@ -85,6 +85,23 @@ class PodcastInsights:
                     "SELECT id, published_title, working_title, episode_title FROM episodes"
                 ).fetchall()
             }
+            released_episodes = [
+                {
+                    "episode_id": int(row["id"]),
+                    "title": next((
+                        str(row[key]).strip() for key in ("published_title", "working_title", "episode_title")
+                        if row[key] and str(row[key]).strip()
+                    ), f"Episode {row['id']}"),
+                    "release_date": row["release_date"] or "",
+                    "category": row["category"] or "",
+                }
+                for row in conn.execute(
+                    """SELECT id, published_title, working_title, episode_title, release_date, category
+                       FROM episodes
+                       WHERE LOWER(COALESCE(release_status, '')) = 'released'
+                       ORDER BY release_date DESC, id DESC"""
+                ).fetchall()
+            ]
 
         # Public ratings measure sentiment, not reach; keeping them out of the reach rows
         # prevents a daily public snapshot from masking a stale private provider export.
@@ -256,7 +273,7 @@ class PodcastInsights:
             )
         listening_apps.sort(key=lambda item: -float(item["value"]))
         top_videos = self._top_platform_content(rows)
-        episode_performance = self._episode_performance(rows, episode_titles)
+        episode_performance = self._episode_performance(rows, episode_titles, released_episodes)
         trend = []
         trend_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in spotify_rows:
@@ -469,14 +486,17 @@ class PodcastInsights:
 
     @classmethod
     def _episode_performance(
-        cls, rows: list[dict[str, Any]], episode_titles: dict[int, str]
+        cls,
+        rows: list[dict[str, Any]],
+        episode_titles: dict[int, str],
+        released_episodes: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Return compact, source-backed episode comparisons without inventing missing metrics."""
+        """Return every released episode with source-backed lifetime activity where available."""
         grouped: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
             if row.get("episode_id") is not None and row["metric_name"] in DISPLAY_METRICS:
                 grouped.setdefault(int(row["episode_id"]), []).append(row)
-        result = []
+        measured: list[dict[str, Any]] = []
         for episode_id, episode_rows in grouped.items():
             latest_by_provider_metric: dict[tuple[str, str], dict[str, Any]] = {}
             for row in episode_rows:
@@ -497,7 +517,7 @@ class PodcastInsights:
                 audio_activity = sum(metrics.get(metric, 0) for metric in ("downloads", "plays", "streams"))
             video_activity = metrics.get("video_lifetime_views", metrics.get("video_views", 0))
             activity = audio_activity + video_activity + metrics.get("web_player_play_starts", 0)
-            result.append({
+            measured.append({
                 "episode_id": episode_id,
                 "title": episode_titles.get(episode_id, f"Episode {episode_id}"),
                 "activity": activity,
@@ -506,8 +526,46 @@ class PodcastInsights:
                 "period_start": min(row["period_start"] for row in selected),
                 "period_end": max(row["period_end"] for row in selected),
                 "freshness": cls._freshness(max(row["period_end"] for row in selected)),
+                "release_date": "",
+                "category": "",
+                "measurement_status": "measured",
             })
-        return sorted(result, key=lambda item: (-item["activity"], item["title"]))[:20]
+
+        result_by_id = {item["episode_id"]: item for item in measured}
+        for released in released_episodes or []:
+            episode_id = int(released.get("episode_id") or 0)
+            if not episode_id:
+                continue
+            existing = result_by_id.get(episode_id)
+            if existing:
+                existing["release_date"] = released.get("release_date") or ""
+                existing["category"] = released.get("category") or ""
+                continue
+            result_by_id[episode_id] = {
+                "episode_id": episode_id,
+                "title": released.get("title") or episode_titles.get(episode_id, f"Episode {episode_id}"),
+                "activity": None,
+                "metrics": {},
+                "providers": [],
+                "period_start": None,
+                "period_end": None,
+                "freshness": "unknown",
+                "release_date": released.get("release_date") or "",
+                "category": released.get("category") or "",
+                "measurement_status": "not_measured",
+            }
+
+        measured_items = [
+            item for item in result_by_id.values() if item.get("measurement_status") == "measured"
+        ]
+        unmeasured_items = [
+            item for item in result_by_id.values() if item.get("measurement_status") != "measured"
+        ]
+        measured_items.sort(key=lambda item: (-float(item.get("activity") or 0), item["title"]))
+        unmeasured_items.sort(
+            key=lambda item: (item.get("release_date") or "", item["title"]), reverse=True
+        )
+        return measured_items + unmeasured_items
 
     @staticmethod
     def _measurement_coverage(
