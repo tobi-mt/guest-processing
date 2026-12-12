@@ -1277,3 +1277,35 @@ def test_ambiguous_release_date_links_by_guest_name_in_provider_title():
     assert linked["activity"] == 77
     other = next(item for item in performance if item["episode_id"] == 323)
     assert other["measurement_status"] == "not_measured"
+
+
+def test_unlinked_provider_rows_link_by_exact_title_even_with_show_period_start():
+    rows = [
+        {
+            "episode_id": None,
+            "provider": "spotify",
+            "metric_name": "plays_downloads",
+            "metric_value": 4321,
+            "period_start": "2020-06-12",
+            "period_end": "2026-12-12",
+            "imported_at": "2026-12-12 20:00:00",
+            "platform_content_id": "title:a source backed episode",
+            "platform_content_title": "A Source-backed Episode",
+            "source_class": "host_cross_platform_aggregate",
+        }
+    ]
+    released = [
+        {
+            "episode_id": 42,
+            "release_date": "2025-05-31",
+            "title": "A Source-backed Episode",
+            "category": "",
+            "guest_name": "Guest Name",
+        }
+    ]
+
+    performance = PodcastInsights._episode_performance(rows, {42: "A Source-backed Episode"}, released)
+
+    episode = next(item for item in performance if item["episode_id"] == 42)
+    assert episode["measurement_status"] == "measured"
+    assert episode["activity"] == 4321

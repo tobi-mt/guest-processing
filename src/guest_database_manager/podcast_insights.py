@@ -567,6 +567,7 @@ class PodcastInsights:
         """Return every released episode with source-backed lifetime activity where available."""
         release_dates: dict[str, set[int]] = {}
         release_guests: dict[int, str] = {}
+        release_titles: dict[str, set[int]] = {}
         for episode in released_episodes or []:
             release_key = str(episode.get("release_date") or "")[:10]
             if release_key:
@@ -576,6 +577,11 @@ class PodcastInsights:
             ).strip()
             if guest_key:
                 release_guests[int(episode["episode_id"])] = guest_key
+            title_key = re.sub(
+                r"[^a-z0-9 ]+", " ", str(episode.get("title") or "").casefold()
+            ).strip()
+            if title_key:
+                release_titles.setdefault(title_key, set()).add(int(episode["episode_id"]))
         grouped: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
             episode_id = row.get("episode_id")
@@ -584,23 +590,27 @@ class PodcastInsights:
                 and str(row.get("platform_content_id") or "").startswith("title:")
                 and row["metric_name"] in DISPLAY_METRICS
             ):
-                # Older provider imports stored episode-level rows by title only. When the
-                # provider's period start is the release date and exactly one episode was
-                # released that day, link it at read time instead of leaving reach unmeasured.
-                candidates = release_dates.get(str(row.get("period_start") or "")[:10])
-                if candidates and len(candidates) == 1:
-                    episode_id = next(iter(candidates))
-                elif candidates:
-                    title_key = re.sub(
-                        r"[^a-z0-9 ]+", " ",
-                        str(row.get("platform_content_title") or "").casefold(),
-                    ).strip()
-                    matched = [
-                        candidate for candidate in candidates
-                        if release_guests.get(candidate) and release_guests[candidate] in title_key
-                    ]
-                    if len(matched) == 1:
-                        episode_id = matched[0]
+                # Older provider imports stored episode-level rows by title only and some
+                # were imported before the episode record existed. Link by exact title first,
+                # then by the release date and guest name.
+                title_key = re.sub(
+                    r"[^a-z0-9 ]+", " ",
+                    str(row.get("platform_content_title") or "").casefold(),
+                ).strip()
+                title_matches = sorted(release_titles.get(title_key, []))
+                if len(title_matches) == 1:
+                    episode_id = title_matches[0]
+                if episode_id is None:
+                    candidates = release_dates.get(str(row.get("period_start") or "")[:10])
+                    if candidates and len(candidates) == 1:
+                        episode_id = next(iter(candidates))
+                    elif candidates:
+                        matched = [
+                            candidate for candidate in candidates
+                            if release_guests.get(candidate) and release_guests[candidate] in title_key
+                        ]
+                        if len(matched) == 1:
+                            episode_id = matched[0]
             if episode_id is not None and row["metric_name"] in DISPLAY_METRICS:
                 grouped.setdefault(int(episode_id), []).append(row)
         measured: list[dict[str, Any]] = []
