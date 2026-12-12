@@ -12,8 +12,10 @@ from html import escape as html_escape
 from io import BytesIO
 import os
 from pathlib import Path
+import sqlite3
 from statistics import median
 import textwrap
+import time
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -26,6 +28,18 @@ from guest_database_manager.podcast_insights import PodcastInsights
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _retry_locked(operation: Callable[[], Any], *, attempts: int = 4) -> Any:
+    """Retry a short SQLite write when another worker briefly holds the write lock."""
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == attempts - 1:
+                raise
+            time.sleep(0.4 * (attempt + 1))
+    return None
 
 
 def _tracked_link(url: str, *, platform: str, episode_id: int) -> str:
@@ -364,21 +378,23 @@ class ContentAmplification:
         provider_post_id: str = "",
         provider_permalink: str = "",
     ) -> None:
-        with connect_database(self.db_path) as conn:
-            conn.execute(
-                """UPDATE amplification_posts
-                   SET status = 'sent', sent_at = CURRENT_TIMESTAMP, last_error = '',
-                       provider = ?, provider_status = ?, provider_post_id = ?, provider_permalink = ?
-                   WHERE id = ?""",
-                (
-                    _text(provider)[:80],
-                    _text(provider_status)[:40],
-                    _text(provider_post_id)[:200],
-                    _text(provider_permalink)[:1000],
-                    int(post_id),
-                ),
-            )
-            conn.commit()
+        def write() -> None:
+            with connect_database(self.db_path) as conn:
+                conn.execute(
+                    """UPDATE amplification_posts
+                       SET status = 'sent', sent_at = CURRENT_TIMESTAMP, last_error = '',
+                           provider = ?, provider_status = ?, provider_post_id = ?, provider_permalink = ?
+                       WHERE id = ?""",
+                    (
+                        _text(provider)[:80],
+                        _text(provider_status)[:40],
+                        _text(provider_post_id)[:200],
+                        _text(provider_permalink)[:1000],
+                        int(post_id),
+                    ),
+                )
+                conn.commit()
+        _retry_locked(write)
 
     def mark_post_failed(
         self,
@@ -390,21 +406,23 @@ class ContentAmplification:
         terminal: bool,
         provider_status: str = "",
     ) -> None:
-        with connect_database(self.db_path) as conn:
-            conn.execute(
-                """UPDATE amplification_posts
-                   SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ?, provider_status = ?
-                   WHERE id = ?""",
-                (
-                    "failed" if terminal else "queued",
-                    int(attempts),
-                    _text(error)[:500],
-                    next_attempt_at,
-                    _text(provider_status)[:40],
-                    int(post_id),
-                ),
-            )
-            conn.commit()
+        def write() -> None:
+            with connect_database(self.db_path) as conn:
+                conn.execute(
+                    """UPDATE amplification_posts
+                       SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ?, provider_status = ?
+                       WHERE id = ?""",
+                    (
+                        "failed" if terminal else "queued",
+                        int(attempts),
+                        _text(error)[:500],
+                        next_attempt_at,
+                        _text(provider_status)[:40],
+                        int(post_id),
+                    ),
+                )
+                conn.commit()
+        _retry_locked(write)
 
     def recent_posts_for_reconciliation(self, *, limit: int = 10) -> list[Dict[str, Any]]:
         """Return accepted posts whose provider outcome still needs confirmation."""
@@ -429,28 +447,31 @@ class ContentAmplification:
     ) -> None:
         """Reconcile a locally accepted post with the provider's final outcome."""
         status = _text(provider_status).upper()
-        with connect_database(self.db_path) as conn:
-            if status == "ERROR":
-                conn.execute(
-                    """UPDATE amplification_posts
-                       SET status = 'failed', provider_status = 'ERROR', last_error = ?, provider_permalink = ''
-                       WHERE id = ?""",
-                    (_text(error)[:500], int(post_id)),
-                )
-            elif status == "POSTED":
-                conn.execute(
-                    """UPDATE amplification_posts
-                       SET status = 'sent', provider_status = 'POSTED', provider_post_id = ?,
-                           provider_permalink = ?, last_error = ''
-                       WHERE id = ?""",
-                    (_text(provider_post_id)[:200], _text(provider_permalink)[:1000], int(post_id)),
-                )
-            else:
-                conn.execute(
-                    "UPDATE amplification_posts SET provider_status = ? WHERE id = ?",
-                    (status[:40], int(post_id)),
-                )
-            conn.commit()
+
+        def write() -> None:
+            with connect_database(self.db_path) as conn:
+                if status == "ERROR":
+                    conn.execute(
+                        """UPDATE amplification_posts
+                           SET status = 'failed', provider_status = 'ERROR', last_error = ?, provider_permalink = ''
+                           WHERE id = ?""",
+                        (_text(error)[:500], int(post_id)),
+                    )
+                elif status == "POSTED":
+                    conn.execute(
+                        """UPDATE amplification_posts
+                           SET status = 'sent', provider_status = 'POSTED', provider_post_id = ?,
+                               provider_permalink = ?, last_error = ''
+                           WHERE id = ?""",
+                        (_text(provider_post_id)[:200], _text(provider_permalink)[:1000], int(post_id)),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE amplification_posts SET provider_status = ? WHERE id = ?",
+                        (status[:40], int(post_id)),
+                    )
+                conn.commit()
+        _retry_locked(write)
 
     def publish_status(self) -> Dict[str, Any]:
         """Return queue counts and recent publishing attempts for operators."""
