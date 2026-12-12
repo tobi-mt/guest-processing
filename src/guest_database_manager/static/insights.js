@@ -245,11 +245,13 @@ function renderWebPlayerIntelligence(intelligence = {}) {
 
 async function connectorRequest(path, options = {}) {
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 30000);
-  const headers = {Accept:"application/json", "Content-Type":"application/json", ...(options.headers || {})};
-  if (options.method && options.method !== "GET") headers["X-CSRF-Token"] = csrfToken();
+  const timeoutMs = Number(options.timeoutMs || 30000);
+  const {timeoutMs: _timeout, ...fetchOptions} = options;
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  const headers = {Accept:"application/json", "Content-Type":"application/json", ...(fetchOptions.headers || {})};
+  if (fetchOptions.method && fetchOptions.method !== "GET") headers["X-CSRF-Token"] = csrfToken();
   try {
-    const response = await fetch(path, {credentials:"same-origin", ...options, headers, signal:controller.signal});
+    const response = await fetch(path, {credentials:"same-origin", ...fetchOptions, headers, signal:controller.signal});
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || `The analytics connection request failed (${response.status}).`);
     return payload;
@@ -509,7 +511,7 @@ function render(payload) {
     button.disabled = true;
     button.textContent = "Updating…";
     try {
-      await connectorRequest("/api/podcast-reach/refresh", {method:"POST", body:"{}"});
+      await connectorRequest("/api/podcast-reach/refresh", {method:"POST", body:"{}", timeoutMs:120000});
       await load();
     } catch (error) {
       button.textContent = "Open setup to continue";
