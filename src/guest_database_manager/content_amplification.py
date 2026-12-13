@@ -947,10 +947,10 @@ class ContentAmplification:
         )
         facebook_parts = [hook, series_line or guest_line, body, f"Listen here: {link_facebook}"]
         facebook = "\n\n".join(part for part in facebook_parts if part) + f"\n\n{hashtags(3)}"
-        threads_parts = [hook, series_line or guest_line, f"Listen: {link_threads}"]
-        threads = "\n\n".join(part for part in threads_parts if part)
-        bluesky_suffix = f" Listen: {link_bluesky}"
-        bluesky_prefix = " ".join(f"{hook} {series_line or guest_line}".split())
+        threads_parts = [hook, series_line or guest_line, body[:160] if body else "", f"Listen: {link_threads}"]
+        threads = "\n\n".join(part for part in threads_parts if part) + f"\n\n{hashtags(2)}"
+        bluesky_suffix = f" Listen: {link_bluesky} #MirrorTalk"
+        bluesky_prefix = " ".join(f"{hook} {series_line or guest_line} {body[:70] if body else ''}".split())
         bluesky = (bluesky_prefix[: max(0, 300 - len(bluesky_suffix))].rstrip() + bluesky_suffix)[:300]
         x_suffix = f" Listen: {link_x}"
         x_thread = (hook[: max(0, 280 - len(x_suffix))].rstrip() + x_suffix)[:280]
