@@ -210,3 +210,31 @@ def test_backfill_schedules_matched_clips_that_have_no_posts(temp_db):
 
     assert first["scheduled"] == 1
     assert second["scheduled"] == 0
+
+
+def test_duplicate_days_are_cancelled_keeping_the_earliest(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+    ingest.ingest([_clip("GD - One.mp4", "hash-d-1")], actor="test", platforms=["bluesky"])
+
+    from guest_database_manager.db_connection import connect_database
+
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        row = conn.execute("SELECT id, clip_id, platform, text, scheduled_for, idempotency_key FROM social_clip_posts").fetchone()
+        conn.execute(
+            """INSERT INTO social_clip_posts (clip_id, platform, text, scheduled_for, status, idempotency_key)
+               VALUES (?, ?, ?, ?, 'scheduled', 'duplicate-day-test')""",
+            (row["clip_id"], row["platform"], row["text"], row["scheduled_for"]),
+        )
+        conn.commit()
+
+    cancelled = ingest.dedupe_days()
+
+    with connect_database(temp_db.db_path) as conn:
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM social_clip_posts WHERE status='scheduled'"
+        ).fetchone()[0]
+    assert cancelled == 1
+    assert remaining == 1

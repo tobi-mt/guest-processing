@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -58,6 +59,8 @@ BEST_TIME_PRIORS = {
 }
 
 CONFIDENCE_AUTO = 0.8
+# Serialise day assignment so two passes can never book the same day twice.
+_SCHEDULE_LOCK = threading.Lock()
 
 
 class SocialIngestError(ValueError):
@@ -281,8 +284,38 @@ class SocialIngest:
         ).fetchone()
         return dict(row) if row else None
 
+    def dedupe_days(self) -> int:
+        """Keep only the earliest post for each guest and day."""
+        cancelled = 0
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT p.id, c.guest_name, substr(p.scheduled_for, 1, 10) AS day
+                   FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE p.status = 'scheduled'
+                   ORDER BY p.scheduled_for, p.id"""
+            ).fetchall()
+            seen = set()
+            for row in rows:
+                key = (str(row["guest_name"]), str(row["day"]))
+                if key in seen:
+                    conn.execute(
+                        """UPDATE social_clip_posts
+                           SET status='cancelled',
+                               last_error='Duplicate day; an earlier clip already holds it.'
+                           WHERE id=?""",
+                        (int(row["id"]),),
+                    )
+                    cancelled += 1
+                else:
+                    seen.add(key)
+            conn.commit()
+        return cancelled
+
     def backfill(self, *, actor: str = "autopilot", limit: int = 20) -> Dict[str, Any]:
         """Schedule any matched clip in an active window that has no post yet."""
+        self.dedupe_days()
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -326,6 +359,16 @@ class SocialIngest:
 
     # -------------------------------------------------------------- scheduling
     def schedule_clip(
+        self,
+        clip_id: int,
+        *,
+        actor: str,
+        platforms: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        with _SCHEDULE_LOCK:
+            return self._schedule_clip_locked(clip_id, actor=actor, platforms=platforms)
+
+    def _schedule_clip_locked(
         self,
         clip_id: int,
         *,
