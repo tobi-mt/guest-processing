@@ -24,6 +24,7 @@ from pathlib import Path
 import requests
 
 DEFAULT_FOLDER = Path.home() / "Documents" / "PODCAST" / "Podcast Videos"
+CACHE_PATH = Path.home() / ".mirrortalk" / "social_watch_cache.json"
 BASE_URL = "https://guest-processing-production.up.railway.app"
 MAX_SECONDS = 90.0
 
@@ -106,6 +107,53 @@ def candidate_files(folder: Path, initials: set[str]) -> list[Path]:
     return selected
 
 
+def load_cache() -> dict:
+    try:
+        return json.loads(CACHE_PATH.read_text())
+    except Exception:
+        return {}
+
+
+def save_cache(cache: dict) -> None:
+    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CACHE_PATH.write_text(json.dumps(cache, indent=1))
+
+
+def cached_description(path: Path, cache: dict) -> tuple[dict | None, bool]:
+    """Return (description, already_sent) using size and mtime to avoid re-probing."""
+    key = str(path.resolve())
+    stat = path.stat()
+    entry = cache.get(key) or {}
+    unchanged = (
+        entry.get("size") == stat.st_size
+        and abs(float(entry.get("mtime") or 0) - stat.st_mtime) < 1
+        and entry.get("content_hash")
+    )
+    if unchanged:
+        return {
+            "filename": path.name,
+            "path": key,
+            "content_hash": entry["content_hash"],
+            "duration_seconds": entry.get("duration_seconds") or 0,
+            "width": entry.get("width") or 0,
+            "height": entry.get("height") or 0,
+            "size_bytes": stat.st_size,
+        }, bool(entry.get("sent"))
+    description = describe(path)
+    if not description:
+        return None, False
+    cache[key] = {
+        "size": stat.st_size,
+        "mtime": stat.st_mtime,
+        "content_hash": description["content_hash"],
+        "duration_seconds": description["duration_seconds"],
+        "width": description["width"],
+        "height": description["height"],
+        "sent": False,
+    }
+    return description, False
+
+
 def describe(path: Path) -> dict | None:
     meta = probe(path)
     if not meta:
@@ -139,16 +187,20 @@ def run_once(args: argparse.Namespace, session: requests.Session, csrf: str) -> 
     folder = Path(args.folder).expanduser()
     initials = {item.strip().upper() for item in (args.initials or "").split(",") if item.strip()}
     items = []
+    cache = load_cache()
+    pending_paths: list[str] = []
     for path in candidate_files(folder, initials):
         if args.dry_run:
             meta = probe(path)
             print(f"  would inspect {path.name}: {meta.get('duration_seconds')}s")
             continue
-        description = describe(path)
-        if description:
+        description, already_sent = cached_description(path, cache)
+        if description and not already_sent:
             items.append(description)
+            pending_paths.append(str(path.resolve()))
     if args.dry_run or not items:
-        return {"scanned": len(items), "dry_run": args.dry_run}
+        save_cache(cache)
+        return {"scanned": len(items), "dry_run": args.dry_run, "new": len(items)}
 
     response = session.post(
         BASE_URL + "/api/social/ingest",
@@ -161,6 +213,10 @@ def run_once(args: argparse.Namespace, session: requests.Session, csrf: str) -> 
         print(response.text[:500])
         return {"error": response.status_code}
     result = response.json()
+    for key in pending_paths:
+        if key in cache:
+            cache[key]["sent"] = True
+    save_cache(cache)
 
     staged = 0
     if not args.no_stage:
