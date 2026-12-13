@@ -94,3 +94,47 @@ def test_bundle_social_rejects_video_only_channels_without_video():
 
     with pytest.raises(BundleSocialError, match="requires a video"):
         client.create_post("tiktok", "Text only", reference_key="ref-4", title="Episode")
+
+
+def test_bundle_social_attaches_images_to_every_social_network(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    output = BytesIO()
+    Image.new("RGB", (20, 20), "#0d0b11").save(output, format="PNG")
+    payload = output.getvalue()
+    captured = []
+
+    class UploadResponse:
+        ok = True
+        status_code = 200
+
+        def json(self):
+            return {"id": "upload_1"}
+
+    class PostResponse:
+        ok = True
+        status_code = 201
+
+        def json(self):
+            return {"id": "post_1", "status": "SCHEDULED"}
+
+    monkeypatch.setattr(
+        "guest_database_manager.bundle_social.requests.post",
+        lambda *args, **kwargs: UploadResponse(),
+    )
+
+    def fake_request(method, url, **kwargs):
+        captured.append(kwargs.get("json") or {})
+        return PostResponse()
+
+    monkeypatch.setattr("guest_database_manager.bundle_social.requests.request", fake_request)
+    client = BundleSocialClient("key", "team_123")
+
+    for platform in ("linkedin", "facebook", "threads", "bluesky", "x", "instagram"):
+        client.create_post(platform, "Quality copy", reference_key=f"ref-{platform}", title="Episode", image_bytes=payload)
+
+    for body in captured:
+        network = body["socialAccountTypes"][0]
+        assert body["data"][network]["uploadIds"] == ["upload_1"]

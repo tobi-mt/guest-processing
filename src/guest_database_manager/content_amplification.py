@@ -12,6 +12,7 @@ from html import escape as html_escape
 from io import BytesIO
 import os
 from pathlib import Path
+import re
 import sqlite3
 from statistics import median
 import textwrap
@@ -19,7 +20,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.episode_planner import build_episode_copy_assist
@@ -118,7 +119,11 @@ class ContentAmplification:
 
     @staticmethod
     def episode_destination(record: Dict[str, Any]) -> str:
-        return _text(record.get("public_episode_url")) or _text(record.get("show_notes_url"))
+        return (
+            _text(record.get("public_episode_url"))
+            or _text(record.get("show_notes_url"))
+            or "https://mirrortalkpodcast.com/listen/"
+        )
 
     def record_click(
         self,
@@ -165,83 +170,371 @@ class ContentAmplification:
             "total_clicks": sum(int(row["clicks"]) for row in totals),
         }
 
-    def quote_card_png(self, episode_id: int) -> bytes:
-        """Build a 1080×1080 PNG quote card suitable for Instagram upload."""
+    CARD_SIZES = {
+        "instagram": (1080, 1350),
+        "facebook": (1200, 630),
+        "threads": (1080, 1080),
+        "linkedin": (1200, 627),
+        "bluesky": (1200, 675),
+        "x": (1200, 675),
+        "tiktok": (1080, 1350),
+        "youtube": (1280, 720),
+    }
+    FONT_DIR = Path(__file__).resolve().parent / "static" / "fonts"
+    SERIES_LABELS = {
+        "confessions series", "mirror talk", "mirror talk soulful conversations",
+    }
+    PALETTE = {
+        "ink": (13, 11, 17),
+        "ink_warm": (38, 18, 24),
+        "orange": (255, 100, 34),
+        "orange_soft": (255, 132, 82),
+        "peach": (255, 216, 199),
+        "cream": (255, 248, 239),
+        "muted": (201, 187, 176),
+        "gold": (233, 189, 101),
+    }
+
+    def quote_card_png(self, episode_id: int, platform: str = "instagram") -> bytes:
+        """Build an editorial, platform-sized episode card for social publishing."""
         record = self.episode_record(episode_id)
         if not record:
             raise ValueError("Episode not found.")
-        title = _text(record.get("published_title")) or _text(record.get("episode_title")) or "Mirror Talk"
-        guest = _text(record.get("guest_name")) or "A Soulful Conversation"
-        quote = _text(record.get("published_description")) or _text(record.get("topic")) or "A conversation worth carrying forward."
-        quote = " ".join(quote.split())[:220]
-        category = _text(record.get("category")) or "Mirror Talk"
-        image = Image.new("RGB", (1080, 1080), "#1a120d")
+        platform = _text(platform).lower() or "instagram"
+        size = self.CARD_SIZES.get(platform, self.CARD_SIZES["instagram"])
+        width, height = size
+
+        title = (
+            _text(record.get("published_title"))
+            or _text(record.get("working_title"))
+            or _text(record.get("episode_title"))
+            or "Mirror Talk"
+        )
+        guest_raw = _text(record.get("guest_name"))
+        guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
+        is_series = guest_key in self.SERIES_LABELS
+        guest = guest_raw if guest_raw and not is_series else ""
+        category = _text(record.get("category"))
+        description = _text(record.get("published_description")) or _text(record.get("topic"))
+        description = " ".join(description.split())
+        if description.casefold() == title.casefold():
+            description = ""
+        description = description[:240]
+        release_text = str(record.get("release_date") or "")[:10]
+        try:
+            release_day = datetime.fromisoformat(release_text).date()
+        except ValueError:
+            release_day = None
+        recent = bool(release_day and (datetime.now(timezone.utc).date() - release_day).days <= 21)
+        edition_label = "NEW EPISODE" if recent else "FROM THE ARCHIVE"
+
+        image = self._card_background(size)
         draw = ImageDraw.Draw(image)
-        draw.rectangle((72, 72, 1008, 1008), outline="#c43d00", width=3)
-        title_font = self._card_font(28)
-        guest_font = self._card_font(52, bold=True)
-        quote_font = self._card_font(48)
-        footer_font = self._card_font(26)
-        draw.text((112, 132), f"MIRROR TALK · {category.upper()[:60]}", fill="#c43d00", font=title_font)
-        draw.text((112, 220), guest[:80], fill="#f4eadf", font=guest_font)
-        y = 340
-        for line in textwrap.wrap(f"“{quote}”", width=30)[:8]:
-            draw.text((112, y), line, fill="#fff7ee", font=quote_font)
-            y += 64
-        draw.text((112, 900), title[:90], fill="#f4eadf", font=footer_font)
-        draw.text((112, 958), "SOULFUL CONVERSATIONS FOR CLARITY & GROWTH", fill="#c43a00", font=title_font)
+        if height > width:
+            decor = Image.new("RGBA", size, (0, 0, 0, 0))
+            decor_draw = ImageDraw.Draw(decor)
+            decor_draw.text(
+                (int(width * 0.58), int(height * 0.58)),
+                "\u201c", font=self._card_font(360, serif=True),
+                fill=(255, 100, 34, 34),
+            )
+            image = Image.alpha_composite(image, decor)
+            draw = ImageDraw.Draw(image)
+        margin = 82 if height > width else 68
+        logo_path = Path(__file__).resolve().parent / "static" / "mirror-talk-logo.png"
+        if logo_path.exists():
+            try:
+                logo = Image.open(logo_path).convert("RGBA")
+                logo_size = 92 if height > width else 78
+                logo = ImageOps.fit(logo, (logo_size, logo_size), method=Image.Resampling.LANCZOS)
+                mask = Image.new("L", (logo_size, logo_size), 0)
+                ImageDraw.Draw(mask).ellipse((0, 0, logo_size, logo_size), fill=255)
+                image.paste(logo, (margin, margin), mask)
+            except Exception:
+                pass
+        wordmark_font = self._card_font(30 if height > width else 26, weight="black")
+        sub_font = self._card_font(15)
+        draw.text((margin + 112, margin + 4), "MIRROR TALK", font=wordmark_font, fill=self.PALETTE["cream"])
+        draw.text(
+            (margin + 112, margin + 44), "SOULFUL CONVERSATIONS",
+            font=sub_font, fill=self.PALETTE["muted"],
+        )
+        if height > width:
+            pill_text = edition_label
+            pill_font = self._card_font(16, weight="bold")
+            pill_box = draw.textbbox((0, 0), pill_text, font=pill_font)
+            pill_w = pill_box[2] + 38
+            pill_x = width - margin - pill_w
+            draw.rounded_rectangle(
+                (pill_x, margin + 18, width - margin, margin + 68),
+                radius=25, outline=self.PALETTE["orange"], width=2,
+            )
+            draw.text((pill_x + 19, margin + 33), pill_text, font=pill_font, fill=self.PALETTE["peach"])
+            content_top = int(height * 0.25)
+            content_width = width - 2 * margin
+        else:
+            content_top = int(height * 0.30)
+            content_width = int(width * 0.55) - margin
+        label = category.upper() if category else (guest_raw.upper() if is_series else "NEW CONVERSATION")
+        eyebrow = label if height > width else f"{edition_label} · {label}"
+        eyebrow_font = self._card_font(20, weight="bold")
+        draw.text((margin, content_top), eyebrow[:52], font=eyebrow_font, fill=self.PALETTE["orange"])
+
+        headline_size = 78 if height > width else 58
+        while headline_size > 46:
+            headline_font = self._card_font(headline_size, weight="bold", serif=True)
+            lines = self._wrap_text(draw, title, headline_font, content_width)[:4]
+            if len(lines) <= (3 if height > width else 3):
+                break
+            headline_size -= 6
+        headline_font = self._card_font(headline_size, weight="bold", serif=True)
+        lines = self._wrap_text(draw, title, headline_font, content_width)[:4]
+        y = content_top + 44
+        for line in lines:
+            draw.text((margin, y), line, font=headline_font, fill=self.PALETTE["cream"])
+            y += int(headline_size * 1.16)
+        y += 18
+        draw.line((margin, y, margin + 86, y), fill=self.PALETTE["gold"], width=3)
+        y += 30
+
+        guest_font = self._card_font(30 if height > width else 24, weight="bold")
+        guest_line = f"with {guest}" if guest else ("A Mirror Talk series" if is_series else "")
+        if guest_line:
+            draw.text((margin, y), guest_line, font=guest_font, fill=self.PALETTE["peach"])
+            y += int((30 if height > width else 24) * 1.55)
+
+        footer_y = height - (170 if height > width else 82)
+        if description:
+            desc_font = self._card_font(31 if height > width else 23, serif=True)
+            line_height = int((31 if height > width else 23) * 1.35)
+            max_lines = 3 if height > width else 2
+            space_lines = max(0, (footer_y - 38 - y) // max(1, line_height))
+            max_lines = min(max_lines, space_lines)
+            all_desc_lines = self._wrap_text(draw, description, desc_font, content_width)
+            desc_lines = all_desc_lines[:max_lines]
+            if len(all_desc_lines) > max_lines and desc_lines:
+                desc_lines[-1] = desc_lines[-1].rstrip(" ,.;") + "…"
+            for line in desc_lines:
+                draw.text((margin, y), line, font=desc_font, fill=self.PALETTE["muted"])
+                y += line_height
+
+        if height > width:
+            self._draw_waveform(draw, margin, footer_y - 46, 220, self.PALETTE["orange"])
+        cta_font = self._card_font(18, weight="bold")
+        site_font = self._card_font(28 if height > width else 22, weight="bold")
+        draw.text(
+            (margin, footer_y),
+            "LISTEN WHEREVER YOU GET YOUR PODCASTS",
+            font=cta_font, fill=self.PALETTE["orange"],
+        )
+        draw.text((margin, footer_y + 28), "mirrortalkpodcast.com", font=site_font, fill=self.PALETTE["cream"])
+
+        if height <= width:
+            panel_left = int(width * 0.61)
+            panel_top = 56
+            panel_bottom = height - 56
+            panel = Image.new("RGBA", image.size, (0, 0, 0, 0))
+            panel_draw = ImageDraw.Draw(panel)
+            panel_draw.rounded_rectangle(
+                (panel_left, panel_top, width - margin, panel_bottom),
+                radius=28, fill=(43, 22, 28, 235), outline=(255, 132, 82, 120), width=2,
+            )
+            image = Image.alpha_composite(image, panel)
+            draw = ImageDraw.Draw(image)
+            glyph_font = self._card_font(250, serif=True)
+            draw.text(
+                (panel_left + 42, panel_top - 10),
+                "\u201c", font=glyph_font, fill=self.PALETTE["orange"],
+            )
+            self._draw_waveform(
+                draw, panel_left + 46, panel_bottom - 96,
+                width - margin - panel_left - 92, self.PALETTE["gold"],
+            )
+            tagline_font = self._card_font(20, serif=True)
+            tagline_lines = self._wrap_text(
+                draw, "Soulful conversations for clarity & growth",
+                tagline_font, width - margin - panel_left - 88,
+            )
+            tagline_y = panel_top + int((panel_bottom - panel_top) * 0.44)
+            for line in tagline_lines[:2]:
+                draw.text(
+                    (panel_left + 44, tagline_y), line,
+                    font=tagline_font, fill=self.PALETTE["muted"],
+                )
+                tagline_y += 28
+            watermark_font = self._card_font(28, weight="black")
+            draw.text(
+                (panel_left + 44, panel_bottom - 58),
+                "MIRROR TALK", font=watermark_font, fill=self.PALETTE["peach"],
+            )
+
         output = BytesIO()
         image.save(output, format="PNG", optimize=True)
         return output.getvalue()
 
-    @staticmethod
-    def _card_font(size: int, *, bold: bool = False):
-        candidates = (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
-            else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold
-            else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    @classmethod
+    def _card_background(cls, size: tuple[int, int]) -> Image.Image:
+        width, height = size
+        image = Image.new("RGBA", size, cls.PALETTE["ink"])
+        draw = ImageDraw.Draw(image)
+        top = cls.PALETTE["ink"]
+        bottom = cls.PALETTE["ink_warm"]
+        for y in range(height):
+            ratio = y / max(1, height - 1)
+            color = tuple(int(top[i] + (bottom[i] - top[i]) * ratio) for i in range(3))
+            draw.line((0, y, width, y), fill=color)
+
+        glow = Image.new("RGBA", size, (0, 0, 0, 0))
+        glow_draw = ImageDraw.Draw(glow)
+        glow_draw.ellipse(
+            (int(-width * 0.25), int(height * 0.55), int(width * 1.15), int(height * 1.3)),
+            fill=(255, 100, 34, 48),
         )
-        for path in candidates:
-            try:
-                return ImageFont.truetype(path, size)
-            except OSError:
-                continue
+        glow = glow.filter(ImageFilter.GaussianBlur(120))
+        image = Image.alpha_composite(image, glow)
+
+        arcs = Image.new("RGBA", size, (0, 0, 0, 0))
+        arc_draw = ImageDraw.Draw(arcs)
+        for radius in range(width // 6, int(width * 1.1), width // 7):
+            arc_draw.arc(
+                (-radius, height - radius, radius, height + radius),
+                200, 340, fill=(255, 244, 232, 12), width=2,
+            )
+        image = Image.alpha_composite(image, arcs)
+        return image
+
+    @staticmethod
+    def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
+        words = text.split()
+        lines: list[str] = []
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            box = draw.textbbox((0, 0), candidate, font=font)
+            if box[2] <= max_width or not current:
+                current = candidate
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return lines
+
+    @classmethod
+    def _draw_waveform(cls, draw: ImageDraw.ImageDraw, x: int, y: int, width: int, color: tuple[int, int, int]) -> None:
+        bars = 26
+        gap = 5
+        bar_width = max(2, int((width - gap * (bars - 1)) / bars))
+        for index in range(bars):
+            amplitude = 10 + int(22 * abs((index % 7) - 3) / 3) + (6 if index % 3 == 0 else 0)
+            left = x + index * (bar_width + gap)
+            draw.rounded_rectangle(
+                (left, y - amplitude, left + bar_width, y + amplitude),
+                radius=bar_width // 2, fill=color,
+            )
+
+    @classmethod
+    def _card_font(cls, size: int, *, weight: str = "regular", serif: bool = False):
+        def load(name: str):
+            return ImageFont.truetype(str(cls.FONT_DIR / name), size)
+
         try:
-            return ImageFont.load_default(size=size)
-        except TypeError:
-            return ImageFont.load_default()
+            if serif:
+                font = load("LibreBaskerville.ttf")
+                try:
+                    font.set_variation_by_axes([700 if weight in {"bold", "black"} else 400])
+                except Exception:
+                    pass
+                return font
+            return load({
+                "regular": "Lato-Regular.ttf",
+                "bold": "Lato-Bold.ttf",
+                "black": "Lato-Black.ttf",
+                "italic": "Lato-Italic.ttf",
+            }.get(weight, "Lato-Regular.ttf"))
+        except OSError:
+            try:
+                return ImageFont.load_default(size=size)
+            except TypeError:
+                return ImageFont.load_default()
 
     def quote_card_svg(self, episode_id: int) -> str:
-        """Build a simple, on-brand quote card SVG from verified episode metadata."""
+        """Build an on-brand editorial quote card SVG from verified episode metadata."""
         record = self.episode_record(episode_id)
         if not record:
             raise ValueError("Episode not found.")
-        title = _text(record.get("published_title")) or _text(record.get("episode_title")) or "Mirror Talk"
-        guest = _text(record.get("guest_name")) or "A Soulful Conversation"
-        quote = _text(record.get("published_description")) or _text(record.get("topic")) or "A conversation worth carrying forward."
-        quote = " ".join(quote.split())[:220]
-        category = _text(record.get("category")) or "Mirror Talk"
-        title = html_escape(title[:120])
-        guest = html_escape(guest[:80])
-        quote = html_escape(quote)
-        category = html_escape(category[:60])
-        return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1080" viewBox="0 0 1080 1080" role="img" aria-label="Mirror Talk quote card for {title}">
+        title = (
+            _text(record.get("published_title"))
+            or _text(record.get("working_title"))
+            or _text(record.get("episode_title"))
+            or "Mirror Talk"
+        )
+        guest_raw = _text(record.get("guest_name"))
+        guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
+        is_series = guest_key in self.SERIES_LABELS
+        guest = "" if is_series else guest_raw
+        description = _text(record.get("published_description")) or _text(record.get("topic"))
+        description = " ".join(description.split())
+        if description.casefold() == title.casefold():
+            description = ""
+        category = _text(record.get("category"))
+        label = category.upper() if category else (guest_raw.upper() if is_series else "NEW CONVERSATION")
+        release_text = str(record.get("release_date") or "")[:10]
+        try:
+            release_day = datetime.fromisoformat(release_text).date()
+        except ValueError:
+            release_day = None
+        edition_label = (
+            "NEW EPISODE" if release_day and (datetime.now(timezone.utc).date() - release_day).days <= 21
+            else "FROM THE ARCHIVE"
+        )
+        title_lines = textwrap.wrap(title, width=22)[:4]
+        title_markup = "".join(
+            f'<tspan x="112" dy="{0 if index == 0 else 82}">{html_escape(line)}</tspan>'
+            for index, line in enumerate(title_lines)
+        )
+        guest_line = (
+            "A Mirror Talk series" if is_series
+            else (f"with {guest}" if guest else "")
+        )
+        desc_lines = textwrap.wrap(description, width=46)[:3] if description else []
+        desc_markup = "".join(
+            f'<tspan x="112" dy="{0 if index == 0 else 38}">{html_escape(line)}</tspan>'
+            for index, line in enumerate(desc_lines)
+        )
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1350" viewBox="0 0 1080 1350" role="img" aria-label="Mirror Talk episode card for {html_escape(title)}">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#1a120d"/>
-      <stop offset="1" stop-color="#3a1a0c"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#0d0b11"/>
+      <stop offset="1" stop-color="#2a1018"/>
     </linearGradient>
+    <radialGradient id="glow" cx="0.7" cy="0.85" r="0.8">
+      <stop offset="0" stop-color="#ff6422" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#ff6422" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect width="1080" height="1080" fill="url(#bg)"/>
-  <rect x="72" y="72" width="936" height="936" rx="42" fill="none" stroke="#c43d00" stroke-width="3"/>
-  <text x="112" y="170" fill="#c43d00" font-family="Georgia, serif" font-size="30" letter-spacing="6">MIRROR TALK · {category.upper()}</text>
-  <text x="112" y="300" fill="#f4eadf" font-family="Georgia, serif" font-size="54" font-weight="bold">{guest}</text>
-  <foreignObject x="112" y="360" width="856" height="430">
-    <div xmlns="http://www.w3.org/1999/xhtml" style="font-family:Georgia,serif;font-size:52px;line-height:1.18;color:#fff7ee;">“{quote}”</div>
-  </foreignObject>
-  <text x="112" y="900" fill="#f4eadf" font-family="Georgia, serif" font-size="36">{title}</text>
-  <text x="112" y="958" fill="#c43a00" font-family="Helvetica, Arial, sans-serif" font-size="26" letter-spacing="3">SOULFUL CONVERSATIONS FOR CLARITY &amp; GROWTH</text>
+  <rect width="1080" height="1350" fill="url(#bg)"/>
+  <rect width="1080" height="1350" fill="url(#glow)"/>
+  <text x="112" y="128" fill="#fff8ef" font-family="Helvetica, Arial, sans-serif" font-size="32" font-weight="800" letter-spacing="1">MIRROR TALK</text>
+  <text x="112" y="160" fill="#c9bbb0" font-family="Helvetica, Arial, sans-serif" font-size="16" letter-spacing="3">SOULFUL CONVERSATIONS</text>
+  <rect x="820" y="96" width="148" height="48" rx="24" fill="none" stroke="#ff6422" stroke-width="2"/>
+  <text x="894" y="126" text-anchor="middle" fill="#ffd8c7" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="1">{edition_label}</text>
+  <text x="112" y="330" fill="#ff6422" font-family="Helvetica, Arial, sans-serif" font-size="21" font-weight="700" letter-spacing="2">{html_escape(label[:54])}</text>
+  <text x="112" y="420" fill="#fff8ef" font-family="Georgia, serif" font-size="70" font-weight="700">{title_markup}</text>
+  <line x1="112" y1="760" x2="204" y2="760" stroke="#e9bd65" stroke-width="4"/>
+  <text x="112" y="820" fill="#ffd8c7" font-family="Helvetica, Arial, sans-serif" font-size="32" font-weight="700">{html_escape(guest_line)}</text>
+  <text x="112" y="880" fill="#c9bbb0" font-family="Georgia, serif" font-size="32">{desc_markup}</text>
+  <text x="640" y="1000" fill="#ff6422" fill-opacity="0.22" font-family="Georgia, serif" font-size="340">“</text>
+  <g fill="#ff6422">
+    <rect x="112" y="1120" width="5" height="34" rx="2"/><rect x="125" y="1106" width="5" height="62" rx="2"/>
+    <rect x="138" y="1112" width="5" height="50" rx="2"/><rect x="151" y="1094" width="5" height="86" rx="2"/>
+    <rect x="164" y="1118" width="5" height="38" rx="2"/><rect x="177" y="1102" width="5" height="70" rx="2"/>
+    <rect x="190" y="1116" width="5" height="42" rx="2"/><rect x="203" y="1098" width="5" height="78" rx="2"/>
+    <rect x="216" y="1124" width="5" height="26" rx="2"/><rect x="229" y="1108" width="5" height="58" rx="2"/>
+    <rect x="242" y="1114" width="5" height="46" rx="2"/><rect x="255" y="1096" width="5" height="82" rx="2"/>
+  </g>
+  <text x="112" y="1215" fill="#ff6422" font-family="Helvetica, Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="1">LISTEN WHEREVER YOU GET YOUR PODCASTS</text>
+  <text x="112" y="1258" fill="#fff8ef" font-family="Helvetica, Arial, sans-serif" font-size="30" font-weight="700">mirrortalkpodcast.com</text>
 </svg>"""
 
     @staticmethod
@@ -541,8 +834,13 @@ class ContentAmplification:
         medians = {category: median(values) for category, values in grouped.items() if values}
         return medians, median(all_values) if all_values else 0.0
 
-    @staticmethod
+    SERIES_GUEST_LABELS = {
+        "confessions series", "mirror talk", "mirror talk soulful conversations",
+    }
+
+    @classmethod
     def _drafts(
+        cls,
         episode: Dict[str, Any],
         copy_assist: Dict[str, Any],
         *,
@@ -553,72 +851,129 @@ class ContentAmplification:
         median_activity: float,
         links: Dict[str, str],
     ) -> Dict[str, str]:
-        summary = _text(copy_assist.get("summary")) or f"{guest_name or 'A guest'} joins Mirror Talk for a thoughtful conversation."
-        social = _text(copy_assist.get("social_caption")) or summary
-        newsletter = _text(copy_assist.get("newsletter_blurb")) or summary
-        quote = _text(copy_assist.get("quote_pull"))
-        category_line = f" on {category.lower()}" if category else ""
-        activity_line = (
-            f"Measured lifetime reach so far: {int(activity):,} downloads, plays or views."
-            if activity is not None else "Episode-level reach is still being measured."
+        guest_raw = _text(guest_name)
+        guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
+        is_series = guest_key in cls.SERIES_GUEST_LABELS
+        guest = "" if is_series else guest_raw
+        summary = " ".join(_text(copy_assist.get("summary")).split())
+        social = " ".join(_text(copy_assist.get("social_caption")).split())
+        quote = " ".join(_text(copy_assist.get("quote_pull")).split())
+        description = " ".join((_text(episode.get("published_description")) or _text(episode.get("topic"))).split())
+
+        def clean_sentence(value: str, limit: int = 220) -> str:
+            value = re.sub(r"^new on mirror talk:\s*", "", value, flags=re.I).strip()
+            value = re.sub(rf"^{re.escape(guest_raw)}\s+joins us\s+(to\s+)?", "", value, flags=re.I)
+            value = value.replace("Confessions Series joins us to ", "This Confessions Series episode explores ")
+            value = re.sub(r"\s+", " ", value).strip()
+            if len(value) > limit:
+                value = value[: limit - 1].rsplit(" ", 1)[0].rstrip(" ,.;") + "…"
+            return value
+
+        hook_source = quote or description or social or summary or title
+        hook = clean_sentence(hook_source, 150)
+        body = "" if is_series else clean_sentence(social or summary or description, 240)
+        if body.casefold() == hook.casefold():
+            body = ""
+        body = re.sub(rf"^{re.escape(title)}[.!:]?\s*", "", body, flags=re.I)
+        if body.casefold().startswith(title[:40].casefold()) and ". " in body:
+            body = body.split(". ", 1)[1]
+        body = re.sub(r"\bexplores explore\b", "explores", body)
+        body = re.sub(r"\s+", " ", body).strip()
+
+        category_label = _text(category)
+        category_tag = "#" + "".join(part for part in category_label.title() if part.isalnum()) if category_label else ""
+        base_tags = ["#MirrorTalk"]
+        if category_tag:
+            base_tags.append(category_tag)
+        base_tags.append("#SoulfulConversations")
+        if is_series:
+            series_tag = "#" + "".join(part for part in guest_raw.title() if part.isalnum())
+            if series_tag and series_tag not in base_tags:
+                base_tags.append(series_tag)
+        theme_tags = {
+            "healing": "#Healing", "spirituality": "#FaithAndGrowth", "relationships": "#Relationships",
+            "personal development": "#PersonalGrowth", "leadership": "#Leadership",
+            "entrepreneurship": "#Entrepreneurship", "health": "#Wellbeing",
+        }
+        if category_label.casefold() in theme_tags and theme_tags[category_label.casefold()] not in base_tags:
+            base_tags.append(theme_tags[category_label.casefold()])
+
+        def hashtags(limit: int) -> str:
+            return " ".join(base_tags[:limit])
+
+        series_line = f"A {guest_raw} episode of Mirror Talk." if is_series else (f"with {guest}" if guest else "")
+        guest_line = "" if is_series else (f"With {guest}." if guest else "")
+        episode_id = int(episode.get("id") or 0)
+
+        def short_link(platform: str) -> str:
+            tracked = links.get(platform) or ""
+            if episode_id and "/r/amplify?" in tracked:
+                return tracked.split("/r/amplify?", 1)[0].rstrip("/") + f"/l/{episode_id}/{platform}"
+            return tracked or "https://mirrortalkpodcast.com"
+
+        link_linkedin = short_link("linkedin")
+        link_facebook = short_link("facebook")
+        link_threads = short_link("threads")
+        link_bluesky = short_link("bluesky")
+        link_x = short_link("x")
+        link_youtube = short_link("youtube")
+
+        instagram_parts = [f"“{hook}”" if hook and not hook.startswith("“") else hook]
+        identity_line = series_line if is_series else guest_line
+        if identity_line:
+            instagram_parts.append(identity_line)
+        if body:
+            instagram_parts.append(body)
+        instagram_parts.append("🎧 Listen to the full conversation — link in bio.")
+        instagram = "\n\n".join(part for part in instagram_parts if part) + f"\n\n{hashtags(4)}"
+
+        tiktok_parts = [hook, guest_line or series_line, "Full conversation — link in bio."]
+        tiktok = "\n\n".join(part for part in tiktok_parts if part) + f"\n\n{hashtags(3)}"
+
+        identity_line = series_line if is_series else guest_line
+        linkedin_body = body or (
+            f"A grounded conversation about {category_label.lower() if category_label else 'the human questions behind the work'}."
         )
-        median_line = (
-            f"Category median: {int(median_activity):,}." if median_activity else ""
-        )
-        hashtags = "#MirrorTalk #SoulfulConversations #Podcast"
-        if category:
-            hashtags += " #" + "".join(part for part in category.title() if part.isalnum())
         linkedin = (
-            f"{summary}\n\n"
-            f"Why this conversation matters now: it gives listeners a grounded way to think about "
-            f"{category.lower() if category else 'the human questions behind the work'} without reducing the guest to a slogan.\n\n"
-            f"{activity_line} {median_line}\n\n"
-            f"If this topic is close to your work, listen here: {links.get('linkedin') or 'Mirror Talk Podcast'}"
+            f"{hook}\n\n"
+            + (f"{identity_line}\n\n" if identity_line else "")
+            + f"{linkedin_body}\n\n"
+            f"If this topic is close to your work, listen here: {link_linkedin}\n\n"
+            f"{hashtags(3)}"
         )
-        instagram = (
-            f"{social}\n\n"
-            f"• {quote or 'A conversation about the part of the story that rarely gets airtime.'}\n"
-            f"• Practical insight for {category.lower() if category else 'real life'}\n"
-            f"• A slower, more honest conversation\n\n"
-            f"Listen via the link in bio or here: {links.get('instagram') or 'Mirror Talk Podcast'}\n\n{hashtags}"
-        )
-        x_thread = (
-            f"{title}{category_line}\n\n"
-            f"{summary}\n\n"
-            f"Listen: {links.get('x') or 'Mirror Talk Podcast'}"
-        )
-        facebook = (
-            f"{summary}\n\n"
-            f"{activity_line}\n\n"
-            f"Listen here: {links.get('facebook') or 'Mirror Talk Podcast'}\n\n{hashtags}"
-        )
-        threads = (
-            f"{title}{category_line}\n\n"
-            f"{summary}\n\n"
-            f"Listen: {links.get('threads') or 'Mirror Talk Podcast'}"
-        )
-        bluesky = (
-            f"{title}{category_line}\n\n"
-            f"{summary[:180]}\n\n"
-            f"{links.get('bluesky') or 'Mirror Talk Podcast'}"
-        )
+        facebook_parts = [hook, series_line or guest_line, body, f"Listen here: {link_facebook}"]
+        facebook = "\n\n".join(part for part in facebook_parts if part) + f"\n\n{hashtags(3)}"
+        threads_parts = [hook, series_line or guest_line, f"Listen: {link_threads}"]
+        threads = "\n\n".join(part for part in threads_parts if part)
+        bluesky_suffix = f" Listen: {link_bluesky}"
+        bluesky_prefix = " ".join(f"{hook} {series_line or guest_line}".split())
+        bluesky = (bluesky_prefix[: max(0, 300 - len(bluesky_suffix))].rstrip() + bluesky_suffix)[:300]
+        x_suffix = f" Listen: {link_x}"
+        x_thread = (hook[: max(0, 280 - len(x_suffix))].rstrip() + x_suffix)[:280]
         youtube = (
-            f"Title: {title}\n\n"
-            f"Description:\n{summary}\n\n"
-            f"{activity_line}\n\n"
-            f"Mirror Talk: Soulful Conversations explores faith, resilience, purpose, relationships, healing, and personal growth through honest, human conversations.\n\n"
-            f"Listen or watch: {links.get('youtube') or 'Mirror Talk Podcast'}"
+            f"{title}\n\n"
+            f"{body or summary or hook}\n\n"
+            f"{series_line + ' ' if series_line else ''}"
+            f"Listen or watch: {link_youtube}\n\n"
+            "Mirror Talk: Soulful Conversations explores faith, resilience, purpose, relationships, "
+            "healing, and personal growth through honest, human conversations."
+        )
+        newsletter = (
+            f"{hook}\n\n"
+            f"{body or summary}\n\n"
+            f"Listen: {short_link('guest')}"
         )
         guest_kit = (
-            f"Guest co-promotion kit for {guest_name or 'our guest'}:\n\n"
-            f"Short caption: {social}\n\n"
+            f"Guest co-promotion kit for {guest or guest_raw or 'our guest'}:\n\n"
+            f"Short caption: {instagram.split('🎧')[0].strip()}\n\n"
             f"Newsletter blurb: {newsletter}\n\n"
-            f"Link: {links.get('guest') or 'Mirror Talk Podcast'}\n\n"
+            f"Link: {short_link('guest')}\n\n"
             "Suggested ask: share the episode with one sentence about why the conversation mattered to you."
         )
         return {
             "linkedin": linkedin.strip(),
             "instagram": instagram.strip(),
+            "tiktok": tiktok.strip(),
             "x": x_thread.strip(),
             "facebook": facebook.strip(),
             "threads": threads.strip(),

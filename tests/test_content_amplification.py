@@ -261,3 +261,73 @@ def test_manual_published_post_is_tracked_for_reconciliation(temp_db):
         provider_permalink="https://www.linkedin.com/feed/update/urn:li:share:1",
     )
     assert service.content_amplification.recent_posts_for_reconciliation() == []
+
+
+def test_quote_cards_are_platform_sized_and_editorial(temp_db):
+    from io import BytesIO
+
+    from PIL import Image
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {
+            "guest_name": "Confessions Series",
+            "episode_title": "All The Love You Give",
+            "category": "Personal Development",
+            "published_description": "What does it mean to give love without losing yourself?",
+        }
+    )
+    expected = {
+        "instagram": (1080, 1350),
+        "linkedin": (1200, 627),
+        "facebook": (1200, 630),
+        "threads": (1080, 1080),
+        "bluesky": (1200, 675),
+        "x": (1200, 675),
+    }
+    for platform, size in expected.items():
+        png = service.content_amplification.quote_card_png(episode["id"], platform)
+        image = Image.open(BytesIO(png))
+        assert image.size == size
+        assert len(png) > 40_000
+
+
+def test_social_copy_is_platform_native_and_avoids_internal_metrics(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {
+            "guest_name": "Confessions Series",
+            "episode_title": "All The Love You Give",
+            "category": "Personal Development",
+            "published_description": "What does it mean to give love without losing yourself?",
+        }
+    )
+    drafts = service.content_amplification._drafts(
+        {"id": episode["id"]},
+        {
+            "summary": "Confessions Series joins us to explore all the love you give.",
+            "social_caption": "New on Mirror Talk: All The Love You Give. Confessions Series joins us to explore all the love you give.",
+            "quote_pull": "What does it mean to give love without losing yourself?",
+        },
+        title="All The Love You Give",
+        guest_name="Confessions Series",
+        category="Personal Development",
+        activity=690,
+        median_activity=100,
+        links={platform: f"https://example.com/r/amplify?episode={episode['id']}&platform={platform}" for platform in
+               ("linkedin", "instagram", "facebook", "threads", "bluesky", "x", "youtube", "guest")},
+    )
+
+    assert "link in bio" in drafts["instagram"].lower()
+    assert "http" not in drafts["instagram"]
+    assert "http" not in drafts["tiktok"]
+    assert "link in bio" in drafts["tiktok"].lower()
+    assert "joins us" not in drafts["instagram"].lower()
+    assert "A Confessions Series episode of Mirror Talk" in drafts["instagram"]
+    for platform in ("linkedin", "facebook", "threads", "bluesky", "x"):
+        assert f"/l/{episode['id']}/{platform}" in drafts[platform]
+    for value in drafts.values():
+        assert "Measured lifetime reach" not in value
+        assert "Category median" not in value
+    assert len(drafts["x"]) <= 280
+    assert len(drafts["bluesky"]) <= 300

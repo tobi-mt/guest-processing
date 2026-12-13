@@ -187,11 +187,14 @@ class BundleSocialClient:
         elif normalized == "linkedin":
             body = body[:3000]
         data: Dict[str, Any] = {"text": body}
-        if normalized == "instagram":
-            if not image_bytes:
-                raise BundleSocialError("Instagram publishing requires an image.")
+        if normalized == "instagram" and not image_bytes:
+            raise BundleSocialError("Instagram publishing requires an image.")
+        if image_bytes:
             upload_id = self._upload_png(image_bytes, image_filename)
-            data = {"type": "POST", "text": body, "uploadIds": [upload_id]}
+            if normalized == "instagram":
+                data = {"type": "POST", "text": body, "uploadIds": [upload_id]}
+            else:
+                data = {"text": body, "uploadIds": [upload_id]}
         now = datetime.now(timezone.utc)
         payload = {
             "teamId": self.team_id,

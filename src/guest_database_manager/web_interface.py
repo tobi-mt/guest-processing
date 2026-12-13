@@ -1008,10 +1008,7 @@ class GuestWebService:
         reference_key = f"manual-amplify:{episode_id}:{normalized}:{date.today().isoformat()}"
         client = self._bundle_social_client()
         if client:
-            image = (
-                self.content_amplification.quote_card_png(episode_id)
-                if normalized == "instagram" else None
-            )
+            image = self.content_amplification.quote_card_png(episode_id, normalized)
             try:
                 result = client.create_post(
                     normalized,
@@ -1135,9 +1132,8 @@ class GuestWebService:
                                         or _normalize_text(record.get("episode_title"))
                                         or "Mirror Talk"
                                     )
-                                    image = (
-                                        self.content_amplification.quote_card_png(int(post["episode_id"]))
-                                        if str(post["platform"]) == "instagram" else None
+                                    image = self.content_amplification.quote_card_png(
+                                        int(post["episode_id"]), str(post["platform"])
                                     )
                                     result = bundle_client.create_post(
                                         str(post["platform"]),
@@ -9541,6 +9537,26 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._redirect("/insights?connector=connected")
             return
 
+        if request_path.startswith("/l/"):
+            parts = [part for part in request_path.split("/") if part]
+            if len(parts) >= 3 and parts[0] == "l":
+                try:
+                    episode_id = int(parts[1])
+                except (TypeError, ValueError):
+                    episode_id = 0
+                platform = _normalize_text(parts[2]).lower()
+                if episode_id > 0 and platform:
+                    self._redirect(
+                        "/r/amplify?" + urlencode({
+                            "episode": episode_id,
+                            "platform": platform,
+                            "campaign": f"amplify_episode_{episode_id}",
+                        })
+                    )
+                    return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Invalid amplification link"})
+            return
+
         if request_path == "/r/amplify":
             query = self._query_params(self.path)
             platform = _normalize_text(query.get("platform")).lower()
@@ -9549,7 +9565,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 episode_id = int(query.get("episode", "0"))
             except (TypeError, ValueError):
                 episode_id = 0
-            if platform not in {"linkedin", "instagram", "x", "newsletter", "youtube", "guest"} or episode_id <= 0:
+            if platform not in {
+                "linkedin", "instagram", "x", "newsletter", "youtube", "guest",
+                "facebook", "threads", "bluesky", "tiktok",
+            } or episode_id <= 0:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid amplification link"})
                 return
             record = self.service.content_amplification.episode_record(episode_id)
@@ -9891,6 +9910,30 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
                 return
             self._send_json(HTTPStatus.OK, self.service.amplification_publish_status())
+            return
+
+        if request_path.startswith("/api/amplification/") and request_path.endswith("/quote-card.png"):
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            episode_id = self._extract_record_id(
+                request_path.removesuffix("/quote-card.png"), "/api/amplification/"
+            )
+            if episode_id is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid episode id"})
+                return
+            platform = _normalize_text(self._query_params(self.path).get("platform")).lower() or "instagram"
+            try:
+                png = self.service.content_amplification.quote_card_png(episode_id, platform)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            self._send_file(
+                HTTPStatus.OK,
+                png,
+                filename=f"mirror-talk-{platform}-card-{episode_id}.png",
+                content_type="image/png",
+            )
             return
 
         if request_path.startswith("/api/amplification/") and request_path.endswith("/quote-card.svg"):
