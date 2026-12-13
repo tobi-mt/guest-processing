@@ -274,6 +274,34 @@ class SocialIngest:
         ).fetchone()
         return dict(row) if row else None
 
+    def backfill(self, *, actor: str = "autopilot", limit: int = 20) -> Dict[str, Any]:
+        """Schedule any matched clip in an active window that has no post yet."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT c.id FROM social_clips c
+                   WHERE c.duration_seconds <= ?
+                     AND c.review_status = 'ok'
+                     AND c.guest_name != ''
+                     AND c.episode_id IS NOT NULL
+                     AND NOT EXISTS (
+                       SELECT 1 FROM social_clip_posts p
+                       WHERE p.clip_id = c.id
+                         AND p.status IN ('scheduled', 'sending', 'posted')
+                     )
+                   ORDER BY c.id LIMIT ?""",
+                (MAX_CLIP_SECONDS, max(1, int(limit))),
+            ).fetchall()
+        scheduled = []
+        for row in rows:
+            try:
+                result = self.schedule_clip(int(row["id"]), actor=actor)
+            except Exception:
+                continue
+            if result.get("status") == "scheduled":
+                scheduled.append(result)
+        return {"checked": len(rows), "scheduled": len(scheduled), "results": scheduled}
+
     def recent(self, *, limit: int = 50) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row

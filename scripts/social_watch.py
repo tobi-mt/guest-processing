@@ -163,7 +163,7 @@ def run_once(args: argparse.Namespace, session: requests.Session, csrf: str) -> 
     result = response.json()
 
     staged = 0
-    if args.stage:
+    if not args.no_stage:
         for entry in result.get("results") or []:
             clip_id = entry.get("clip_id")
             item = next((row for row in items if row["filename"] == entry.get("filename")), None)

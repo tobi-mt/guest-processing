@@ -1267,6 +1267,10 @@ class GuestWebService:
             assert self._social_studio_worker_stop is not None
             while not self._social_studio_worker_stop.is_set():
                 try:
+                    self.social_ingest.backfill(actor="autopilot")
+                except Exception:
+                    logger.exception("Social Studio auto-schedule pass failed")
+                try:
                     for post in self.social_studio.claim_due_posts(limit=10):
                         attempts = int(post.get("attempts") or 0)
                         platform = str(post.get("platform") or "")
