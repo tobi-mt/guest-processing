@@ -74,3 +74,16 @@ def test_wordpress_publisher_publishes_a_post(monkeypatch):
     assert result["provider_permalink"].endswith("?p=123")
     assert calls[0][1]["auth"] == ("editor", "app-pass")
     assert "Listen to the episode" in calls[0][1]["json"]["content"]
+
+
+def test_bluesky_metrics_read_public_counts(monkeypatch):
+    def fake_get(url, **kwargs):
+        assert "getPosts" in url
+        return FakeResponse({"posts": [{"likeCount": 12, "repostCount": 4, "replyCount": 3, "quoteCount": 1}]})
+
+    monkeypatch.setattr("guest_database_manager.first_party_publisher.requests.get", fake_get)
+    publisher = BlueskyPublisher({"identifier": "mirrortalk.bsky.social", "app_password": "app-pass"})
+
+    counts = publisher.metrics("at://did:plc:test/app.bsky.feed.post/3abc")
+
+    assert counts == {"likes": 12, "reposts": 4, "replies": 3, "quotes": 1, "views": 0}

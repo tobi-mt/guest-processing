@@ -278,6 +278,34 @@ class BlueskyPublisher:
         }
 
 
+    def metrics(self, uri: str) -> Dict[str, Any]:
+        """Read public engagement counts for a post."""
+        target = _text(uri)
+        if not target:
+            raise PublisherError("A post reference is required.")
+        try:
+            response = requests.get(
+                "https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts",
+                params={"uris": target},
+                timeout=20,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Bluesky metrics could not be read.") from exc
+        if not response.ok:
+            raise PublisherError(f"Bluesky metrics failed (HTTP {response.status_code}).")
+        posts = (response.json() or {}).get("posts") or []
+        if not posts:
+            raise PublisherError("Bluesky did not return that post.")
+        post = posts[0]
+        return {
+            "likes": int(post.get("likeCount") or 0),
+            "reposts": int(post.get("repostCount") or 0),
+            "replies": int(post.get("replyCount") or 0),
+            "quotes": int(post.get("quoteCount") or 0),
+            "views": int(post.get("viewCount") or 0),
+        }
+
+
 class WordPressPublisher:
     """WordPress REST publisher using an application password."""
 

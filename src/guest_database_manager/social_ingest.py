@@ -506,6 +506,11 @@ class SocialIngest:
                          tzinfo=audience_timezone())
         return local.astimezone(timezone.utc)
 
+    def learn_from_post(self, *, platform: str, posted_at: datetime, score: float) -> None:
+        with connect_database(self.db_path) as conn:
+            self.record_slot_result(conn, platform=platform, posted_at=posted_at, score=score)
+            conn.commit()
+
     # ---------------------------------------------------------------- learning
     @staticmethod
     def record_slot_result(

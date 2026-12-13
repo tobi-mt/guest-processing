@@ -371,6 +371,38 @@ class SocialStudio:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def posts_needing_metrics(self, *, limit: int = 10) -> list[Dict[str, Any]]:
+        """Posted clips old enough to measure and not measured in the last day."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT p.id, p.platform, p.provider_post_id, p.sent_at,
+                          p.metric_score, c.guest_name, c.topic
+                   FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE p.status='posted'
+                     AND p.provider_post_id != ''
+                     AND p.sent_at IS NOT NULL
+                     AND p.sent_at <= datetime('now', '-6 hours')
+                     AND (p.metrics_at IS NULL OR p.metrics_at <= datetime('now', '-1 day'))
+                   ORDER BY p.sent_at LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_metrics(
+        self, post_id: int, *, likes: int, reposts: int, replies: int, score: float
+    ) -> None:
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE social_clip_posts
+                   SET metric_likes=?, metric_reposts=?, metric_replies=?,
+                       metric_score=?, metrics_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (int(likes), int(reposts), int(replies), round(float(score), 4), int(post_id)),
+            )
+            conn.commit()
+
     def clip_has_pending_posts(self, clip_id: int) -> bool:
         with connect_database(self.db_path) as conn:
             row = conn.execute(

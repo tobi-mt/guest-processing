@@ -1308,6 +1308,10 @@ class GuestWebService:
                                 terminal=attempts >= 3,
                                 attempts=attempts,
                             )
+                    try:
+                        self._refresh_social_metrics()
+                    except Exception:
+                        logger.exception("Social Studio metrics refresh failed")
                     for row in (self.social_studio.recent_posted(limit=10) if client else []):
                         try:
                             provider_post = client.get_post(f"social-clip:{row['id']}")
@@ -1338,6 +1342,41 @@ class GuestWebService:
             target=run, name="social-studio-publisher", daemon=True
         )
         self._social_studio_worker_thread.start()
+
+    def _refresh_social_metrics(self) -> int:
+        """Measure posted clips and feed the best-time model."""
+        measured = 0
+        accounts = [
+            account for account in self.social_accounts.list()
+            if account["platform"] == "bluesky" and account["status"] == "connected"
+        ]
+        if not accounts:
+            return 0
+        publisher = BlueskyPublisher(self.social_accounts.credentials(int(accounts[0]["id"])))
+        for post in self.social_studio.posts_needing_metrics(limit=5):
+            try:
+                counts = publisher.metrics(str(post.get("provider_post_id") or ""))
+            except PublisherError:
+                continue
+            interactions = counts["likes"] * 3 + counts["reposts"] * 5 + counts["replies"] * 2
+            score = min(2.0, 0.2 + interactions / 25.0)
+            sent_at = str(post.get("sent_at") or "")
+            try:
+                posted_at = datetime.fromisoformat(sent_at).replace(tzinfo=timezone.utc)
+            except ValueError:
+                posted_at = datetime.now(timezone.utc)
+            self.social_studio.record_metrics(
+                int(post["id"]),
+                likes=counts["likes"],
+                reposts=counts["reposts"],
+                replies=counts["replies"],
+                score=score,
+            )
+            self.social_ingest.learn_from_post(
+                platform=str(post["platform"]), posted_at=posted_at, score=score
+            )
+            measured += 1
+        return measured
 
     def _publish_first_party_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
         """Publish a due clip through a connected first-party account, when supported."""

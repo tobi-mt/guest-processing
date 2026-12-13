@@ -2071,6 +2071,21 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_057_social_post_metrics(conn: sqlite3.Connection) -> None:
+        """Store measured post performance so time slots can learn."""
+        for column, definition in (
+            ("metric_likes", "INTEGER NOT NULL DEFAULT 0"),
+            ("metric_reposts", "INTEGER NOT NULL DEFAULT 0"),
+            ("metric_replies", "INTEGER NOT NULL DEFAULT 0"),
+            ("metric_score", "REAL NOT NULL DEFAULT 0"),
+            ("metrics_at", "TIMESTAMP"),
+        ):
+            try:
+                conn.execute(f"ALTER TABLE social_clip_posts ADD COLUMN {column} {definition}")
+            except sqlite3.OperationalError:
+                continue
+
+    @staticmethod
     def _migration_056_social_ingest(conn: sqlite3.Connection) -> None:
         """Track automatic clip intake, guest matching, and learned time slots."""
         for column, definition in (
@@ -2255,6 +2270,7 @@ class SchemaManager:
             (54, "social_studio", SchemaManager._migration_054_social_studio),
             (55, "first_party_publisher", SchemaManager._migration_055_first_party_publisher),
             (56, "social_ingest", SchemaManager._migration_056_social_ingest),
+            (57, "social_post_metrics", SchemaManager._migration_057_social_post_metrics),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

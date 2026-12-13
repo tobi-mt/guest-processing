@@ -248,3 +248,39 @@ def test_previous_week_guest_is_not_scheduled_as_catch_up(temp_db):
     result = ingest.ingest([_clip("MO - Old Week.mp4", "hash-last-week")], actor="test")
 
     assert result["results"][0]["schedule"]["status"] == "archive"
+
+
+def test_metrics_are_measured_once_and_feed_the_slot_model(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+    ingest.ingest([_clip("GD - Measured.mp4", "hash-measure")], actor="test", platforms=["bluesky"])
+
+    from guest_database_manager.db_connection import connect_database
+    from guest_database_manager.social_studio import SocialStudio
+
+    studio = SocialStudio(temp_db.db_path)
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """UPDATE social_clip_posts
+               SET status='posted', provider_post_id='at://did:plc:x/app.bsky.feed.post/1',
+                   sent_at=datetime('now','-2 days')"""
+        )
+        conn.commit()
+
+    pending = studio.posts_needing_metrics()
+    assert len(pending) == 1
+    post = pending[0]
+
+    studio.record_metrics(post["id"], likes=10, reposts=2, replies=1, score=1.4)
+    sent_at = __import__("datetime").datetime.fromisoformat(post["sent_at"]).replace(
+        tzinfo=__import__("datetime").timezone.utc
+    )
+    ingest.learn_from_post(platform="bluesky", posted_at=sent_at, score=1.4)
+
+    assert studio.posts_needing_metrics() == []
+    with connect_database(temp_db.db_path) as conn:
+        row = conn.execute(
+            "SELECT samples FROM social_time_slots WHERE platform='bluesky'"
+        ).fetchone()
+    assert row[0] == 1
