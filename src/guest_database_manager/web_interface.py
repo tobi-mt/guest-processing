@@ -9755,6 +9755,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._serve_static("insights.html", set_session_cookie=True)
             return
 
+        if request_path in {"/social", "/social.html"}:
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': request_path})}")
+                return
+            self._serve_static("social.html", set_session_cookie=True)
+            return
+
         if request_path in {"/planning", "/planning.html"}:
             if not self._is_authorized_dashboard_request():
                 self._redirect(f"/dashboard-login?{urlencode({'next': request_path})}")
