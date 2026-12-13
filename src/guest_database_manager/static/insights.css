@@ -318,3 +318,28 @@
 .amplification-publish select{padding:8px 10px;border-radius:10px}
 .amplification-status{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:12px}
 .amplification-status .field-hint{margin:0}
+
+/* Long evidence tables stay searchable without turning the page into a 50,000px scroll. */
+#guest-reach-list,
+#episode-performance,
+#social-engagement-list {
+  max-height: 72vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 0.35rem;
+}
+#guest-reach-list:focus-within,
+#episode-performance:focus-within,
+#social-engagement-list:focus-within {
+  outline: 2px solid var(--focus-ring, rgba(255, 122, 66, 0.48));
+  outline-offset: 4px;
+  border-radius: 10px;
+}
+
+@media (max-width: 640px) {
+  #guest-reach-list,
+  #episode-performance,
+  #social-engagement-list {
+    max-height: 60vh;
+  }
+}
