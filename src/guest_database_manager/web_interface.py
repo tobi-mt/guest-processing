@@ -1308,7 +1308,7 @@ class GuestWebService:
                                 terminal=attempts >= 3,
                                 attempts=attempts,
                             )
-                    for row in self.social_studio.recent_posted(limit=10):
+                    for row in (self.social_studio.recent_posted(limit=10) if client else []):
                         try:
                             provider_post = client.get_post(f"social-clip:{row['id']}")
                         except BundleSocialError:

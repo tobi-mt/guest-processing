@@ -170,7 +170,7 @@
       form.reset();
       renderAccountFields();
       await loadAccounts();
-    await loadAutopilot();
+      await loadAutopilot();
     } catch (error) {
       target.textContent = error.message;
     }
@@ -194,6 +194,7 @@
     renderClips();
     renderQueue();
     await loadAccounts();
+    await loadAutopilot();
     await loadAmplification();
   }
 
