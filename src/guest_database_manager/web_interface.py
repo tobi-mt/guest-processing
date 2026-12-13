@@ -10077,10 +10077,11 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 hours = int(self._query_params(self.path).get("within_hours") or 36)
             except ValueError:
                 hours = 36
-            self._send_json(
-                HTTPStatus.OK,
-                {"clips": self.service.social_studio.staging_needs(within_hours=hours)},
-            )
+            clips = [
+                clip for clip in self.service.social_studio.staging_needs(within_hours=hours)
+                if not self.service.social_media.exists(int(clip["clip_id"]))
+            ]
+            self._send_json(HTTPStatus.OK, {"clips": clips})
             return
 
         if request_path == "/api/social/ingest":

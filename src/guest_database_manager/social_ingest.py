@@ -393,7 +393,11 @@ class SocialIngest:
             if release is not None:
                 window = release_window(release)
                 today = datetime.now(audience_timezone()).date()
-                if release > today + timedelta(days=14) or window[-1] < today:
+                if (
+                    release > today + timedelta(days=14)
+                    or window[-1] < today
+                    or release < today - timedelta(days=1)
+                ):
                     return {
                         "status": "archive",
                         "clip_id": int(clip_id),

@@ -238,3 +238,13 @@ def test_duplicate_days_are_cancelled_keeping_the_earliest(temp_db):
         ).fetchone()[0]
     assert cancelled == 1
     assert remaining == 1
+
+
+def test_previous_week_guest_is_not_scheduled_as_catch_up(temp_db):
+    _episode(temp_db, release_date=(date.today() - timedelta(days=5)).isoformat(), guest="Meredith Oke")
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest([_clip("MO - Old Week.mp4", "hash-last-week")], actor="test")
+
+    assert result["results"][0]["schedule"]["status"] == "archive"
