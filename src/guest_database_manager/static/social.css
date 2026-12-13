@@ -253,7 +253,7 @@
 
 .review-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
   gap: 0.75rem;
   align-items: center;
   padding: 0.75rem 0.85rem;
@@ -280,6 +280,7 @@
 
 .review-actions select {
   min-height: 38px;
+  min-width: 180px;
 }
 
 .visually-labeled {
@@ -775,6 +776,10 @@
   .queue-row,
   .review-row {
     grid-template-columns: 1fr;
+  }
+
+  .review-actions select {
+    min-width: 100%;
   }
 
   .social-toolbar label {
