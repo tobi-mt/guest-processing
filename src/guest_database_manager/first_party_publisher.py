@@ -6,6 +6,8 @@ uses the same interface; media storage is added before enabling clip video.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -41,12 +43,12 @@ class SocialAccountStore:
         )
 
     def _cipher(self) -> Fernet:
-        if not self._encryption_key:
+        secret = self._encryption_key.strip()
+        if len(secret) < 16:
             raise PublisherError("A social token encryption key is not configured.")
-        try:
-            return Fernet(self._encryption_key.encode())
-        except (ValueError, TypeError) as exc:
-            raise PublisherError("The social token encryption key is invalid.") from exc
+        # The shared secret is arbitrary text, so derive a valid Fernet key from it.
+        key = base64.urlsafe_b64encode(hashlib.sha256(secret.encode("utf-8")).digest())
+        return Fernet(key)
 
     def save(
         self,
@@ -229,7 +231,8 @@ class WordPressPublisher:
     def __init__(self, credentials: Dict[str, Any]):
         self.base_url = _text(credentials.get("base_url")).rstrip("/")
         self.username = _text(credentials.get("username"))
-        self.app_password = _text(credentials.get("app_password"))
+        # WordPress displays application passwords in spaced groups; both forms authenticate.
+        self.app_password = _text(credentials.get("app_password")).replace(" ", "")
         if not self.base_url or not self.username or not self.app_password:
             raise PublisherError("WordPress requires a site URL, username, and application password.")
 
