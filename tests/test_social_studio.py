@@ -1,0 +1,98 @@
+from datetime import date, datetime, timezone
+
+from guest_database_manager.social_studio import SocialStudio
+
+
+def _episode(temp_db):
+    episode_id, _ = temp_db.upsert_episode(
+        {
+            "guest_name": "Garth Delikan",
+            "episode_title": "Soulful Conversation with Garth Delikan",
+            "release_date": "2026-12-15",
+            "release_status": "scheduled",
+        }
+    )
+    return episode_id
+
+
+def test_release_window_runs_through_the_following_monday():
+    window = SocialStudio.release_window(date(2026, 12, 15))
+    assert window == [
+        date(2026, 12, 15), date(2026, 12, 16), date(2026, 12, 17),
+        date(2026, 12, 18), date(2026, 12, 19), date(2026, 12, 20),
+        date(2026, 12, 21),
+    ]
+    assert SocialStudio.release_window(date(2026, 12, 14))[-1] == date(2026, 12, 21)
+
+
+def test_social_studio_schedules_one_clip_per_day_for_release_window(temp_db):
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    clips = [
+        {
+            "source_filename": f"GD - Topic {index}.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": f"Topic {index}",
+            "duration_seconds": 45,
+            "bundle_upload_id": f"upload_{index}",
+        }
+        for index in range(1, 8)
+    ]
+    studio.import_clips(clips, actor="test")
+
+    result = studio.schedule_release_window(
+        guest_name="Garth Delikan",
+        platforms=["instagram", "linkedin", "youtube", "facebook", "threads", "bluesky", "tiktok"],
+        actor="test",
+    )
+
+    assert result["clips_scheduled"] == 7
+    assert result["window"][0] == "2026-12-15"
+    assert result["window"][-1] == "2026-12-21"
+    library = studio.library()
+    assert library["stats"]["scheduled"] == 49
+    instagram = next(row for row in library["queue"] if row["platform"] == "instagram")
+    assert "http" not in instagram["text"]
+    assert "link in bio" in instagram["text"].lower()
+    linkedin = next(row for row in library["queue"] if row["platform"] == "linkedin")
+    assert f"/l/{episode_id}/linkedin" in linkedin["text"]
+
+
+def test_social_studio_rejects_long_clips_and_missing_media(temp_db):
+    _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [
+            {
+                "source_filename": "GD - Long.mp4",
+                "initials": "GD",
+                "guest_name": "Garth Delikan",
+                "topic": "Long topic",
+                "duration_seconds": 180,
+                "bundle_upload_id": "upload_long",
+            },
+            {
+                "source_filename": "GD - Local.mp4",
+                "initials": "GD",
+                "guest_name": "Garth Delikan",
+                "topic": "Local topic",
+                "duration_seconds": 40,
+                "bundle_upload_id": "",
+            },
+        ],
+        actor="test",
+    )
+    clips = {clip["source_filename"]: clip for clip in studio.library()["clips"]}
+    assert clips["GD - Long.mp4"]["duration_seconds"] == 180
+    assert clips["GD - Local.mp4"]["status"] == "local"
+
+    try:
+        studio.schedule_clip(
+            99999, platforms=["instagram"], scheduled_for=datetime.now(timezone.utc), actor="test"
+        )
+    except Exception as exc:
+        assert "not found" in str(exc).lower()
+    else:
+        raise AssertionError("missing clip should fail")

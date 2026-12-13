@@ -116,6 +116,68 @@ class BundleSocialClient:
             raise BundleSocialError("Bundle.social media upload returned no id.")
         return upload_id
 
+    def create_video_post(
+        self,
+        platform: str,
+        text: str,
+        *,
+        upload_id: str,
+        reference_key: str,
+        title: str,
+        scheduled_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Publish one uploaded short video to a supported network."""
+        normalized = str(platform or "").strip().lower()
+        network = PLATFORM_MAP.get(normalized)
+        if not network:
+            raise BundleSocialError("Unsupported video platform.")
+        upload_id = str(upload_id or "").strip()
+        if not upload_id:
+            raise BundleSocialError("A Bundle.social media upload id is required for video.")
+        body = str(text or "").strip()
+        if not body:
+            raise BundleSocialError("A caption is required before publishing.")
+        if normalized == "instagram":
+            data: Dict[str, Any] = {
+                "type": "REEL", "text": body[:2200],
+                "uploadIds": [upload_id], "shareToFeed": True,
+            }
+        elif normalized == "youtube":
+            data = {
+                "type": "SHORT",
+                "text": (title or "Mirror Talk")[:100],
+                "description": body[:5000],
+                "uploadIds": [upload_id],
+                "privacy": "PUBLIC",
+                "madeForKids": False,
+            }
+        elif normalized == "tiktok":
+            data = {
+                "type": "VIDEO", "text": body[:2200],
+                "uploadIds": [upload_id], "privacy": "PUBLIC_TO_EVERYONE",
+            }
+        else:
+            data = {"text": body[:63206], "uploadIds": [upload_id]}
+        post_date = scheduled_at or (
+            datetime.now(timezone.utc) + timedelta(seconds=30)
+        ).isoformat().replace("+00:00", "Z")
+        payload = {
+            "teamId": self.team_id,
+            "title": (title or "Mirror Talk clip")[:120],
+            "referenceKey": reference_key[:128],
+            "postDate": post_date,
+            "status": "SCHEDULED",
+            "socialAccountTypes": [network],
+            "data": {network: data},
+        }
+        result = self._request("POST", "post", json=payload)
+        if result.get("status_code") == 409:
+            existing = self._request(
+                "GET", f"post/reference-key/{quote(reference_key, safe='')}"
+            )
+            return {"status": "existing", "post": existing}
+        return {"status": "scheduled", "post": result}
+
     def get_post(self, reference_key: str) -> Dict[str, Any]:
         """Fetch the provider post by our stable reference key."""
         return self._request("GET", f"post/reference-key/{quote(reference_key, safe='')}")

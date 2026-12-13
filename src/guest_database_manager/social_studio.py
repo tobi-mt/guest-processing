@@ -1,0 +1,413 @@
+"""Dedicated Social Studio: clip library, release-window scheduling, and publishing.
+
+Media lives in Bundle.social; this database stores only metadata and Bundle upload
+and post identifiers. Short clips are posted one per day from an episode's release
+date through the following Monday, across the connected platforms.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, Optional
+
+from guest_database_manager.db_connection import connect_database
+
+PUBLIC_BASE = (
+    os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
+    or "https://guest-processing-production.up.railway.app"
+)
+LISTEN_FALLBACK = "https://mirrortalkpodcast.com/listen/"
+
+ACTIVE_PLATFORMS = (
+    "instagram", "tiktok", "youtube", "facebook", "threads", "linkedin", "bluesky",
+)
+PLATFORM_LIMITS = {
+    "instagram": 2200, "tiktok": 2200, "youtube": 5000, "facebook": 63206,
+    "threads": 500, "linkedin": 3000, "bluesky": 300, "x": 280,
+}
+LINK_IN_BIO_PLATFORMS = {"instagram", "tiktok"}
+MAX_CLIP_SECONDS = 90.0
+
+
+class SocialStudioError(ValueError):
+    """A clip or schedule request is not valid."""
+
+
+def _clean(value: Any) -> str:
+    return " ".join(str(value or "").split()).strip()
+
+
+def _hashtag(value: str) -> str:
+    return "#" + "".join(character for character in str(value or "").title() if character.isalnum())
+
+
+class SocialStudio:
+    """Manage short clips and their daily platform posts."""
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = str(db_path)
+
+    # ------------------------------------------------------------- clip library
+    def import_clips(self, rows: Iterable[Dict[str, Any]], *, actor: str) -> Dict[str, Any]:
+        imported = 0
+        skipped = 0
+        with connect_database(self.db_path) as conn:
+            for row in rows:
+                filename = _clean(row.get("source_filename"))
+                topic = _clean(row.get("topic"))
+                if not filename or not topic:
+                    skipped += 1
+                    continue
+                duration = float(row.get("duration_seconds") or 0)
+                if duration <= 0:
+                    skipped += 1
+                    continue
+                episode_id = row.get("episode_id")
+                if episode_id in (None, "") and _clean(row.get("guest_name")):
+                    match = conn.execute(
+                        """SELECT id FROM episodes WHERE lower(guest_name)=lower(?)
+                           ORDER BY release_date DESC LIMIT 1""",
+                        (_clean(row.get("guest_name")),),
+                    ).fetchone()
+                    episode_id = int(match[0]) if match else None
+                conn.execute(
+                    """INSERT INTO social_clips
+                       (source_filename, initials, guest_name, episode_id, topic,
+                        duration_seconds, width, height, size_bytes, bundle_upload_id,
+                        status, last_error, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', CURRENT_TIMESTAMP)
+                       ON CONFLICT(source_filename) DO UPDATE SET
+                         initials=excluded.initials,
+                         guest_name=excluded.guest_name,
+                         episode_id=excluded.episode_id,
+                         topic=excluded.topic,
+                         duration_seconds=excluded.duration_seconds,
+                         width=excluded.width,
+                         height=excluded.height,
+                         size_bytes=excluded.size_bytes,
+                         bundle_upload_id=CASE
+                           WHEN excluded.bundle_upload_id != '' THEN excluded.bundle_upload_id
+                           ELSE social_clips.bundle_upload_id END,
+                         status=CASE
+                           WHEN excluded.bundle_upload_id != '' OR social_clips.bundle_upload_id != ''
+                             THEN 'ready' ELSE social_clips.status END,
+                         updated_at=CURRENT_TIMESTAMP""",
+                    (
+                        filename,
+                        _clean(row.get("initials")).upper()[:8],
+                        _clean(row.get("guest_name"))[:200],
+                        int(episode_id) if episode_id not in (None, "") else None,
+                        topic[:300],
+                        duration,
+                        int(row["width"]) if row.get("width") else None,
+                        int(row["height"]) if row.get("height") else None,
+                        int(row["size_bytes"]) if row.get("size_bytes") else None,
+                        _clean(row.get("bundle_upload_id"))[:200],
+                        "ready" if _clean(row.get("bundle_upload_id")) else "local",
+                    ),
+                )
+                imported += 1
+            conn.commit()
+        return {"imported": imported, "skipped": skipped, "actor": actor}
+
+    def get_clip(self, clip_id: int) -> Optional[Dict[str, Any]]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            row = conn.execute("SELECT * FROM social_clips WHERE id=?", (int(clip_id),)).fetchone()
+        return dict(row) if row else None
+
+    def library(self, *, limit: int = 300) -> Dict[str, Any]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            clips = [dict(row) for row in conn.execute(
+                """SELECT c.id, c.source_filename, c.initials, c.guest_name, c.episode_id,
+                          c.topic, c.duration_seconds, c.width, c.height, c.size_bytes,
+                          c.bundle_upload_id, c.status, c.scheduled_count, c.last_error,
+                          c.created_at,
+                          e.published_title, e.episode_title, e.release_date,
+                          (SELECT MIN(p.scheduled_for) FROM social_clip_posts p
+                           WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending')) AS next_post_at
+                   FROM social_clips c
+                   LEFT JOIN episodes e ON e.id = c.episode_id
+                   ORDER BY c.guest_name COLLATE NOCASE, c.id
+                   LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()]
+            queue = [dict(row) for row in conn.execute(
+                """SELECT p.id, p.clip_id, p.platform, p.status, p.scheduled_for, p.text,
+                          p.provider_permalink, p.last_error, c.guest_name, c.topic,
+                          c.duration_seconds
+                   FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE p.status IN ('scheduled','sending','posted','failed')
+                   ORDER BY p.scheduled_for DESC, p.id DESC
+                   LIMIT 200"""
+            ).fetchall()]
+        by_guest: Dict[str, int] = {}
+        for clip in clips:
+            key = clip.get("guest_name") or clip.get("initials") or "Unassigned"
+            by_guest[key] = by_guest.get(key, 0) + 1
+        return {
+            "clips": clips,
+            "queue": queue,
+            "guests": dict(sorted(by_guest.items())),
+            "platforms": list(ACTIVE_PLATFORMS),
+            "stats": {
+                "clips": len(clips),
+                "ready": sum(1 for clip in clips if clip["status"] == "ready"),
+                "local": sum(1 for clip in clips if clip["status"] == "local"),
+                "scheduled": sum(1 for post in queue if post["status"] == "scheduled"),
+                "posted": sum(1 for post in queue if post["status"] == "posted"),
+                "failed": sum(1 for post in queue if post["status"] == "failed"),
+                "short_clips": sum(1 for clip in clips if float(clip["duration_seconds"] or 0) <= MAX_CLIP_SECONDS),
+            },
+        }
+
+    # --------------------------------------------------------------- captions
+    def _episode_context(self, conn: Any, clip: Dict[str, Any]) -> Dict[str, Any]:
+        episode_id = clip.get("episode_id")
+        if not episode_id:
+            return {}
+        row = conn.execute(
+            """SELECT id, guest_name, published_title, working_title, episode_title,
+                      release_date, public_episode_url, show_notes_url, category
+               FROM episodes WHERE id=?""",
+            (int(episode_id),),
+        ).fetchone()
+        return dict(row) if row else {}
+
+    def clip_drafts(self, clip: Dict[str, Any]) -> Dict[str, str]:
+        guest = _clean(clip.get("guest_name"))
+        topic = _clean(clip.get("topic")) or "A soulful conversation"
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            episode = self._episode_context(conn, clip)
+        category = _clean(episode.get("category"))
+        episode_id = int(clip.get("episode_id") or 0)
+        tags = ["#MirrorTalk", "#SoulfulConversations"]
+        if category:
+            tags.append(_hashtag(category))
+        guest_line = f"with {guest}" if guest else "A Mirror Talk conversation"
+        link = f"{PUBLIC_BASE}/l/{episode_id}/{{platform}}" if episode_id else LISTEN_FALLBACK
+
+        drafts: Dict[str, str] = {}
+        for platform in PLATFORM_LIMITS:
+            platform_tags = " ".join(tags[: (4 if platform in {"instagram", "tiktok"} else 3)])
+            if platform in LINK_IN_BIO_PLATFORMS:
+                text = (
+                    f"“{topic}”\n\n"
+                    f"{guest_line}\n\n"
+                    "🎧 Listen to the full conversation — link in bio.\n\n"
+                    f"{platform_tags}"
+                )
+            elif platform == "youtube":
+                text = (
+                    f"{topic}\n\n"
+                    f"{guest_line}. Watch the full conversation on Mirror Talk.\n\n"
+                    f"Listen or watch: {link.format(platform='youtube')}\n\n"
+                    "Mirror Talk: Soulful Conversations explores faith, resilience, purpose, "
+                    "relationships, healing, and personal growth through honest, human conversations."
+                )
+            elif platform in {"bluesky", "x"}:
+                suffix = f" {link.format(platform=platform)}"
+                prefix = f"{topic} {guest_line}"
+                text = (prefix[: max(0, PLATFORM_LIMITS[platform] - len(suffix))].rstrip() + suffix)
+                if platform == "bluesky":
+                    text = (text[: max(0, 300 - 12)].rstrip() + " #MirrorTalk")[:300]
+            else:
+                text = (
+                    f"“{topic}”\n\n"
+                    f"{guest_line}\n\n"
+                    f"Listen: {link.format(platform=platform)}\n\n"
+                    f"{platform_tags}"
+                )
+            drafts[platform] = text[: PLATFORM_LIMITS[platform]].strip()
+        drafts["youtube_title"] = f"{topic} | {guest} | Mirror Talk"[:100]
+        return drafts
+
+    # -------------------------------------------------------------- scheduling
+    @staticmethod
+    def release_window(release_day: date) -> list[date]:
+        """One post per day from release through the following Monday."""
+        days_ahead = (7 - release_day.weekday()) % 7
+        if days_ahead == 0:
+            days_ahead = 7
+        return [release_day + timedelta(days=offset) for offset in range(days_ahead + 1)]
+
+    def schedule_clip(
+        self,
+        clip_id: int,
+        *,
+        platforms: Iterable[str],
+        scheduled_for: datetime,
+        actor: str,
+        captions: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        requested = [platform for platform in platforms if platform in PLATFORM_LIMITS]
+        if not requested:
+            raise SocialStudioError("Choose at least one supported platform.")
+        if scheduled_for.tzinfo is None:
+            scheduled_for = scheduled_for.replace(tzinfo=timezone.utc)
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            clip = conn.execute("SELECT * FROM social_clips WHERE id=?", (int(clip_id),)).fetchone()
+            if not clip:
+                raise SocialStudioError("Clip not found.")
+            clip = dict(clip)
+            if not _clean(clip.get("bundle_upload_id")):
+                raise SocialStudioError("This clip has not been uploaded to Bundle.social yet.")
+            drafts = self.clip_drafts(clip)
+            created = []
+            day_key = scheduled_for.strftime("%Y%m%d")
+            for platform in requested:
+                text = _clean((captions or {}).get(platform)) or drafts.get(platform, "")
+                if not text:
+                    continue
+                key = f"clip:{clip_id}:{platform}:{day_key}"
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO social_clip_posts
+                       (clip_id, platform, text, scheduled_for, status, idempotency_key)
+                       VALUES (?, ?, ?, ?, 'scheduled', ?)""",
+                    (int(clip_id), platform, text[: PLATFORM_LIMITS.get(platform, 2200)],
+                     scheduled_for.isoformat(), key),
+                )
+                if cursor.rowcount:
+                    created.append({"id": cursor.lastrowid, "platform": platform, "scheduled_for": scheduled_for.isoformat()})
+            conn.execute(
+                "UPDATE social_clips SET scheduled_count=(SELECT COUNT(*) FROM social_clip_posts WHERE clip_id=?) WHERE id=?",
+                (int(clip_id), int(clip_id)),
+            )
+            conn.commit()
+        return {"clip_id": int(clip_id), "created": created, "requested": requested, "actor": actor}
+
+    def schedule_release_window(
+        self,
+        *,
+        guest_name: str,
+        platforms: Iterable[str],
+        start_date: Optional[date] = None,
+        actor: str,
+    ) -> Dict[str, Any]:
+        """Assign the guest's next short clips one per day through the following Monday."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            episode = conn.execute(
+                """SELECT id, guest_name, release_date FROM episodes
+                   WHERE lower(guest_name)=lower(?) ORDER BY release_date DESC LIMIT 1""",
+                (_clean(guest_name),),
+            ).fetchone()
+            if not episode:
+                raise SocialStudioError("No episode found for this guest.")
+            release_day = start_date or date.fromisoformat(str(episode["release_date"])[:10])
+            window = self.release_window(release_day)
+            clips = [dict(row) for row in conn.execute(
+                """SELECT * FROM social_clips
+                   WHERE episode_id=? AND duration_seconds <= ? AND bundle_upload_id != ''
+                     AND id NOT IN (SELECT clip_id FROM social_clip_posts WHERE status IN ('scheduled','sending'))
+                   ORDER BY id LIMIT ?""",
+                (int(episode["id"]), MAX_CLIP_SECONDS, len(window)),
+            ).fetchall()]
+        if not clips:
+            raise SocialStudioError("No unscheduled short clips are ready for this guest.")
+        created = []
+        for clip, post_day in zip(clips, window):
+            moment = datetime.combine(post_day, time(9, 0), tzinfo=timezone.utc)
+            result = self.schedule_clip(
+                int(clip["id"]), platforms=platforms, scheduled_for=moment, actor=actor
+            )
+            created.append({"clip_id": clip["id"], "date": post_day.isoformat(), "posts": result["created"]})
+        return {
+            "guest": episode["guest_name"],
+            "release_date": release_day.isoformat(),
+            "window": [day.isoformat() for day in window],
+            "clips_scheduled": len(created),
+            "created": created,
+            "actor": actor,
+        }
+
+    # --------------------------------------------------------------- publishing
+    def claim_due_posts(self, *, limit: int = 20) -> list[Dict[str, Any]]:
+        now = datetime.now(timezone.utc).isoformat()
+        claimed: list[Dict[str, Any]] = []
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT p.*, c.bundle_upload_id, c.guest_name, c.topic,
+                          c.duration_seconds, c.episode_id
+                   FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE p.status='scheduled' AND p.scheduled_for <= ?
+                     AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= ?)
+                   ORDER BY p.scheduled_for, p.id LIMIT ?""",
+                (now, now, max(1, int(limit))),
+            ).fetchall()
+            for row in rows:
+                cursor = conn.execute(
+                    """UPDATE social_clip_posts SET status='sending', attempts=attempts+1
+                       WHERE id=? AND status='scheduled'""",
+                    (int(row["id"]),),
+                )
+                if cursor.rowcount:
+                    claimed.append(dict(row))
+            conn.commit()
+        return claimed
+
+    def mark_posted(self, post_id: int, *, provider_post_id: str = "", provider_permalink: str = "") -> None:
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE social_clip_posts
+                   SET status='posted', sent_at=CURRENT_TIMESTAMP, last_error='',
+                       provider_post_id=?, provider_permalink=?
+                   WHERE id=?""",
+                (_clean(provider_post_id)[:200], _clean(provider_permalink)[:1000], int(post_id)),
+            )
+            conn.commit()
+
+    def mark_failed(
+        self, post_id: int, *, error: str, terminal: bool = False, attempts: int = 1
+    ) -> None:
+        next_attempt = (
+            datetime.now(timezone.utc) + timedelta(minutes=15 * max(1, int(attempts)))
+        ).isoformat()
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                "UPDATE social_clip_posts SET status=?, last_error=?, next_attempt_at=? WHERE id=?",
+                (
+                    "failed" if terminal else "scheduled",
+                    _clean(error)[:500],
+                    next_attempt,
+                    int(post_id),
+                ),
+            )
+            conn.commit()
+
+    def recent_posted(self, *, limit: int = 20) -> list[Dict[str, Any]]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT * FROM social_clip_posts
+                   WHERE status='posted' AND provider_permalink=''
+                   ORDER BY id DESC LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_provider(
+        self, post_id: int, *, provider_post_id: str = "", provider_permalink: str = ""
+    ) -> None:
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                "UPDATE social_clip_posts SET provider_post_id=?, provider_permalink=? WHERE id=?",
+                (_clean(provider_post_id)[:200], _clean(provider_permalink)[:1000], int(post_id)),
+            )
+            conn.commit()
+
+    def cancel_post(self, post_id: int, *, actor: str) -> None:
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                "UPDATE social_clip_posts SET status='cancelled' WHERE id=? AND status='scheduled'",
+                (int(post_id),),
+            )
+            conn.commit()

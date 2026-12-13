@@ -92,6 +92,11 @@ from guest_database_manager.social_analytics import SocialAnalyticsCollector
 from guest_database_manager.social_engagement import SocialEngagementCollector
 from guest_database_manager.guest_reach import GuestReach
 from guest_database_manager.youtube_attribution import YouTubeAttributionCollector
+from guest_database_manager.social_studio import (
+    ACTIVE_PLATFORMS as ACTIVE_SOCIAL_PLATFORMS,
+    SocialStudio,
+    SocialStudioError,
+)
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -913,6 +918,8 @@ class GuestWebService:
     _partner_engine_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _amplification_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
     _amplification_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
+    _social_studio_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
+    _social_studio_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.database = GuestDatabase(self.db_path)
@@ -943,6 +950,7 @@ class GuestWebService:
             bundle_client_factory=self._bundle_social_client,
         )
         self.guest_reach = GuestReach(self.db_path)
+        self.social_studio = SocialStudio(self.db_path)
         self.youtube_attribution = YouTubeAttributionCollector(
             self.db_path,
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
@@ -1231,6 +1239,81 @@ class GuestWebService:
             self._amplification_worker_stop.set()
         if self._amplification_worker_thread and self._amplification_worker_thread.is_alive():
             self._amplification_worker_thread.join(timeout=max(0.0, float(timeout_seconds)))
+
+    def start_social_studio_worker(self, *, interval_seconds: float = 60.0) -> None:
+        """Publish due Social Studio clip posts through Bundle.social."""
+        client = self._bundle_social_client()
+        if not client:
+            logger.warning("Social Studio publisher not started: Bundle.social is not configured")
+            return
+        if self._social_studio_worker_thread and self._social_studio_worker_thread.is_alive():
+            return
+        self._social_studio_worker_stop = Event()
+
+        def run() -> None:
+            assert self._social_studio_worker_stop is not None
+            while not self._social_studio_worker_stop.is_set():
+                try:
+                    for post in self.social_studio.claim_due_posts(limit=10):
+                        attempts = int(post.get("attempts") or 0)
+                        platform = str(post.get("platform") or "")
+                        try:
+                            result = client.create_video_post(
+                                platform,
+                                str(post.get("text") or ""),
+                                upload_id=str(post.get("bundle_upload_id") or ""),
+                                reference_key=f"social-clip:{post['id']}",
+                                title=f"{post.get('topic') or 'Mirror Talk clip'} | {post.get('guest_name') or 'Mirror Talk'}",
+                            )
+                            provider_post = result.get("post") or {}
+                            self.social_studio.mark_posted(
+                                int(post["id"]),
+                                provider_post_id=str(provider_post.get("id") or ""),
+                                provider_permalink=client.permalink_for(provider_post, platform),
+                            )
+                        except BundleSocialError as exc:
+                            self.social_studio.mark_failed(
+                                int(post["id"]),
+                                error=str(exc),
+                                terminal=attempts >= 3,
+                                attempts=attempts,
+                            )
+                    for row in self.social_studio.recent_posted(limit=10):
+                        try:
+                            provider_post = client.get_post(f"social-clip:{row['id']}")
+                        except BundleSocialError:
+                            continue
+                        status = str(provider_post.get("status") or "")
+                        if status == "ERROR":
+                            errors = provider_post.get("errors") or {}
+                            self.social_studio.mark_failed(
+                                int(row["id"]),
+                                error=json.dumps(errors, ensure_ascii=False)[:500],
+                                terminal=True,
+                                attempts=int(row.get("attempts") or 1),
+                            )
+                        elif status == "POSTED":
+                            self.social_studio.update_provider(
+                                int(row["id"]),
+                                provider_post_id=str(provider_post.get("id") or ""),
+                                provider_permalink=client.permalink_for(
+                                    provider_post, str(row["platform"])
+                                ),
+                            )
+                except Exception:
+                    logger.exception("Social Studio publishing cycle failed")
+                self._social_studio_worker_stop.wait(max(30.0, float(interval_seconds)))
+
+        self._social_studio_worker_thread = Thread(
+            target=run, name="social-studio-publisher", daemon=True
+        )
+        self._social_studio_worker_thread.start()
+
+    def stop_social_studio_worker(self, *, timeout_seconds: float = 5.0) -> None:
+        if self._social_studio_worker_stop:
+            self._social_studio_worker_stop.set()
+        if self._social_studio_worker_thread and self._social_studio_worker_thread.is_alive():
+            self._social_studio_worker_thread.join(timeout=max(0.0, float(timeout_seconds)))
 
     def get_podcast_insights(
         self, *, include_amplification: bool = False, public_base_url: str = ""
@@ -9873,6 +9956,33 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self.service.get_growth_intelligence())
             return
 
+        if (
+            request_path.startswith("/api/social/clips/")
+            and request_path.endswith("/captions")
+        ):
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            clip_id = self._extract_record_id(
+                request_path.removesuffix("/captions"), "/api/social/clips/"
+            )
+            clip = self.service.social_studio.get_clip(int(clip_id)) if clip_id else None
+            if not clip:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Clip not found."})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"clip": clip, "drafts": self.service.social_studio.clip_drafts(clip)},
+            )
+            return
+
+        if request_path == "/api/social/library":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.social_studio.library())
+            return
+
         if request_path == "/api/podcast-insights":
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
@@ -10736,6 +10846,63 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_GATEWAY,
                     {"error": "The publishing provider could not accept this draft. Nothing was published."},
                 )
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path in {
+            "/api/social/schedule",
+            "/api/social/schedule-window",
+            "/api/social/clips/import",
+            "/api/social/posts/cancel",
+        }:
+            if not self._enforce_dashboard_security(required_role="operator", require_csrf=True):
+                return
+            payload = self._read_json_payload()
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            try:
+                if self.path == "/api/social/clips/import":
+                    clips = payload.get("clips") or []
+                    if not isinstance(clips, list) or not clips or len(clips) > 500:
+                        raise SocialStudioError("Provide between 1 and 500 clip records.")
+                    result = self.service.social_studio.import_clips(clips, actor=actor)
+                elif self.path == "/api/social/posts/cancel":
+                    post_id = int(payload.get("post_id") or 0)
+                    if post_id <= 0:
+                        raise SocialStudioError("A valid post id is required.")
+                    self.service.social_studio.cancel_post(post_id, actor=actor)
+                    result = {"cancelled": post_id}
+                elif self.path == "/api/social/schedule-window":
+                    platforms = payload.get("platforms") or list(ACTIVE_SOCIAL_PLATFORMS)
+                    start_raw = _normalize_text(payload.get("start_date"))
+                    start_date = date.fromisoformat(start_raw) if start_raw else None
+                    result = self.service.social_studio.schedule_release_window(
+                        guest_name=_normalize_text(payload.get("guest_name")),
+                        platforms=platforms,
+                        start_date=start_date,
+                        actor=actor,
+                    )
+                else:
+                    clip_id = int(payload.get("clip_id") or 0)
+                    if clip_id <= 0:
+                        raise SocialStudioError("A valid clip id is required.")
+                    scheduled_raw = _normalize_text(payload.get("scheduled_for"))
+                    if scheduled_raw:
+                        scheduled_for = datetime.fromisoformat(
+                            scheduled_raw.replace("Z", "+00:00")
+                        )
+                    else:
+                        scheduled_for = datetime.now(timezone.utc) + timedelta(hours=1)
+                    captions = payload.get("captions") if isinstance(payload.get("captions"), dict) else {}
+                    result = self.service.social_studio.schedule_clip(
+                        clip_id,
+                        platforms=payload.get("platforms") or list(ACTIVE_SOCIAL_PLATFORMS),
+                        scheduled_for=scheduled_for,
+                        captions=captions,
+                        actor=actor,
+                    )
+            except (SocialStudioError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, result)
             return
@@ -12084,7 +12251,9 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
     def _required_role_for_request(method: str, path: str) -> str:
         if method == "GET":
             return "viewer"
-        if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure"}:
+        if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
+            "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
+            "/api/social/posts/cancel"}:
             return "admin"
         return "operator"
 
@@ -12342,6 +12511,7 @@ def run_web_interface(
     GuestWebRequestHandler.service.start_transcript_worker()
     GuestWebRequestHandler.service.start_partner_engine_worker()
     GuestWebRequestHandler.service.start_amplification_publish_worker()
+    GuestWebRequestHandler.service.start_social_studio_worker()
     url = f"http://{host}:{port}"
     print(f"🌐 Starting direct web interface at {url}")
     print(f"🗄️ Using database: {Path(db_path)}")
@@ -12359,4 +12529,5 @@ def run_web_interface(
         GuestWebRequestHandler.service.stop_transcript_worker()
         GuestWebRequestHandler.service.stop_partner_engine_worker()
         GuestWebRequestHandler.service.stop_amplification_publish_worker()
+        GuestWebRequestHandler.service.stop_social_studio_worker()
         server.server_close()

@@ -1,0 +1,47 @@
+.social-page { display: grid; gap: 20px; }
+.social-hero { display: flex; justify-content: space-between; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap; }
+.social-nav { display: flex; gap: 0.6rem; flex-wrap: wrap; }
+.social-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; }
+.social-stats article { padding: 0.9rem 1rem; border: 1px solid var(--border); border-radius: 16px; background: var(--surface-raised); }
+.social-stats span { color: var(--muted); font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; }
+.social-stats strong { display: block; margin-top: 0.25rem; font-size: 1.8rem; color: var(--cream); }
+.social-stats small { color: var(--muted); }
+.social-toolbar { display: flex; gap: 0.65rem; align-items: end; flex-wrap: wrap; }
+.social-toolbar label { min-width: 150px; }
+.social-window-form { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(160px, 0.6fr) auto; gap: 0.8rem; align-items: end; }
+.social-window-form .platform-checks { grid-column: 1 / -1; }
+.social-window-form .message { grid-column: 1 / -1; margin: 0; }
+.platform-checks { border: 1px solid var(--border); border-radius: 14px; padding: 0.75rem 0.9rem; display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; margin: 0; }
+.platform-checks legend { color: var(--muted); font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; padding: 0 0.35rem; }
+.platform-checks label { display: inline-flex; align-items: center; gap: 0.4rem; font-weight: 600; min-width: auto; }
+.platform-checks input { width: auto; }
+.clip-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 0.85rem; margin-top: 1rem; }
+.clip-card { display: grid; gap: 0.65rem; padding: 1rem; border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 16px; background: var(--surface-raised); }
+.clip-card header { display: flex; justify-content: space-between; gap: 0.75rem; align-items: flex-start; }
+.clip-card h3 { margin: 0.15rem 0 0.25rem; font-family: var(--font-editorial); font-size: 1.3rem; }
+.clip-card p { margin: 0; color: var(--muted); }
+.clip-meta { display: flex; flex-wrap: wrap; gap: 0.4rem 0.9rem; color: var(--muted); font-size: 0.82rem; }
+.clip-status { border-radius: 999px; padding: 0.28rem 0.65rem; font-size: 0.74rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+.clip-status.ready { background: var(--color-success-soft); color: var(--color-success); }
+.clip-status.local { background: var(--color-warning-soft); color: var(--color-warning); }
+.clip-status.failed { background: var(--color-danger-soft); color: var(--color-danger); }
+.clip-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.social-schedule-form { display: grid; grid-template-columns: minmax(200px, 0.7fr) minmax(0, 1fr); gap: 0.9rem; align-items: start; }
+.social-schedule-form .platform-checks,
+.social-schedule-form .full-width,
+.social-schedule-form button { grid-column: 1 / -1; }
+.social-schedule-form textarea { font-family: var(--font-ui); }
+.social-queue { display: grid; gap: 0.65rem; margin-top: 1rem; }
+.queue-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.75rem; padding: 0.8rem 0.9rem; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-raised); }
+.queue-row strong { display: block; }
+.queue-row small { color: var(--muted); }
+.queue-row .queue-meta { display: flex; flex-wrap: wrap; gap: 0.35rem 0.8rem; color: var(--muted); font-size: 0.8rem; }
+.queue-status { border-radius: 999px; padding: 0.22rem 0.55rem; font-size: 0.72rem; font-weight: 800; text-transform: uppercase; }
+.queue-status.scheduled { background: rgba(255,255,255,0.08); color: var(--muted); }
+.queue-status.posted { background: var(--color-success-soft); color: var(--color-success); }
+.queue-status.failed { background: var(--color-danger-soft); color: var(--color-danger); }
+.queue-status.sending { background: var(--color-warning-soft); color: var(--color-warning); }
+@media (max-width: 800px) {
+  .social-window-form, .social-schedule-form { grid-template-columns: 1fr; }
+  .social-window-form .platform-checks, .social-schedule-form .platform-checks { grid-column: auto; }
+}

@@ -9,7 +9,7 @@ import pytest
 
 
 STATIC_ROOT = Path(__file__).parents[1] / "src" / "guest_database_manager" / "static"
-WORKSPACES = ("index.html", "operations.html", "planning.html", "booking.html", "partners.html", "intake.html")
+WORKSPACES = ("index.html", "operations.html", "planning.html", "booking.html", "partners.html", "social.html", "intake.html")
 
 
 def _strip_markup(value: str) -> str:
@@ -565,7 +565,7 @@ def test_growth_dashboard_preserves_zero_values_without_manual_import_ui() -> No
 def test_authenticated_workspaces_share_search_personal_view_and_mobile_navigation() -> None:
     shell = (STATIC_ROOT / "workspace-shell.js").read_text(encoding="utf-8")
     styles = (STATIC_ROOT / "styles.css").read_text(encoding="utf-8")
-    for name in ("index.html", "operations.html", "planning.html", "partners.html", "insights.html", "availability.html"):
+    for name in ("index.html", "operations.html", "planning.html", "partners.html", "social.html", "insights.html", "availability.html"):
         html = (STATIC_ROOT / name).read_text(encoding="utf-8")
         assert 'workspace-shell.js?v=20261120.2' in html
         assert 'brand-system.css?v=20261018.1' in html

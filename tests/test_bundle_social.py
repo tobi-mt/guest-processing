@@ -138,3 +138,35 @@ def test_bundle_social_attaches_images_to_every_social_network(monkeypatch):
     for body in captured:
         network = body["socialAccountTypes"][0]
         assert body["data"][network]["uploadIds"] == ["upload_1"]
+
+
+def test_bundle_video_payloads_match_each_network(monkeypatch):
+    captured = []
+
+    class Response:
+        ok = True
+        status_code = 201
+
+        def json(self):
+            return {"id": "post_1", "status": "SCHEDULED"}
+
+    def fake_request(method, url, **kwargs):
+        captured.append(kwargs.get("json") or {})
+        return Response()
+
+    monkeypatch.setattr("guest_database_manager.bundle_social.requests.request", fake_request)
+    client = BundleSocialClient("key", "team_123")
+
+    for platform in ("instagram", "youtube", "tiktok", "facebook", "threads", "linkedin", "bluesky"):
+        client.create_video_post(
+            platform, "Caption", upload_id="upload_1",
+            reference_key=f"clip-{platform}", title="Topic",
+        )
+
+    by_network = {payload["socialAccountTypes"][0]: payload["data"] for payload in captured}
+    assert by_network["INSTAGRAM"]["INSTAGRAM"]["type"] == "REEL"
+    assert by_network["YOUTUBE"]["YOUTUBE"]["type"] == "SHORT"
+    assert by_network["TIKTOK"]["TIKTOK"]["type"] == "VIDEO"
+    assert by_network["TIKTOK"]["TIKTOK"]["privacy"] == "PUBLIC_TO_EVERYONE"
+    for network in ("FACEBOOK", "THREADS", "LINKEDIN", "BLUESKY"):
+        assert by_network[network][network]["uploadIds"] == ["upload_1"]

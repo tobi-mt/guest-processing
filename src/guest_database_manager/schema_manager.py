@@ -2070,6 +2070,60 @@ class SchemaManager:
             "ON youtube_video_attribution(episode_id, published_at DESC)"
         )
 
+    @staticmethod
+    def _migration_054_social_studio(conn: sqlite3.Connection) -> None:
+        """Store clip metadata and scheduled multi-platform clip posts."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_filename TEXT NOT NULL UNIQUE,
+                initials TEXT NOT NULL DEFAULT '',
+                guest_name TEXT NOT NULL DEFAULT '',
+                episode_id INTEGER,
+                topic TEXT NOT NULL,
+                duration_seconds REAL NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                size_bytes INTEGER,
+                bundle_upload_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'local'
+                    CHECK(status IN ('local', 'ready', 'failed')),
+                scheduled_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_clip_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                clip_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                text TEXT NOT NULL,
+                scheduled_for TIMESTAMP NOT NULL,
+                status TEXT NOT NULL DEFAULT 'scheduled'
+                    CHECK(status IN ('scheduled', 'sending', 'posted', 'failed', 'cancelled')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                provider_post_id TEXT NOT NULL DEFAULT '',
+                provider_permalink TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                idempotency_key TEXT NOT NULL UNIQUE,
+                next_attempt_at TIMESTAMP,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_at TIMESTAMP,
+                FOREIGN KEY (clip_id) REFERENCES social_clips(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_clip_posts_due "
+            "ON social_clip_posts(status, scheduled_for)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_clip_posts_clip "
+            "ON social_clip_posts(clip_id, scheduled_for)"
+        )
+
 
     @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -2130,6 +2184,7 @@ class SchemaManager:
             (51, "social_analytics_and_registry_cleanup", SchemaManager._migration_051_social_analytics),
             (52, "social_post_engagement", SchemaManager._migration_052_social_post_engagement),
             (53, "youtube_video_attribution", SchemaManager._migration_053_youtube_video_attribution),
+            (54, "social_studio", SchemaManager._migration_054_social_studio),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

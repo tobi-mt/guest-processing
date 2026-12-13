@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Social Studio · Mirror Talk</title>
+  <link rel="icon" href="/static/mirror-talk-logo.png" type="image/png">
+  <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
+  <link rel="stylesheet" href="/static/styles.css?v=20261213.1">
+  <link rel="stylesheet" href="/static/social.css?v=20261213.1">
+</head>
+<body>
+<main class="page-shell social-page">
+  <header class="hero social-hero">
+    <div>
+      <p class="eyebrow">Social Studio</p>
+      <h1>One clip. Every platform. Every day.</h1>
+      <p class="hero-copy">Short clips from each episode post daily from release through the following Monday. Media lives in Bundle.social; our database keeps only IDs and scheduling state.</p>
+    </div>
+    <nav class="social-nav" aria-label="Social Studio navigation">
+      <a class="dashboard-link" href="/dashboard">Dashboard</a>
+      <a class="dashboard-link" href="/insights">Podcast Reach</a>
+      <a class="dashboard-link" href="/partners">Partners</a>
+    </nav>
+  </header>
+
+  <section class="social-stats" aria-label="Social Studio summary">
+    <article><span>Clips</span><strong id="stat-clips">—</strong><small>in the library</small></article>
+    <article><span>Ready</span><strong id="stat-ready">—</strong><small>uploaded to Bundle</small></article>
+    <article><span>Scheduled</span><strong id="stat-scheduled">—</strong><small>waiting to publish</small></article>
+    <article><span>Posted</span><strong id="stat-posted">—</strong><small>live posts</small></article>
+    <article><span>Failed</span><strong id="stat-failed">—</strong><small>need attention</small></article>
+  </section>
+
+  <section class="panel" aria-labelledby="release-window-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Release window</p>
+        <h2 id="release-window-title">Schedule a guest’s daily clips</h2>
+        <p class="tool-copy">One short clip per day from the episode release date through the following Monday, across the selected platforms.</p>
+      </div>
+    </div>
+    <form id="release-window-form" class="social-window-form">
+      <label>Guest<select name="guest_name" id="window-guest" required></select></label>
+      <label>Start date<input type="date" name="start_date" id="window-start"></label>
+      <fieldset class="platform-checks" aria-label="Platforms">
+        <legend>Platforms</legend>
+        <label><input type="checkbox" name="platform" value="instagram" checked> Instagram</label>
+        <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
+        <label><input type="checkbox" name="platform" value="youtube" checked> YouTube Shorts</label>
+        <label><input type="checkbox" name="platform" value="facebook" checked> Facebook</label>
+        <label><input type="checkbox" name="platform" value="threads" checked> Threads</label>
+        <label><input type="checkbox" name="platform" value="linkedin" checked> LinkedIn</label>
+        <label><input type="checkbox" name="platform" value="bluesky" checked> Bluesky</label>
+      </fieldset>
+      <button class="primary-button" type="submit">Schedule release window</button>
+      <p id="window-message" class="message" aria-live="polite"></p>
+    </form>
+  </section>
+
+  <section class="panel" aria-labelledby="clip-library-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Clip library</p>
+        <h2 id="clip-library-title">Choose a clip to schedule</h2>
+        <p class="tool-copy">Only short clips (90 seconds or less) are eligible for daily posting. Long clips stay out of the queue.</p>
+      </div>
+      <div class="social-toolbar">
+        <label>Search<input id="clip-search" type="search" placeholder="Guest or topic" autocomplete="off"></label>
+        <label>Guest<select id="clip-guest"><option value="">All guests</option></select></label>
+        <label>Status<select id="clip-status"><option value="">All</option><option value="ready">Ready</option><option value="local">Upload needed</option></select></label>
+      </div>
+    </div>
+    <p id="social-message" class="message" aria-live="polite"></p>
+    <div id="clip-grid" class="clip-grid" aria-live="polite">Loading clips…</div>
+  </section>
+
+  <section class="panel" id="schedule-panel" hidden aria-labelledby="schedule-title">
+    <div class="section-heading">
+      <div><p class="eyebrow">Schedule clip</p><h2 id="schedule-title">Choose the time and platforms</h2></div>
+      <button id="schedule-close" class="ghost-button" type="button">Close</button>
+    </div>
+    <p id="schedule-clip-label" class="field-hint"></p>
+    <form id="schedule-form" class="social-schedule-form">
+      <input type="hidden" name="clip_id" id="schedule-clip-id">
+      <label>Date and time<input type="datetime-local" name="scheduled_for" id="schedule-time" required></label>
+      <fieldset class="platform-checks" aria-label="Platforms">
+        <legend>Platforms</legend>
+        <label><input type="checkbox" name="platform" value="instagram" checked> Instagram</label>
+        <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
+        <label><input type="checkbox" name="platform" value="youtube" checked> YouTube Shorts</label>
+        <label><input type="checkbox" name="platform" value="facebook" checked> Facebook</label>
+        <label><input type="checkbox" name="platform" value="threads" checked> Threads</label>
+        <label><input type="checkbox" name="platform" value="linkedin" checked> LinkedIn</label>
+        <label><input type="checkbox" name="platform" value="bluesky" checked> Bluesky</label>
+      </fieldset>
+      <label>Preview platform<select id="caption-platform"></select></label>
+      <label class="full-width">Caption<textarea id="caption-text" rows="6"></textarea></label>
+      <button class="primary-button" type="submit">Schedule post</button>
+    </form>
+  </section>
+
+  <section class="panel" aria-labelledby="queue-title">
+    <div class="section-heading">
+      <div><p class="eyebrow">Queue</p><h2 id="queue-title">Scheduled and recent posts</h2></div>
+    </div>
+    <div id="social-queue" class="social-queue" aria-live="polite">Loading queue…</div>
+  </section>
+</main>
+<script src="/static/performance-utils.js?v=20261212.2"></script>
+<script src="/static/workspace-shell.js?v=20261120.2" defer></script>
+<script src="/static/social.js?v=20261213.1"></script>
+</body>
+</html>
