@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261213.1">
   <link rel="stylesheet" href="/static/insights.css?v=20261213.1">
-  <link rel="stylesheet" href="/static/social.css?v=20261213.3">
+  <link rel="stylesheet" href="/static/social.css?v=20261213.4">
 </head>
 <body>
 <main class="page-shell social-page">
@@ -31,6 +31,15 @@
     <article><span>Scheduled</span><strong id="stat-scheduled">—</strong><small>waiting to publish</small></article>
     <article><span>Posted</span><strong id="stat-posted">—</strong><small>live posts</small></article>
     <article><span>Failed</span><strong id="stat-failed">—</strong><small>need attention</small></article>
+  </section>
+
+  <section class="panel" aria-labelledby="autopilot-title">
+    <div class="section-heading">
+      <div><p class="eyebrow">Automatic intake</p><h2 id="autopilot-title">New clips, matched and booked</h2><p class="tool-copy">The watcher reads your clips folder, matches each clip to this week's guest, and books the best time per platform. Unmatched clips wait here for a human decision.</p></div>
+      <span id="autopilot-summary" class="field-hint"></span>
+    </div>
+    <div id="autopilot-held" class="account-list" aria-live="polite"></div>
+    <div id="autopilot-events" class="account-list" aria-live="polite"></div>
   </section>
 
   <section class="panel" aria-labelledby="accounts-title">
@@ -133,6 +142,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261212.2"></script>
 <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
-<script src="/static/social.js?v=20261213.3"></script>
+<script src="/static/social.js?v=20261213.4"></script>
 </body>
 </html>

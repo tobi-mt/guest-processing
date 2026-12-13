@@ -244,6 +244,7 @@ class SocialStudio:
         scheduled_for: datetime,
         actor: str,
         captions: Optional[Dict[str, str]] = None,
+        allow_local_media: bool = False,
     ) -> Dict[str, Any]:
         requested = [platform for platform in platforms if platform in PLATFORM_LIMITS]
         if not requested:
@@ -256,7 +257,7 @@ class SocialStudio:
             if not clip:
                 raise SocialStudioError("Clip not found.")
             clip = dict(clip)
-            if not _clean(clip.get("bundle_upload_id")):
+            if not _clean(clip.get("bundle_upload_id")) and not allow_local_media:
                 raise SocialStudioError("This clip has not been uploaded to Bundle.social yet.")
             drafts = self.clip_drafts(clip)
             created = []
@@ -353,6 +354,31 @@ class SocialStudio:
                     claimed.append(dict(row))
             conn.commit()
         return claimed
+
+    def staging_needs(self, *, within_hours: int = 36) -> list[Dict[str, Any]]:
+        """Clips whose scheduled posts are close enough to need local media staged."""
+        cutoff = (datetime.now(timezone.utc) + timedelta(hours=max(1, int(within_hours)))).isoformat()
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT c.id AS clip_id, c.source_filename, c.source_path,
+                          MIN(p.scheduled_for) AS scheduled_for
+                   FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE p.status='scheduled' AND p.scheduled_for <= ?
+                   GROUP BY c.id ORDER BY scheduled_for""",
+                (cutoff,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def clip_has_pending_posts(self, clip_id: int) -> bool:
+        with connect_database(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT COUNT(*) FROM social_clip_posts
+                   WHERE clip_id=? AND status IN ('scheduled', 'sending')""",
+                (int(clip_id),),
+            ).fetchone()
+        return bool(row and row[0])
 
     def mark_posted(self, post_id: int, *, provider_post_id: str = "", provider_permalink: str = "") -> None:
         with connect_database(self.db_path) as conn:

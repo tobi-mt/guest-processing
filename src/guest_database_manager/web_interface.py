@@ -104,6 +104,7 @@ from guest_database_manager.first_party_publisher import (
     WordPressPublisher,
 )
 from guest_database_manager.social_media import SocialMediaStore, parse_range
+from guest_database_manager.social_ingest import SocialIngest, SocialIngestError
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -960,6 +961,7 @@ class GuestWebService:
         self.social_studio = SocialStudio(self.db_path)
         self.social_accounts = SocialAccountStore(self.db_path)
         self.social_media = SocialMediaStore(self.db_path)
+        self.social_ingest = SocialIngest(self.db_path)
         self.youtube_attribution = YouTubeAttributionCollector(
             self.db_path,
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
@@ -1250,10 +1252,12 @@ class GuestWebService:
             self._amplification_worker_thread.join(timeout=max(0.0, float(timeout_seconds)))
 
     def start_social_studio_worker(self, *, interval_seconds: float = 60.0) -> None:
-        """Publish due Social Studio clip posts through Bundle.social."""
+        """Publish due Social Studio clip posts through first-party accounts or Bundle.social."""
         client = self._bundle_social_client()
-        if not client:
-            logger.warning("Social Studio publisher not started: Bundle.social is not configured")
+        if not client and not self.social_accounts.list():
+            logger.warning(
+                "Social Studio publisher not started: no first-party account and no Bundle.social"
+            )
             return
         if self._social_studio_worker_thread and self._social_studio_worker_thread.is_alive():
             return
@@ -1266,6 +1270,19 @@ class GuestWebService:
                     for post in self.social_studio.claim_due_posts(limit=10):
                         attempts = int(post.get("attempts") or 0)
                         platform = str(post.get("platform") or "")
+                        if self._publish_first_party_post(post, attempts=attempts):
+                            continue
+                        if not client:
+                            self.social_studio.mark_failed(
+                                int(post["id"]),
+                                error=(
+                                    f"No connected publisher can post to {platform} yet. "
+                                    "Connect the account in Social Studio."
+                                ),
+                                terminal=attempts >= 3,
+                                attempts=attempts,
+                            )
+                            continue
                         try:
                             result = client.create_video_post(
                                 platform,
@@ -1317,6 +1334,48 @@ class GuestWebService:
             target=run, name="social-studio-publisher", daemon=True
         )
         self._social_studio_worker_thread.start()
+
+    def _publish_first_party_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
+        """Publish a due clip through a connected first-party account, when supported."""
+        platform = str(post.get("platform") or "").lower()
+        if platform != "bluesky":
+            return False
+        accounts = [
+            account for account in self.social_accounts.list()
+            if account["platform"] == "bluesky" and account["status"] == "connected"
+        ]
+        if not accounts:
+            return False
+        clip_id = int(post["clip_id"])
+        if not self.social_media.exists(clip_id):
+            self.social_studio.mark_failed(
+                int(post["id"]),
+                error="Waiting for the local agent to stage this clip.",
+                terminal=False,
+                attempts=0,
+            )
+            return True
+        media_path = self.social_media.path_for(clip_id)
+        try:
+            publisher = BlueskyPublisher(self.social_accounts.credentials(int(accounts[0]["id"])))
+            result = publisher.publish_video(
+                text=str(post.get("text") or ""),
+                video=media_path.read_bytes(),
+                alt=f"{post.get('topic') or 'Mirror Talk clip'} with {post.get('guest_name') or 'a guest'}",
+            )
+        except PublisherError as exc:
+            self.social_studio.mark_failed(
+                int(post["id"]), error=str(exc), terminal=attempts >= 3, attempts=attempts
+            )
+            return True
+        self.social_studio.mark_posted(
+            int(post["id"]),
+            provider_post_id=str(result.get("provider_post_id") or ""),
+            provider_permalink=str(result.get("provider_permalink") or ""),
+        )
+        if not self.social_studio.clip_has_pending_posts(clip_id):
+            self.social_media.delete(clip_id)
+        return True
 
     def stop_social_studio_worker(self, *, timeout_seconds: float = 5.0) -> None:
         if self._social_studio_worker_stop:
@@ -10006,6 +10065,29 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if request_path == "/api/social/posts/staging":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            try:
+                hours = int(self._query_params(self.path).get("within_hours") or 36)
+            except ValueError:
+                hours = 36
+            self._send_json(
+                HTTPStatus.OK,
+                {"clips": self.service.social_studio.staging_needs(within_hours=hours)},
+            )
+            return
+
+        if request_path == "/api/social/ingest":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            limit = max(1, min(200, int(self._query_params(self.path).get("limit") or 50)))
+            events, held = self.service.social_ingest.recent(limit=limit)
+            self._send_json(HTTPStatus.OK, {"events": events, "held": held})
+            return
+
         if request_path == "/api/social/library":
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
@@ -10906,6 +10988,32 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.CREATED,
                 {"clip_id": int(clip_text), "bytes": written, "path": self.service.social_media.signed_path(int(clip_text))},
             )
+            return
+
+        if self.path == "/api/social/ingest":
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            payload = self._read_json_payload()
+            items = payload.get("items")
+            if not isinstance(items, list) or not items:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Provide at least one clip to ingest."})
+                return
+            platform_names = payload.get("platforms")
+            if platform_names is not None and not isinstance(platform_names, list):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "platforms must be a list."})
+                return
+            actor = str((self._session_claims() or {}).get("sub") or "agent")
+            try:
+                result = self.service.social_ingest.ingest(
+                    items,
+                    actor=actor,
+                    auto_schedule=bool(payload.get("auto_schedule", True)),
+                    platforms=platform_names,
+                )
+            except SocialIngestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.CREATED, result)
             return
 
         if self.path == "/api/social/accounts":
@@ -12394,7 +12502,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             return "viewer"
         if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
-            "/api/social/posts/cancel", "/api/social/accounts"}:
+            "/api/social/posts/cancel", "/api/social/accounts", "/api/social/ingest"}:
             return "admin"
         if path.startswith("/api/social/media/"):
             return "admin"

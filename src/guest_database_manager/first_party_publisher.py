@@ -223,6 +223,61 @@ class BlueskyPublisher:
         }
 
 
+    def publish_video(self, *, text: str, video: bytes, alt: str = "") -> Dict[str, Any]:
+        """Publish a short clip with the Bluesky video embed."""
+        body = " ".join(str(text or "").split())
+        if not body:
+            raise PublisherError("A caption is required.")
+        if not video:
+            raise PublisherError("The clip file is empty.")
+        if len(video) > 100 * 1024 * 1024:
+            raise PublisherError("Bluesky accepts videos up to 100 MB.")
+        session = self._session()
+        token = _text(session.get("accessJwt"))
+        did = _text(session.get("did"))
+        try:
+            upload = requests.post(
+                f"{BLUESKY_BASE}/com.atproto.repo.uploadBlob",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "video/mp4"},
+                data=video,
+                timeout=180,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Bluesky could not accept the video.") from exc
+        if not upload.ok:
+            raise PublisherError(f"Bluesky rejected the video (HTTP {upload.status_code}).")
+        blob = (upload.json() or {}).get("blob")
+        if not blob:
+            raise PublisherError("Bluesky did not return a video reference.")
+        record: Dict[str, Any] = {
+            "$type": "app.bsky.feed.post",
+            "text": body[:300],
+            "createdAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "embed": {"$type": "app.bsky.embed.video", "video": blob},
+        }
+        if alt:
+            record["embed"]["alt"] = alt[:1000]
+        try:
+            response = requests.post(
+                f"{BLUESKY_BASE}/com.atproto.repo.createRecord",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"repo": did, "collection": "app.bsky.feed.post", "record": record},
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Bluesky could not publish the clip.") from exc
+        if not response.ok:
+            raise PublisherError(f"Bluesky rejected the clip (HTTP {response.status_code}).")
+        payload = response.json()
+        uri = _text(payload.get("uri"))
+        rkey = uri.rsplit("/", 1)[-1] if uri else ""
+        return {
+            "provider": "bluesky",
+            "provider_post_id": uri,
+            "provider_permalink": f"https://bsky.app/profile/{self.identifier}/post/{rkey}" if rkey else "",
+        }
+
+
 class WordPressPublisher:
     """WordPress REST publisher using an application password."""
 

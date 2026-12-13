@@ -2071,6 +2071,50 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_056_social_ingest(conn: sqlite3.Connection) -> None:
+        """Track automatic clip intake, guest matching, and learned time slots."""
+        for column, definition in (
+            ("content_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("source_path", "TEXT NOT NULL DEFAULT ''"),
+            ("match_confidence", "REAL NOT NULL DEFAULT 0"),
+            ("review_status", "TEXT NOT NULL DEFAULT 'ok'"),
+        ):
+            try:
+                conn.execute(f"ALTER TABLE social_clips ADD COLUMN {column} {definition}")
+            except sqlite3.OperationalError:
+                continue
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_social_clips_hash "
+            "ON social_clips(content_hash) WHERE content_hash != ''"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_ingest_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content_hash TEXT NOT NULL,
+                source_filename TEXT NOT NULL,
+                source_path TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL
+                    CHECK(status IN ('registered', 'duplicate', 'rejected', 'scheduled')),
+                reason TEXT NOT NULL DEFAULT '',
+                clip_id INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(content_hash, status)
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_time_slots (
+                platform TEXT NOT NULL,
+                weekday INTEGER NOT NULL,
+                hour INTEGER NOT NULL,
+                prior REAL NOT NULL DEFAULT 1.0,
+                learned REAL NOT NULL DEFAULT 1.0,
+                samples INTEGER NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (platform, weekday, hour)
+            )"""
+        )
+
+    @staticmethod
     def _migration_055_first_party_publisher(conn: sqlite3.Connection) -> None:
         """Store per-account publishing credentials for the first-party publisher."""
         conn.execute(
@@ -2210,6 +2254,7 @@ class SchemaManager:
             (53, "youtube_video_attribution", SchemaManager._migration_053_youtube_video_attribution),
             (54, "social_studio", SchemaManager._migration_054_social_studio),
             (55, "first_party_publisher", SchemaManager._migration_055_first_party_publisher),
+            (56, "social_ingest", SchemaManager._migration_056_social_ingest),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

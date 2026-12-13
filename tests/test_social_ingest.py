@@ -1,0 +1,159 @@
+from datetime import date
+
+from guest_database_manager.social_ingest import (
+    SocialIngest,
+    content_hash,
+    parse_initials,
+    parse_topic,
+    release_window,
+)
+
+
+def _episode(temp_db, *, release_date: str = "2099-01-05", guest: str = "Garth Delikan"):
+    episode_id, _ = temp_db.upsert_episode(
+        {
+            "guest_name": guest,
+            "episode_title": f"Soulful Conversation with {guest}",
+            "release_date": release_date,
+            "release_status": "scheduled",
+        }
+    )
+    return episode_id
+
+
+def _bluesky_account(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO social_accounts
+               (platform, account_label, username, credentials_ciphertext, status)
+               VALUES ('bluesky', 'Test Bluesky', 'test.bsky.social', 'cipher', 'connected')"""
+        )
+        conn.commit()
+
+
+def _clip(name: str, hash_value: str, *, duration: float = 45.0) -> dict:
+    return {
+        "filename": name,
+        "path": f"/clips/{name}",
+        "content_hash": hash_value,
+        "duration_seconds": duration,
+        "width": 1080,
+        "height": 1920,
+        "size_bytes": 50_000_000,
+    }
+
+
+def test_filename_parsing_maps_initials_and_topic():
+    assert parse_initials("GD - Faith in the Unknown.mp4") == "GD"
+    assert parse_initials("35 - Random clip.mp4") == ""
+    assert parse_initials("thereelconvos trailer.mp4") == ""
+    assert parse_topic("GD - Faith in the Unknown.mp4") == "Faith in the Unknown"
+    assert parse_topic("XB - Body and Mind A Two-Way Street.mp4") == "Body and Mind A Two-Way Street"
+
+
+def test_release_window_matches_social_studio():
+    assert release_window(date(2026, 12, 20)) == [
+        date(2026, 12, 20), date(2026, 12, 21),
+    ]
+    assert release_window(date(2026, 12, 15))[-1] == date(2026, 12, 21)
+
+
+def test_new_clip_registers_matches_guest_and_schedules(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest(
+        [_clip("GD - Faith in the Unknown.mp4", "hash-gd-1")],
+        actor="test",
+        platforms=["bluesky"],
+    )
+
+    entry = result["results"][0]
+    assert entry["status"] == "registered"
+    assert entry["guest"] == "Garth Delikan"
+    assert entry["confidence"] >= 0.8
+    assert entry["schedule"]["status"] == "scheduled"
+    slot = entry["schedule"]["slots"][0]
+    assert slot["platform"] == "bluesky"
+    assert slot["status"] == "scheduled"
+
+
+def test_duplicate_hash_is_not_posted_twice(temp_db):
+    _episode(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+    item = _clip("GD - Faith in the Unknown.mp4", "hash-dup")
+
+    first = ingest.ingest([item], actor="test", platforms=["bluesky"])
+    second = ingest.ingest([{**item, "filename": "GD - Renamed.mp4"}], actor="test", platforms=["bluesky"])
+
+    assert first["accepted"] == 1
+    assert second["duplicates"] == 1
+    assert second["accepted"] == 0
+
+
+def test_long_clip_is_rejected_and_never_scheduled(temp_db):
+    _episode(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest(
+        [_clip("GD - Overcoming Depression.mp4", "hash-long", duration=92.6)],
+        actor="test",
+        platforms=["bluesky"],
+    )
+
+    assert result["accepted"] == 0
+    assert "90 seconds" in result["results"][0]["reason"]
+
+
+def test_unknown_guest_is_held_for_review(temp_db):
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest([_clip("ZZ - Mystery.mp4", "hash-unknown")], actor="test")
+
+    entry = result["results"][0]
+    assert entry["status"] == "registered"
+    assert entry["review_status"] == "needs_review"
+    assert entry["schedule"]["status"] == "held_for_review"
+
+
+def test_one_clip_per_day_keeps_the_next_clip_on_a_new_day(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    first = ingest.ingest([_clip("GD - One.mp4", "hash-day-1")], actor="test", platforms=["bluesky"])
+    second = ingest.ingest([_clip("GD - Two.mp4", "hash-day-2")], actor="test", platforms=["bluesky"])
+
+    first_day = first["results"][0]["schedule"]["date"]
+    second_day = second["results"][0]["schedule"]["date"]
+    assert first_day != second_day
+
+
+def test_best_hour_prefers_learned_slots(temp_db):
+    ingest = SocialIngest(temp_db.db_path)
+    day = date(2026, 12, 16)
+    from guest_database_manager.db_connection import connect_database
+
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT INTO social_time_slots (platform, weekday, hour, prior, learned, samples)
+               VALUES ('bluesky', ?, 6, 1.0, 1.9, 5)""",
+            (day.weekday(),),
+        )
+        conn.commit()
+        assert ingest.best_hour(conn, "bluesky", day) == 6
+
+
+def test_content_hash_detects_identical_content(tmp_path):
+    first = tmp_path / "a.mp4"
+    second = tmp_path / "b.mp4"
+    first.write_bytes(b"x" * 5000)
+    second.write_bytes(b"x" * 5000)
+
+    assert content_hash(first) == content_hash(second)
+
+    second.write_bytes(b"x" * 5000 + b"y")
+    assert content_hash(first) != content_hash(second)

@@ -126,6 +126,25 @@
     $('#social-accounts').innerHTML = accounts.length ? accounts.map((account) => `<article class="account-row"><div><strong>${escape(account.account_label)}</strong><small>${escape(account.platform)} · ${escape(account.username || '')}</small></div><span class="queue-status ${account.status === 'connected' ? 'posted' : 'failed'}">${escape(account.status)}</span><button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button></article>`).join('') : '<p>No first-party accounts connected yet.</p>';
   }
 
+  async function loadAutopilot() {
+    try {
+      const payload = await request('/api/social/ingest?limit=12');
+      const held = payload.held || [];
+      const events = payload.events || [];
+      $('#autopilot-summary').textContent = held.length
+        ? `${held.length} waiting for you`
+        : events.length ? 'All clips matched' : 'No clips scanned yet';
+      $('#autopilot-held').innerHTML = held.length
+        ? held.map((clip) => `<article class="account-row"><div><strong>${escape(clip.source_filename)}</strong><small>${escape(clip.guest_name || 'Guest unknown')} · ${escape(clip.topic || '')}</small></div><span class="queue-status failed">needs review</span></article>`).join('')
+        : '';
+      $('#autopilot-events').innerHTML = events.length
+        ? events.slice(0, 8).map((event) => `<article class="account-row"><div><strong>${escape(event.source_filename)}</strong><small>${escape(event.reason || '')}</small></div><span class="queue-status ${event.status === 'duplicate' || event.status === 'rejected' ? 'failed' : 'posted'}">${escape(event.status)}</span></article>`).join('')
+        : '<p>No intake activity yet. Run <code>scripts/social_watch.py</code> on the Mac that holds the clips.</p>';
+    } catch (error) {
+      $('#autopilot-summary').textContent = 'Intake unavailable';
+    }
+  }
+
   async function loadAccounts() {
     renderAccounts(await request('/api/social/accounts'));
   }
@@ -151,6 +170,7 @@
       form.reset();
       renderAccountFields();
       await loadAccounts();
+    await loadAutopilot();
     } catch (error) {
       target.textContent = error.message;
     }

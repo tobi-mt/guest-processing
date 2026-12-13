@@ -1,0 +1,420 @@
+"""Automatic clip intake: watch-station matching, guest weeks, and best-time slots.
+
+A local agent fingerprints new files and posts only metadata here; the server
+matches each clip to a guest and episode, then schedules it at the learned best
+time for each platform. Media itself is staged separately and removed after use.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, Optional
+from zoneinfo import ZoneInfo
+
+from guest_database_manager.db_connection import connect_database
+from guest_database_manager.social_studio import (
+    ACTIVE_PLATFORMS,
+    MAX_CLIP_SECONDS,
+    SocialStudio,
+)
+
+AUDIENCE_TZ_ENV = "MIRROR_TALK_AUDIENCE_TZ"
+DEFAULT_AUDIENCE_TZ = "Europe/Berlin"
+
+GUEST_INITIALS = {
+    "BB": "Ben Barbic",
+    "BC": "Beatty Carmichael",
+    "CH": "Cristine Hull",
+    "DA": "Dale Atkinson",
+    "EB": "Eric Brotman",
+    "GD": "Garth Delikan",
+    "JB": "Justin Buonomo",
+    "JGH": "John Graham Harper",
+    "KA": "Kelsey Aida",
+    "MO": "Meredith Oke",
+    "MS": "Marty Simon",
+    "PAF": "Paige Arnof-Fenn",
+    "RR": "Richard Riccardi",
+    "SP": "Srini Pillay",
+    "TC": "Teesha Carter",
+    "XB": "Xenia Brandstetter",
+}
+
+# Local audience hours, highest weight first, used until real metrics exist.
+BEST_TIME_PRIORS = {
+    "instagram": [(11, 1.0), (12, 0.9), (19, 1.05), (20, 1.1), (21, 0.95)],
+    "tiktok": [(11, 0.95), (12, 0.9), (18, 1.0), (19, 1.1), (20, 1.05), (21, 0.95)],
+    "youtube": [(15, 1.0), (16, 1.05), (17, 1.0), (18, 0.9)],
+    "facebook": [(9, 1.0), (10, 1.05), (11, 0.95), (19, 0.9)],
+    "threads": [(9, 1.0), (10, 1.0), (12, 1.05), (13, 1.0), (15, 0.95)],
+    "bluesky": [(9, 1.0), (10, 1.05), (11, 0.95), (13, 0.9)],
+    "linkedin": [(8, 1.0), (9, 1.1), (10, 1.0)],
+    "x": [(9, 1.0), (12, 1.05), (17, 0.95)],
+    "pinterest": [(20, 1.05), (21, 1.0), (22, 0.9)],
+}
+
+CONFIDENCE_AUTO = 0.8
+
+
+class SocialIngestError(ValueError):
+    """A clip could not be accepted."""
+
+
+def audience_timezone() -> ZoneInfo:
+    name = os.environ.get(AUDIENCE_TZ_ENV, "").strip() or DEFAULT_AUDIENCE_TZ
+    try:
+        return ZoneInfo(name)
+    except Exception:  # pragma: no cover - invalid configuration falls back
+        return ZoneInfo(DEFAULT_AUDIENCE_TZ)
+
+
+def content_hash(path: str | Path, *, sample_bytes: int = 1024 * 1024) -> str:
+    """Fingerprint a file quickly: size plus head and tail so renames still match."""
+    file_path = Path(path)
+    size = file_path.stat().st_size
+    digest = hashlib.sha256(str(size).encode())
+    with file_path.open("rb") as handle:
+        digest.update(handle.read(sample_bytes))
+        if size > sample_bytes:
+            handle.seek(max(sample_bytes, size - sample_bytes))
+            digest.update(handle.read(sample_bytes))
+    return digest.hexdigest()
+
+
+def parse_initials(filename: str) -> str:
+    stem = Path(str(filename or "")).stem
+    prefix = stem.split(" - ", 1)[0].strip()
+    cleaned = "".join(character for character in prefix.upper() if character.isalpha())
+    return cleaned if 1 <= len(cleaned) <= 6 else ""
+
+
+def parse_topic(filename: str) -> str:
+    stem = Path(str(filename or "")).stem
+    _, _, topic = stem.partition(" - ")
+    return " ".join((topic or stem).replace("_", " ").split()).strip()
+
+
+def release_window(release_day: date) -> list[date]:
+    """Release day through the following Monday, inclusive."""
+    ahead = (7 - release_day.weekday()) % 7 or 7
+    return [release_day + timedelta(days=offset) for offset in range(ahead + 1)]
+
+
+class SocialIngest:
+    """Match new clips to guests and schedule them at the best time."""
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = str(db_path)
+        self.studio = SocialStudio(self.db_path)
+
+    # ------------------------------------------------------------------ intake
+    def ingest(
+        self,
+        items: Iterable[Dict[str, Any]],
+        *,
+        actor: str,
+        auto_schedule: bool = True,
+        platforms: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        results = []
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            for item in items:
+                try:
+                    results.append(self._ingest_one(conn, item, actor=actor))
+                except SocialIngestError as exc:
+                    results.append({"status": "rejected", "reason": str(exc), "filename": item.get("filename")})
+            conn.commit()
+        if auto_schedule:
+            for result in results:
+                if result.get("status") == "registered" and result.get("clip_id"):
+                    result["schedule"] = self.schedule_clip(
+                        int(result["clip_id"]), actor=actor, platforms=platforms
+                    )
+        accepted = sum(1 for result in results if result.get("status") == "registered")
+        duplicates = sum(1 for result in results if result.get("status") == "duplicate")
+        return {
+            "accepted": accepted,
+            "duplicates": duplicates,
+            "rejected": len(results) - accepted - duplicates,
+            "results": results,
+            "actor": actor,
+        }
+
+    def _ingest_one(self, conn: sqlite3.Connection, item: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
+        filename = " ".join(str(item.get("filename") or "").split())
+        if not filename:
+            raise SocialIngestError("A filename is required.")
+        try:
+            duration = float(item.get("duration_seconds") or 0)
+        except (TypeError, ValueError):
+            raise SocialIngestError("The clip duration is not valid.") from None
+        fingerprint = str(item.get("content_hash") or "").strip()
+        if not fingerprint:
+            raise SocialIngestError("A content fingerprint is required.")
+
+        existing = conn.execute(
+            "SELECT id FROM social_clips WHERE content_hash=? LIMIT 1", (fingerprint,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """INSERT OR IGNORE INTO social_ingest_events
+                   (content_hash, source_filename, source_path, status, reason, clip_id)
+                   VALUES (?, ?, ?, 'duplicate', 'This clip was already imported.', ?)""",
+                (fingerprint, filename, str(item.get("path") or ""), int(existing["id"])),
+            )
+            return {"status": "duplicate", "filename": filename, "clip_id": int(existing["id"])}
+
+        if duration > MAX_CLIP_SECONDS:
+            conn.execute(
+                """INSERT OR IGNORE INTO social_ingest_events
+                   (content_hash, source_filename, source_path, status, reason)
+                   VALUES (?, ?, ?, 'rejected', ?)""",
+                (fingerprint, filename, str(item.get("path") or ""), "Longer than 90 seconds."),
+            )
+            raise SocialIngestError("Longer than 90 seconds; long clips are never posted.")
+
+        initials = str(item.get("initials") or parse_initials(filename)).upper()
+        topic = " ".join(str(item.get("topic") or parse_topic(filename)).split())
+        guest, confidence = self._match_guest(conn, initials, item)
+        episode = self._match_episode(conn, guest) if guest else None
+
+        review = "ok"
+        if not guest:
+            review = "needs_review"
+            confidence = 0.0
+        if not episode:
+            review = "needs_review"
+            confidence = min(confidence, 0.7)
+
+        cursor = conn.execute(
+            """INSERT INTO social_clips
+               (source_filename, initials, guest_name, episode_id, topic, duration_seconds,
+                width, height, size_bytes, content_hash, source_path, status,
+                match_confidence, review_status, last_error, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, '', CURRENT_TIMESTAMP)
+               ON CONFLICT(source_filename) DO UPDATE SET
+                 initials=excluded.initials,
+                 guest_name=excluded.guest_name,
+                 episode_id=excluded.episode_id,
+                 topic=excluded.topic,
+                 duration_seconds=excluded.duration_seconds,
+                 width=excluded.width,
+                 height=excluded.height,
+                 size_bytes=excluded.size_bytes,
+                 content_hash=excluded.content_hash,
+                 source_path=excluded.source_path,
+                 match_confidence=excluded.match_confidence,
+                 review_status=excluded.review_status,
+                 updated_at=CURRENT_TIMESTAMP""",
+            (
+                filename,
+                initials[:8],
+                guest[:200],
+                int(episode["id"]) if episode else None,
+                topic[:300],
+                duration,
+                int(item["width"]) if item.get("width") else None,
+                int(item["height"]) if item.get("height") else None,
+                int(item["size_bytes"]) if item.get("size_bytes") else None,
+                fingerprint[:64],
+                str(item.get("path") or "")[:500],
+                round(confidence, 3),
+                review,
+            ),
+        )
+        clip_id = int(cursor.lastrowid) if cursor.lastrowid else int(
+            conn.execute("SELECT id FROM social_clips WHERE source_filename=?", (filename,)).fetchone()["id"]
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO social_ingest_events
+               (content_hash, source_filename, source_path, status, reason, clip_id)
+               VALUES (?, ?, ?, 'registered', ?, ?)""",
+            (
+                fingerprint,
+                filename,
+                str(item.get("path") or ""),
+                f"Matched {guest or 'unmapped guest'} ({confidence:.0%}).",
+                clip_id,
+            ),
+        )
+        return {
+            "status": "registered",
+            "filename": filename,
+            "clip_id": clip_id,
+            "guest": guest,
+            "episode_id": int(episode["id"]) if episode else None,
+            "confidence": round(confidence, 3),
+            "review_status": review,
+        }
+
+    @staticmethod
+    def _match_guest(conn: sqlite3.Connection, initials: str, item: Dict[str, Any]) -> tuple[str, float]:
+        explicit = " ".join(str(item.get("guest_name") or "").split())
+        if explicit:
+            row = conn.execute(
+                "SELECT guest_name FROM episodes WHERE lower(guest_name)=lower(?) LIMIT 1",
+                (explicit,),
+            ).fetchone()
+            return (str(row["guest_name"]) if row else explicit), 0.95
+        if initials in GUEST_INITIALS:
+            return GUEST_INITIALS[initials], 0.95
+        return "", 0.0
+
+    @staticmethod
+    def _match_episode(conn: sqlite3.Connection, guest: str) -> Optional[Dict[str, Any]]:
+        row = conn.execute(
+            """SELECT id, guest_name, release_date FROM episodes
+               WHERE lower(guest_name)=lower(?) ORDER BY release_date DESC LIMIT 1""",
+            (guest,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def recent(self, *, limit: int = 50) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            events = [dict(row) for row in conn.execute(
+                "SELECT * FROM social_ingest_events ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()]
+            held = [dict(row) for row in conn.execute(
+                """SELECT id, source_filename, guest_name, initials, topic, review_status,
+                          match_confidence, duration_seconds, created_at
+                   FROM social_clips WHERE review_status != 'ok'
+                   ORDER BY id DESC LIMIT ?""",
+                (int(limit),),
+            ).fetchall()]
+        return events, held
+
+    # -------------------------------------------------------------- scheduling
+    def schedule_clip(
+        self,
+        clip_id: int,
+        *,
+        actor: str,
+        platforms: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            clip = conn.execute("SELECT * FROM social_clips WHERE id=?", (int(clip_id),)).fetchone()
+            if not clip:
+                raise SocialIngestError("Clip not found.")
+            clip = dict(clip)
+            if str(clip.get("review_status") or "ok") != "ok":
+                return {"status": "held_for_review", "clip_id": int(clip_id),
+                        "reason": "Guest matching needs a human decision."}
+            if float(clip.get("duration_seconds") or 0) > MAX_CLIP_SECONDS:
+                return {"status": "rejected", "clip_id": int(clip_id), "reason": "Longer than 90 seconds."}
+            if not clip.get("guest_name") or not clip.get("episode_id"):
+                return {"status": "held_for_review", "clip_id": int(clip_id),
+                        "reason": "No episode matched yet."}
+            publishable = self._publishable_platforms(clip, conn)
+            if platforms is not None:
+                requested = {str(name).lower() for name in platforms}
+                publishable = [name for name in publishable if name in requested]
+            if not publishable:
+                return {"status": "waiting_for_platform", "clip_id": int(clip_id),
+                        "reason": "No connected publisher can post video for this clip yet."}
+            post_day = self._next_open_day(conn, str(clip["guest_name"]), clip)
+            slots = []
+            for index, platform in enumerate(publishable):
+                hour = self.best_hour(conn, platform, post_day)
+                moment = self._to_utc(post_day, hour, offset_minutes=index * 7)
+                try:
+                    created = self.studio.schedule_clip(
+                        int(clip_id),
+                        platforms=[platform],
+                        scheduled_for=moment,
+                        actor=actor,
+                        allow_local_media=True,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive
+                    slots.append({"platform": platform, "status": "error", "reason": str(exc)})
+                    continue
+                for row in created.get("created") or []:
+                    slots.append({
+                        "platform": platform,
+                        "status": "scheduled",
+                        "post_id": row["id"],
+                        "at": moment.isoformat(),
+                        "local_time": f"{hour:02d}:{(index * 7) % 60:02d}",
+                        "date": post_day.isoformat(),
+                    })
+            return {"status": "scheduled" if slots else "nothing_to_do", "clip_id": int(clip_id),
+                    "date": post_day.isoformat(), "slots": slots}
+
+    def _publishable_platforms(self, clip: Dict[str, Any], conn: sqlite3.Connection) -> list[str]:
+        if str(clip.get("bundle_upload_id") or "").strip():
+            return [name for name in ACTIVE_PLATFORMS]
+        stages = {row["platform"] for row in conn.execute(
+            "SELECT platform FROM social_accounts WHERE status='connected'"
+        ).fetchall()}
+        supported = [name for name in ACTIVE_PLATFORMS if name in stages]
+        return supported
+
+    def _next_open_day(self, conn: sqlite3.Connection, guest: str, clip: Dict[str, Any]) -> date:
+        today = datetime.now(audience_timezone()).date()
+        row = conn.execute(
+            "SELECT release_date FROM episodes WHERE id=?", (int(clip["episode_id"]),)
+        ).fetchone()
+        release = date.fromisoformat(str(row["release_date"])[:10]) if row and row["release_date"] else today
+        window = release_window(release)
+        if window[-1] < today:
+            window = [today + timedelta(days=offset) for offset in range(7)]
+        used = {
+            str(item["day"])
+            for item in conn.execute(
+                """SELECT substr(p.scheduled_for, 1, 10) AS day
+                   FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE lower(c.guest_name)=lower(?)
+                     AND p.status IN ('scheduled', 'sending', 'posted')""",
+                (guest,),
+            ).fetchall()
+        }
+        for day in window:
+            if day >= today and day.isoformat() not in used:
+                return day
+        return max(today, window[-1])
+
+    def best_hour(self, conn: sqlite3.Connection, platform: str, day: date) -> int:
+        learned = conn.execute(
+            """SELECT hour, learned, samples FROM social_time_slots
+               WHERE platform=? AND weekday=? AND samples >= 3
+               ORDER BY learned DESC LIMIT 1""",
+            (platform, day.weekday()),
+        ).fetchone()
+        if learned:
+            return int(learned[0])
+        priors = BEST_TIME_PRIORS.get(platform) or [(19, 1.0)]
+        # Rotate the starting point by weekday so identical platform sets vary.
+        index = day.weekday() % len(priors)
+        ordered = priors[index:] + priors[:index]
+        return int(max(ordered, key=lambda item: item[1])[0])
+
+    @staticmethod
+    def _to_utc(day: date, hour: int, *, offset_minutes: int = 0) -> datetime:
+        local = datetime(day.year, day.month, day.day, hour % 24, offset_minutes % 60,
+                         tzinfo=audience_timezone())
+        return local.astimezone(timezone.utc)
+
+    # ---------------------------------------------------------------- learning
+    @staticmethod
+    def record_slot_result(
+        conn: sqlite3.Connection, *, platform: str, posted_at: datetime, score: float
+    ) -> None:
+        """Feed a post's relative performance back into the slot model."""
+        local = posted_at.astimezone(audience_timezone())
+        conn.execute(
+            """INSERT INTO social_time_slots (platform, weekday, hour, prior, learned, samples, updated_at)
+               VALUES (?, ?, ?, 1.0, ?, 1, CURRENT_TIMESTAMP)
+               ON CONFLICT(platform, weekday, hour) DO UPDATE SET
+                 samples=social_time_slots.samples + 1,
+                 learned=((social_time_slots.learned * social_time_slots.samples) + excluded.learned)
+                         / (social_time_slots.samples + 1),
+                 updated_at=CURRENT_TIMESTAMP""",
+            (platform, local.weekday(), local.hour, max(0.0, min(2.0, float(score)))),
+        )
