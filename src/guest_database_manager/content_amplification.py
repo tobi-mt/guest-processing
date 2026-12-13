@@ -220,6 +220,8 @@ class ContentAmplification:
         if description.casefold() == title.casefold():
             description = ""
         description = description[:240]
+        if not description:
+            description = "A slower, more honest conversation about the things that shape us."
         release_text = str(record.get("release_date") or "")[:10]
         try:
             release_day = datetime.fromisoformat(release_text).date()
@@ -298,7 +300,7 @@ class ContentAmplification:
         y += 30
 
         guest_font = self._card_font(30 if height > width else 24, weight="bold")
-        guest_line = f"with {guest}" if guest else ("A Mirror Talk series" if is_series else "")
+        guest_line = f"with {guest[:52]}" if guest else ("A Mirror Talk series" if is_series else "")
         if guest_line:
             draw.text((margin, y), guest_line, font=guest_font, fill=self.PALETTE["peach"])
             y += int((30 if height > width else 24) * 1.55)
@@ -879,6 +881,8 @@ class ContentAmplification:
             body = body.split(". ", 1)[1]
         body = re.sub(r"\bexplores explore\b", "explores", body)
         body = re.sub(r"\s+", " ", body).strip()
+        if not body:
+            body = "A slower, more honest conversation about the things that shape us."
 
         category_label = _text(category)
         category_tag = "#" + "".join(part for part in category_label.title() if part.isalnum()) if category_label else ""
