@@ -8,15 +8,18 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261213.1">
   <link rel="stylesheet" href="/static/insights.css?v=20261213.1">
-  <link rel="stylesheet" href="/static/social.css?v=20261213.5">
+  <link rel="stylesheet" href="/static/social.css?v=20261214.1">
 </head>
 <body>
 <main class="page-shell social-page">
   <header class="hero social-hero">
-    <div>
+    <div class="social-hero-copy">
       <p class="eyebrow">Social Studio</p>
-      <h1>One clip. Every platform. Every day.</h1>
-      <p class="hero-copy">Short clips from each episode post daily from release through the following Monday. Media lives in Bundle.social; our database keeps only IDs and scheduling state.</p>
+      <h1>Your clips, already handled.</h1>
+      <p class="hero-copy">Drop a clip in the folder and it is matched to the guest, scheduled for the best moment, and published. You only step in when something looks wrong.</p>
+      <div id="hero-status" class="hero-status" aria-live="polite">
+        <span class="status-chip neutral">Reading the studio…</span>
+      </div>
     </div>
     <nav class="social-nav" aria-label="Social Studio navigation">
       <a class="dashboard-link" href="/dashboard">Dashboard</a>
@@ -25,67 +28,92 @@
     </nav>
   </header>
 
-  <section class="social-stats" aria-label="Social Studio summary">
-    <article><span>Clips</span><strong id="stat-clips">—</strong><small>in the library</small></article>
-    <article><span>Ready</span><strong id="stat-ready">—</strong><small>uploaded to Bundle</small></article>
-    <article><span>Scheduled</span><strong id="stat-scheduled">—</strong><small>waiting to publish</small></article>
-    <article><span>Posted</span><strong id="stat-posted">—</strong><small>live posts</small></article>
-    <article><span>Failed</span><strong id="stat-failed">—</strong><small>need attention</small></article>
+  <section class="social-status-grid" aria-label="Publishing status">
+    <article class="status-card status-card-primary">
+      <p class="eyebrow">Next post</p>
+      <strong id="stat-next">—</strong>
+      <small id="stat-next-when">Loading the schedule…</small>
+    </article>
+    <article class="status-card">
+      <p class="eyebrow">Queued</p>
+      <strong id="stat-scheduled">—</strong>
+      <small>posts waiting to publish</small>
+    </article>
+    <article class="status-card">
+      <p class="eyebrow">Accounts</p>
+      <strong id="stat-accounts">—</strong>
+      <small>platforms connected</small>
+    </article>
+    <article class="status-card">
+      <p class="eyebrow">Needs you</p>
+      <strong id="stat-attention">—</strong>
+      <small>clips waiting for a decision</small>
+    </article>
   </section>
 
-  <section class="panel" aria-labelledby="autopilot-title">
+  <section class="panel autopilot-panel" aria-labelledby="autopilot-title">
     <div class="section-heading">
-      <div><p class="eyebrow">Automatic intake</p><h2 id="autopilot-title">New clips, matched and booked</h2><p class="tool-copy">The watcher reads your clips folder, matches each clip to this week's guest, and books the best time per platform. Unmatched clips wait here for a human decision.</p></div>
-      <span id="autopilot-summary" class="field-hint"></span>
+      <div>
+        <p class="eyebrow">Autopilot</p>
+        <h2 id="autopilot-title">Matched, booked, and watched</h2>
+        <p class="tool-copy">Only the current release week posts automatically. Archive clips wait, long clips never post, and anything unmatched asks you first.</p>
+      </div>
+      <span id="autopilot-summary" class="status-chip neutral">Loading…</span>
     </div>
-    <div id="autopilot-held" class="account-list" aria-live="polite"></div>
-    <div id="autopilot-events" class="account-list" aria-live="polite"></div>
+    <div class="autopilot-layout">
+      <div class="autopilot-column">
+        <h3 class="autopilot-heading">Upcoming</h3>
+        <ol id="autopilot-timeline" class="timeline" aria-live="polite">
+          <li class="timeline-empty">Loading the next posts…</li>
+        </ol>
+      </div>
+      <div class="autopilot-column">
+        <h3 class="autopilot-heading">Waiting for you</h3>
+        <div id="autopilot-held" class="stack-list" aria-live="polite"></div>
+        <details class="autopilot-activity">
+          <summary>Recent intake activity</summary>
+          <div id="autopilot-events" class="stack-list" aria-live="polite"></div>
+        </details>
+      </div>
+    </div>
   </section>
 
   <section class="panel" aria-labelledby="accounts-title">
     <div class="section-heading">
-      <div><p class="eyebrow">First-party accounts</p><h2 id="accounts-title">Connect platforms directly</h2><p class="tool-copy">Phase A: Bluesky and WordPress. No Bundle team limits; credentials are encrypted at rest.</p></div>
-      <span id="accounts-summary" class="field-hint"></span>
+      <div>
+        <p class="eyebrow">Accounts</p>
+        <h2 id="accounts-title">Connected platforms</h2>
+        <p class="tool-copy">Connect each platform once. The setup fields disappear as soon as it is live, and credentials stay encrypted.</p>
+      </div>
+      <span id="accounts-summary" class="status-chip neutral">Loading…</span>
     </div>
-    <div id="social-accounts" class="account-list" aria-live="polite">Loading accounts…</div>
-    <form id="account-form" class="social-account-form">
-      <label>Platform<select id="account-platform" name="platform"><option value="bluesky">Bluesky</option><option value="wordpress">WordPress</option></select></label>
-      <label>Label<input name="account_label" placeholder="e.g. Mirror Talk Bluesky" required></label>
-      <div id="account-fields"></div>
-      <button class="primary-button" type="submit">Connect account</button>
-      <p id="account-message" class="message" aria-live="polite"></p>
-    </form>
-  </section>
-
-  <section class="panel" aria-labelledby="auto-publish-title">
-    <div class="section-heading">
-      <div><p class="eyebrow">Auto-publish</p><h2 id="auto-publish-title">Approved reach content</h2><p class="tool-copy">Episode-level opportunities and the safe auto-publish queue live here now. Drafts are prepared for review; nothing is posted without approval unless the auto-publish guardrails allow it.</p></div>
-      <button id="amplification-refresh" class="secondary-button" type="button">Refresh opportunities</button>
+    <div id="social-accounts" class="platform-grid" aria-live="polite">Loading accounts…</div>
+    <div id="connect-wrap" class="connect-wrap" hidden>
+      <button id="connect-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="account-form">Connect another platform</button>
+      <form id="account-form" class="social-account-form" hidden>
+        <label>Platform<select id="account-platform" name="platform"></select></label>
+        <label>Account label<input name="account_label" placeholder="e.g. Mirror Talk Bluesky" required></label>
+        <div id="account-fields" class="account-fields"></div>
+        <button class="primary-button" type="submit">Connect account</button>
+        <p id="account-message" class="message" aria-live="polite"></p>
+      </form>
     </div>
-    <div id="amplification-opportunities">Loading amplification opportunities…</div>
+    <p id="accounts-note" class="field-hint"></p>
   </section>
 
   <section class="panel" aria-labelledby="release-window-title">
     <div class="section-heading">
       <div>
-        <p class="eyebrow">Release window</p>
-        <h2 id="release-window-title">Schedule a guest’s daily clips</h2>
-        <p class="tool-copy">One short clip per day from the episode release date through the following Monday, across the selected platforms.</p>
+        <p class="eyebrow">Release week</p>
+        <h2 id="release-window-title">Book a guest’s daily clips</h2>
+        <p class="tool-copy">One short clip per day from release through the following Monday. Autopilot already does this; use this when you want to book a guest by hand.</p>
       </div>
+      <button id="window-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="release-window-form">Book manually</button>
     </div>
-    <form id="release-window-form" class="social-window-form">
+    <form id="release-window-form" class="social-window-form" hidden>
       <label>Guest<select name="guest_name" id="window-guest" required></select></label>
       <label>Start date<input type="date" name="start_date" id="window-start"></label>
-      <fieldset class="platform-checks" aria-label="Platforms">
-        <legend>Platforms</legend>
-        <label><input type="checkbox" name="platform" value="instagram" checked> Instagram</label>
-        <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
-        <label><input type="checkbox" name="platform" value="youtube" checked> YouTube Shorts</label>
-        <label><input type="checkbox" name="platform" value="facebook" checked> Facebook</label>
-        <label><input type="checkbox" name="platform" value="threads" checked> Threads</label>
-        <label><input type="checkbox" name="platform" value="linkedin" checked> LinkedIn</label>
-        <label><input type="checkbox" name="platform" value="bluesky" checked> Bluesky</label>
-      </fieldset>
+      <div id="window-platforms" class="platform-checks" role="group" aria-label="Platforms"></div>
       <button class="primary-button" type="submit">Schedule release window</button>
       <p id="window-message" class="message" aria-live="polite"></p>
     </form>
@@ -95,13 +123,13 @@
     <div class="section-heading">
       <div>
         <p class="eyebrow">Clip library</p>
-        <h2 id="clip-library-title">Choose a clip to schedule</h2>
-        <p class="tool-copy">Only short clips (90 seconds or less) are eligible for daily posting. Long clips stay out of the queue.</p>
+        <h2 id="clip-library-title">Every short clip</h2>
+        <p class="tool-copy">Only clips of 90 seconds or less are eligible. Long clips stay here for reference and never enter the queue.</p>
       </div>
       <div class="social-toolbar">
         <label>Search<input id="clip-search" type="search" placeholder="Guest or topic" autocomplete="off"></label>
         <label>Guest<select id="clip-guest"><option value="">All guests</option></select></label>
-        <label>Status<select id="clip-status"><option value="">All</option><option value="ready">Ready</option><option value="local">Upload needed</option></select></label>
+        <label>Status<select id="clip-status"><option value="">All</option><option value="ready">Ready</option><option value="local">Waiting for media</option></select></label>
       </div>
     </div>
     <p id="social-message" class="message" aria-live="polite"></p>
@@ -117,17 +145,8 @@
     <form id="schedule-form" class="social-schedule-form">
       <input type="hidden" name="clip_id" id="schedule-clip-id">
       <label>Date and time<input type="datetime-local" name="scheduled_for" id="schedule-time" required></label>
-      <fieldset class="platform-checks" aria-label="Platforms">
-        <legend>Platforms</legend>
-        <label><input type="checkbox" name="platform" value="instagram" checked> Instagram</label>
-        <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
-        <label><input type="checkbox" name="platform" value="youtube" checked> YouTube Shorts</label>
-        <label><input type="checkbox" name="platform" value="facebook" checked> Facebook</label>
-        <label><input type="checkbox" name="platform" value="threads" checked> Threads</label>
-        <label><input type="checkbox" name="platform" value="linkedin" checked> LinkedIn</label>
-        <label><input type="checkbox" name="platform" value="bluesky" checked> Bluesky</label>
-      </fieldset>
-      <label>Preview platform<select id="caption-platform"></select></label>
+      <div id="schedule-platforms" class="platform-checks" role="group" aria-label="Platforms"></div>
+      <label>Caption preview<select id="caption-platform"></select></label>
       <label class="full-width">Caption<textarea id="caption-text" rows="6"></textarea></label>
       <button class="primary-button" type="submit">Schedule post</button>
     </form>
@@ -136,12 +155,29 @@
   <section class="panel" aria-labelledby="queue-title">
     <div class="section-heading">
       <div><p class="eyebrow">Queue</p><h2 id="queue-title">Scheduled and recent posts</h2></div>
+      <span id="queue-summary" class="status-chip neutral">Loading…</span>
     </div>
     <div id="social-queue" class="social-queue" aria-live="polite">Loading queue…</div>
   </section>
+
+  <details class="panel panel-collapsible">
+    <summary>
+      <span><span class="eyebrow">Opportunity drafts</span> <strong>Ready-to-send episode drafts</strong></span>
+      <span class="field-hint">Optional · nothing posts without you</span>
+    </summary>
+    <div class="panel-collapsible-body">
+      <div class="section-heading">
+        <div>
+          <p class="tool-copy">Episode-level opportunities with copy-ready drafts. Use them when a conversation deserves an extra push beyond the daily clips.</p>
+        </div>
+        <button id="amplification-refresh" class="secondary-button" type="button">Refresh opportunities</button>
+      </div>
+      <div id="amplification-opportunities">Loading amplification opportunities…</div>
+    </div>
+  </details>
 </main>
 <script src="/static/performance-utils.js?v=20261212.2"></script>
 <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
-<script src="/static/social.js?v=20261213.5"></script>
+<script src="/static/social.js?v=20261214.1"></script>
 </body>
 </html>

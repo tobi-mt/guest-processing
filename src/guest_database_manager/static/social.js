@@ -34,13 +34,89 @@
     target.className = `message ${tone}`.trim();
   }
 
+  const PUBLISH_PLATFORMS = ['instagram', 'tiktok', 'youtube', 'facebook', 'threads', 'linkedin', 'bluesky'];
+  const CONNECT_PLATFORMS = {
+    bluesky: {
+      label: 'Bluesky',
+      mark: 'BS',
+      fields: [
+        ['identifier', 'Bluesky handle', 'mirrortalk.bsky.social'],
+        ['app_password', 'App password', 'xxxx-xxxx-xxxx-xxxx'],
+      ],
+    },
+    wordpress: {
+      label: 'WordPress',
+      mark: 'WP',
+      publishing: false,
+      fields: [
+        ['base_url', 'Site URL', 'https://mirrortalkpodcast.com'],
+        ['username', 'WordPress username', ''],
+        ['app_password', 'Application password', ''],
+      ],
+    },
+  };
+  const platformMarks = { instagram: 'IG', tiktok: 'TT', youtube: 'YT', facebook: 'FB', threads: 'TH', linkedin: 'LI', bluesky: 'BS', x: 'X', pinterest: 'PIN', tumblr: 'TB', wordpress: 'WP' };
+  let accountState = { accounts: [], supported: [], connected: new Set() };
+  let heldCount = 0;
+
+  function chip(text, tone = 'neutral') {
+    const span = document.createElement('span');
+    span.className = `status-chip ${tone}`;
+    span.textContent = text;
+    return span;
+  }
+
   function renderStats() {
     const stats = library.stats || {};
-    $('#stat-clips').textContent = number(stats.clips);
-    $('#stat-ready').textContent = number(stats.ready);
-    $('#stat-scheduled').textContent = number(stats.scheduled);
-    $('#stat-posted').textContent = number(stats.posted);
-    $('#stat-failed').textContent = number(stats.failed);
+    const set = (selector, value) => {
+      const target = $(selector);
+      if (target) target.textContent = value;
+    };
+    set('#stat-scheduled', number(stats.scheduled));
+    set('#stat-accounts', number(accountState.accounts.length));
+  }
+
+  function nextScheduled() {
+    const posts = (library.queue || [])
+      .filter((post) => post.status === 'scheduled' && post.scheduled_for)
+      .sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for));
+    return posts[0] || null;
+  }
+
+  function renderNextPost() {
+    const post = nextScheduled();
+    const when = $('#stat-next-when');
+    const value = $('#stat-next');
+    if (!post) {
+      if (value) value.textContent = 'Nothing queued';
+      if (when) when.textContent = 'Autopilot will book the next clip automatically.';
+      return;
+    }
+    const date = new Date(post.scheduled_for);
+    if (value) {
+      value.textContent = date.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+    }
+    if (when) {
+      when.textContent = `${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} · ${post.guest_name || 'Mirror Talk'} · ${labels[post.platform] || post.platform}`;
+    }
+  }
+
+  function renderHero() {
+    const target = $('#hero-status');
+    if (!target) return;
+    target.replaceChildren();
+    const waiting = Number((library.stats || {}).failed || 0) + heldCount;
+    const connected = accountState.accounts.length;
+    target.append(
+      chip(connected ? `Autopilot active · ${connected} account${connected === 1 ? '' : 's'}` : 'Autopilot waiting for a platform', connected ? 'success' : 'warning'),
+      chip(`${number((library.stats || {}).scheduled)} queued`),
+    );
+    const post = nextScheduled();
+    if (post) {
+      const date = new Date(post.scheduled_for);
+      target.append(chip(`Next ${date.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} · ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`));
+    }
+    if (waiting) target.append(chip(`${waiting} waiting for you`, 'warning'));
   }
 
   function renderGuestOptions() {
@@ -67,12 +143,16 @@
   function clipCard(clip) {
     const short = Number(clip.duration_seconds) <= 90;
     const ready = clip.status === 'ready' && Boolean(clip.bundle_upload_id);
-    const next = clip.next_post_at ? `Next ${formatDate(clip.next_post_at)}` : 'Not scheduled';
+    const next = clip.next_post_at ? `Next ${formatDate(clip.next_post_at)}` : 'Autopilot books this clip when its week opens.';
+    const labelsForStatus = { ready: 'Ready', local: 'Waiting for media', failed: 'Failed' };
+    const hint = short
+      ? (ready ? '' : 'Autopilot stages and publishes this clip automatically.')
+      : 'Long clips are never posted.';
     return `<article class="clip-card" data-clip="${clip.id}" data-search="${escape(`${clip.guest_name} ${clip.topic} ${clip.source_filename}`.toLowerCase())}" data-guest="${escape(clip.guest_name || '')}" data-status="${escape(clip.status)}">
-      <header><div><p class="eyebrow">${escape(clip.guest_name || clip.initials || 'Unassigned')}</p><h3>${escape(clip.topic)}</h3><p>${escape(clip.source_filename)}</p></div><span class="clip-status ${escape(clip.status)}">${ready ? 'Ready' : clip.status === 'local' ? 'Upload needed' : 'Failed'}</span></header>
+      <header><div><p class="eyebrow">${escape(clip.guest_name || clip.initials || 'Unassigned')}</p><h3>${escape(clip.topic)}</h3><p>${escape(clip.source_filename)}</p></div><span class="clip-status ${escape(clip.status)}">${escape(labelsForStatus[clip.status] || 'Failed')}</span></header>
       <div class="clip-meta"><span>${Number(clip.duration_seconds || 0).toFixed(1)}s</span><span>${escape(String(clip.width || ''))}×${escape(String(clip.height || ''))}</span><span>${short ? 'Short clip' : 'Long — excluded'}</span><span>${number(clip.scheduled_count)} scheduled</span></div>
       <p class="field-hint">${escape(next)}</p>
-      <div class="clip-actions">${ready && short ? `<button class="primary-button" type="button" data-schedule-clip="${clip.id}">Schedule</button>` : `<span class="field-hint">${ready ? 'Long clips are not posted.' : 'Upload to Bundle to enable scheduling.'}</span>`}</div>
+      <div class="clip-actions">${ready && short ? `<button class="primary-button" type="button" data-schedule-clip="${clip.id}">Schedule</button>` : `<span class="field-hint">${escape(hint)}</span>`}</div>
     </article>`;
   }
 
@@ -98,32 +178,112 @@
   function renderQueue() {
     const rows = library.queue || [];
     const target = $('#social-queue');
-    target.innerHTML = rows.length ? rows.slice(0, 60).map((post) => `<article class="queue-row"><div><strong>${escape(post.topic)}</strong><small>${escape(post.guest_name || '')} · ${escape(labels[post.platform] || post.platform)} · ${formatDate(post.scheduled_for)}</small><div class="queue-meta"><span class="queue-status ${escape(post.status)}">${escape(post.status)}</span>${post.provider_permalink ? `<a class="inline-link" href="${escape(post.provider_permalink)}" target="_blank" rel="noopener">View post</a>` : ''}${post.last_error ? `<span>${escape(post.last_error)}</span>` : ''}</div></div><div>${post.status === 'scheduled' ? `<button class="ghost-button" type="button" data-cancel-post="${post.id}">Cancel</button>` : ''}</div></article>`).join('') : '<p>No scheduled or recent posts yet.</p>';
+    const summary = $('#queue-summary');
+    const scheduled = rows.filter((post) => post.status === 'scheduled').length;
+    const failed = rows.filter((post) => post.status === 'failed').length;
+    if (summary) {
+      summary.textContent = failed
+        ? `${number(scheduled)} scheduled · ${number(failed)} failed`
+        : `${number(scheduled)} scheduled`;
+      summary.className = `status-chip ${failed ? 'danger' : 'neutral'}`;
+    }
+    if (!rows.length) {
+      target.innerHTML = '<p class="stack-empty">Nothing scheduled yet. Autopilot fills this as soon as a guest week opens.</p>';
+      return;
+    }
+    const groups = new Map();
+    rows.slice(0, 60).forEach((post) => {
+      const key = String(post.scheduled_for || '').slice(0, 10);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(post);
+    });
+    target.innerHTML = [...groups.entries()].map(([day, posts]) => {
+      const heading = day ? new Date(`${day}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' }) : 'Unscheduled';
+      return `<section class="queue-group"><h3 class="queue-day">${escape(heading)} <span class="field-hint">${posts.length} post${posts.length === 1 ? '' : 's'}</span></h3>${posts.map((post) => `<article class="queue-row"><div><strong>${escape(post.topic)}</strong><small>${escape(post.guest_name || '')} · ${escape(labels[post.platform] || post.platform)} · ${formatDate(post.scheduled_for)}</small><div class="queue-meta"><span class="queue-status ${escape(post.status)}">${escape(post.status)}</span>${post.provider_permalink ? `<a class="inline-link" href="${escape(post.provider_permalink)}" target="_blank" rel="noopener">View post</a>` : ''}${post.last_error ? `<span>${escape(post.last_error)}</span>` : ''}</div></div><div>${post.status === 'scheduled' ? `<button class="ghost-button" type="button" data-cancel-post="${post.id}">Cancel</button>` : ''}</div></article>`).join('')}</section>`;
+    }).join('');
   }
 
-  const accountFields = {
-    bluesky: [
-      ['identifier', 'Bluesky handle', 'mirrortalk.bsky.social'],
-      ['app_password', 'App password', 'xxxx-xxxx-xxxx-xxxx'],
-    ],
-    wordpress: [
-      ['base_url', 'Site URL', 'https://mirrortalkpodcast.com'],
-      ['username', 'WordPress username', ''],
-      ['app_password', 'Application password', ''],
-    ],
-  };
+  function renderPlatformChecks(containerId) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    const connected = accountState.connected;
+    container.innerHTML = PUBLISH_PLATFORMS.map((platform) => {
+      const isConnected = connected.has(platform);
+      return `<label class="platform-check ${isConnected ? '' : 'unavailable'}"><input type="checkbox" name="platform" value="${platform}" ${isConnected ? 'checked' : 'disabled'}> ${escape(labels[platform])}${isConnected ? '' : ' <small>connect first</small>'}</label>`;
+    }).join('');
+  }
 
   function renderAccountFields() {
-    const platform = $('#account-platform').value;
-    $('#account-fields').innerHTML = (accountFields[platform] || []).map(([name, label, placeholder]) =>
+    const select = $('#account-platform');
+    const platform = select.value;
+    const config = CONNECT_PLATFORMS[platform] || { fields: [] };
+    $('#account-fields').innerHTML = config.fields.map(([name, label, placeholder]) =>
       `<label>${escape(label)}<input name="${name}" placeholder="${escape(placeholder)}" ${name === 'app_password' ? 'type="password"' : ''} required></label>`
     ).join('');
   }
 
+  function openConnectForm(platform) {
+    const wrap = $('#connect-wrap');
+    const form = $('#account-form');
+    const toggle = $('#connect-toggle');
+    if (!wrap || !form) return;
+    const available = accountState.supported.filter((name) => !accountState.connected.has(name));
+    if (!available.length) return;
+    wrap.hidden = false;
+    form.hidden = false;
+    toggle?.setAttribute('aria-expanded', 'true');
+    const select = $('#account-platform');
+    select.value = platform && available.includes(platform) ? platform : available[0];
+    renderAccountFields();
+    form.querySelector('[name="account_label"]')?.focus();
+  }
+
+  function updateConnectAvailability() {
+    const wrap = $('#connect-wrap');
+    const note = $('#accounts-note');
+    const select = $('#account-platform');
+    const available = accountState.supported.filter((name) => !accountState.connected.has(name));
+    if (select) {
+      select.innerHTML = available.map((name) => `<option value="${name}">${escape(CONNECT_PLATFORMS[name]?.label || name)}</option>`).join('');
+    }
+    if (wrap) wrap.hidden = available.length === 0;
+    if (note) {
+      const future = PUBLISH_PLATFORMS.filter((name) => !accountState.supported.includes(name) && !accountState.connected.has(name));
+      note.textContent = available.length
+        ? `Connect ${available.map((name) => CONNECT_PLATFORMS[name]?.label || name).join(' or ')} with the button above.${future.length ? ` More platforms are coming next: ${future.map((name) => labels[name]).join(', ')}.` : ''}`
+        : `Every supported platform is connected.${future.length ? ` Coming next: ${future.map((name) => labels[name]).join(', ')}.` : ''}`;
+    }
+  }
+
   function renderAccounts(payload) {
-    const accounts = payload.accounts || [];
-    $('#accounts-summary').textContent = `${accounts.length} connected`;
-    $('#social-accounts').innerHTML = accounts.length ? accounts.map((account) => `<article class="account-row"><div><strong>${escape(account.account_label)}</strong><small>${escape(account.platform)} · ${escape(account.username || '')}</small></div><span class="queue-status ${account.status === 'connected' ? 'posted' : 'failed'}">${escape(account.status)}</span><button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button></article>`).join('') : '<p>No first-party accounts connected yet.</p>';
+    accountState = {
+      accounts: payload.accounts || [],
+      supported: payload.supported || Object.keys(CONNECT_PLATFORMS),
+      connected: new Set((payload.accounts || []).map((account) => account.platform)),
+    };
+    const grid = $('#social-accounts');
+    const cards = accountState.accounts.map((account) => `<article class="platform-card connected">
+      <div class="platform-card-head"><span class="platform-mark">${escape(platformMarks[account.platform] || account.platform.slice(0, 2).toUpperCase())}</span><span class="platform-name"><strong>${escape(CONNECT_PLATFORMS[account.platform]?.label || account.platform)}</strong><small>${escape(account.username || account.account_label)}</small></span></div>
+      <div class="platform-actions"><span class="status-chip success">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span><button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button></div>
+    </article>`);
+    const available = accountState.supported.filter((name) => !accountState.connected.has(name));
+    const connectCards = available.map((name) => `<article class="platform-card">
+      <div class="platform-card-head"><span class="platform-mark">${escape(platformMarks[name] || name.slice(0, 2).toUpperCase())}</span><span class="platform-name"><strong>${escape(CONNECT_PLATFORMS[name]?.label || name)}</strong><small>Not connected</small></span></div>
+      <div class="platform-actions"><button class="secondary-button" type="button" data-connect-platform="${name}">Connect</button></div>
+    </article>`);
+    grid.innerHTML = cards.length || connectCards.length
+      ? [...cards, ...connectCards].join('')
+      : '<p class="stack-empty">No platforms available yet.</p>';
+    const summary = $('#accounts-summary');
+    if (summary) {
+      summary.textContent = accountState.accounts.length
+        ? `${accountState.accounts.length} connected`
+        : 'None connected';
+      summary.className = `status-chip ${accountState.accounts.length ? 'success' : 'warning'}`;
+    }
+    updateConnectAvailability();
+    renderPlatformChecks('window-platforms');
+    renderPlatformChecks('schedule-platforms');
   }
 
   async function loadAutopilot() {
@@ -131,23 +291,70 @@
       const payload = await request('/api/social/ingest?limit=12');
       const held = payload.held || [];
       const events = payload.events || [];
-      $('#autopilot-summary').textContent = held.length
+      heldCount = held.length;
+      const summary = $('#autopilot-summary');
+      summary.textContent = held.length
         ? `${held.length} waiting for you`
-        : events.length ? 'All clips matched' : 'No clips scanned yet';
+        : events.length ? 'Every clip matched' : 'No clips scanned yet';
+      summary.className = `status-chip ${held.length ? 'warning' : 'success'}`;
+      const attention = $('#stat-attention');
+      if (attention) attention.textContent = number(held.length);
       $('#autopilot-held').innerHTML = held.length
-        ? held.map((clip) => `<article class="account-row"><div><strong>${escape(clip.source_filename)}</strong><small>${escape(clip.guest_name || 'Guest unknown')} · ${escape(clip.topic || '')}</small></div><span class="queue-status failed">needs review</span></article>`).join('')
-        : '';
+        ? held.map((clip) => `<article class="review-row"><div><strong>${escape(clip.source_filename)}</strong><small>${escape(clip.guest_name || 'Guest unknown')} · ${escape(clip.topic || 'No topic')} · ${Number(clip.duration_seconds || 0).toFixed(0)}s</small></div><button class="ghost-button" type="button" data-find-clip="${escape(clip.source_filename)}">Find in library</button></article>`).join('')
+        : '<p class="stack-empty">Nothing is waiting. Autopilot will flag a clip here when it cannot match it.</p>';
       $('#autopilot-events').innerHTML = events.length
-        ? events.slice(0, 8).map((event) => `<article class="account-row"><div><strong>${escape(event.source_filename)}</strong><small>${escape(event.reason || '')}</small></div><span class="queue-status ${event.status === 'duplicate' || event.status === 'rejected' ? 'failed' : 'posted'}">${escape(event.status)}</span></article>`).join('')
-        : '<p>No intake activity yet. Run <code>scripts/social_watch.py</code> on the Mac that holds the clips.</p>';
+        ? events.slice(0, 8).map((event) => `<article class="activity-row"><div><strong>${escape(event.source_filename)}</strong><br><small>${escape(event.reason || '')}</small></div><span class="queue-status ${event.status === 'duplicate' || event.status === 'rejected' ? 'failed' : 'posted'}">${escape(event.status)}</span></article>`).join('')
+        : '<p class="stack-empty">No intake activity yet.</p>';
+      renderTimeline();
+      renderHero();
+      renderStats();
     } catch (error) {
       $('#autopilot-summary').textContent = 'Intake unavailable';
     }
   }
 
+  function renderTimeline() {
+    const target = $('#autopilot-timeline');
+    if (!target) return;
+    const upcoming = (library.queue || [])
+      .filter((post) => post.status === 'scheduled' && post.scheduled_for)
+      .sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for))
+      .slice(0, 6);
+    if (!upcoming.length) {
+      target.innerHTML = '<li class="timeline-empty">No posts booked yet. The next guest week fills this automatically.</li>';
+      return;
+    }
+    target.innerHTML = upcoming.map((post) => {
+      const date = new Date(post.scheduled_for);
+      return `<li class="timeline-item">
+        <span class="timeline-when"><strong>${escape(date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }))}</strong><span>${escape(date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }))}</span></span>
+        <span class="timeline-body"><strong>${escape(post.topic)}</strong><small>${escape(post.guest_name || 'Mirror Talk')}</small><span class="timeline-tags"><span class="platform-tag">${escape(labels[post.platform] || post.platform)}</span><span class="platform-tag">${escape(post.platform === 'bluesky' ? 'Video' : 'Clip')}</span></span></span>
+      </li>`;
+    }).join('');
+  }
+
   async function loadAccounts() {
     renderAccounts(await request('/api/social/accounts'));
+    renderStats();
+    renderHero();
   }
+
+  $('#connect-toggle')?.addEventListener('click', () => {
+    const form = $('#account-form');
+    if (form.hidden) openConnectForm($('#account-platform').value);
+    else {
+      form.hidden = true;
+      $('#connect-toggle').setAttribute('aria-expanded', 'false');
+    }
+  });
+
+  $('#window-toggle')?.addEventListener('click', () => {
+    const form = $('#release-window-form');
+    const button = $('#window-toggle');
+    form.hidden = !form.hidden;
+    button.setAttribute('aria-expanded', String(!form.hidden));
+    if (!form.hidden) $('#window-guest').focus();
+  });
 
   $('#account-platform').addEventListener('change', renderAccountFields);
   $('#account-form').addEventListener('submit', async (event) => {
@@ -168,7 +375,8 @@
       });
       target.textContent = 'Account connected.';
       form.reset();
-      renderAccountFields();
+      form.hidden = true;
+      $('#connect-toggle')?.setAttribute('aria-expanded', 'false');
       await loadAccounts();
       await loadAutopilot();
     } catch (error) {
@@ -177,8 +385,14 @@
   });
 
   $('#social-accounts').addEventListener('click', async (event) => {
+    const connect = event.target.closest('[data-connect-platform]');
+    if (connect) {
+      openConnectForm(connect.dataset.connectPlatform);
+      return;
+    }
     const button = event.target.closest('[data-delete-account]');
     if (!button) return;
+    if (!window.confirm('Disconnect this account? Scheduled posts keep their queue but cannot publish until it is reconnected.')) return;
     try {
       await request(`/api/social/accounts/${button.dataset.deleteAccount}`, { method: 'DELETE' });
       await loadAccounts();
@@ -187,12 +401,21 @@
     }
   });
 
+  $('#autopilot-held').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-find-clip]');
+    if (!button) return;
+    $('#clip-search').value = button.dataset.findClip;
+    applyFilters();
+    $('#clip-grid').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
   async function load() {
     library = await request('/api/social/library');
     renderStats();
     renderGuestOptions();
     renderClips();
     renderQueue();
+    renderNextPost();
     await loadAccounts();
     await loadAutopilot();
     await loadAmplification();
