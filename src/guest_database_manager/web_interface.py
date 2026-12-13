@@ -103,6 +103,7 @@ from guest_database_manager.first_party_publisher import (
     SocialAccountStore,
     WordPressPublisher,
 )
+from guest_database_manager.social_media import SocialMediaStore, parse_range
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -958,6 +959,7 @@ class GuestWebService:
         self.guest_reach = GuestReach(self.db_path)
         self.social_studio = SocialStudio(self.db_path)
         self.social_accounts = SocialAccountStore(self.db_path)
+        self.social_media = SocialMediaStore(self.db_path)
         self.youtube_attribution = YouTubeAttributionCollector(
             self.db_path,
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
@@ -9585,6 +9587,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         request_path = urlsplit(self.path).path
 
+        if request_path.startswith("/media/"):
+            self._serve_social_media(request_path)
+            return
+
         if request_path == "/healthz":
             self._send_json(HTTPStatus.OK, {"status": "ok", "service": "guest-processing"})
             return
@@ -10872,6 +10878,31 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path.startswith("/api/social/media/"):
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            clip_text = urlsplit(self.path).path.rsplit("/", 1)[-1]
+            if not clip_text.isdigit():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid clip id"})
+                return
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid request size"})
+                return
+            try:
+                written = self.service.social_media.store(
+                    int(clip_text), self.rfile, expected_bytes=content_length
+                )
+            except PublisherError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.CREATED,
+                {"clip_id": int(clip_text), "bytes": written, "path": self.service.social_media.signed_path(int(clip_text))},
+            )
             return
 
         if self.path == "/api/social/accounts":
@@ -12212,6 +12243,53 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
 
         return fields, files
 
+    def _serve_social_media(self, request_path: str) -> None:
+        """Serve a staged clip to a platform through a signed, expiring link."""
+        parts = request_path.strip("/").split("/")
+        if len(parts) != 5:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Media not found"})
+            return
+        _, clip, expires, token, filename = parts
+        store = self.service.social_media
+        if not clip.isdigit() or not store.verify(clip, expires, token, filename):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "This media link is invalid or expired"})
+            return
+        path = store.path_for(int(clip))
+        if not path.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Media not found"})
+            return
+        size = path.stat().st_size
+        range_header = self.headers.get("Range", "")
+        requested = parse_range(range_header, size) if range_header else None
+        if range_header and requested is None:
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        start, end = requested if requested else (0, size - 1)
+        length = end - start + 1
+        self.send_response(HTTPStatus.PARTIAL_CONTENT if requested else HTTPStatus.OK)
+        self._send_cors_headers(self.headers.get("Origin"))
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "private, max-age=0, no-store")
+        if requested:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if getattr(self, "command", "GET") == "HEAD":
+            return
+        with path.open("rb") as handle:
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = handle.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
     def _serve_static(self, relative_path: str, set_session_cookie: bool = False) -> None:
         safe_path = (STATIC_DIR / relative_path).resolve()
         if not safe_path.is_file() or STATIC_DIR.resolve() not in safe_path.parents and safe_path != STATIC_DIR.resolve():
@@ -12314,6 +12392,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
             "/api/social/posts/cancel", "/api/social/accounts"}:
+            return "admin"
+        if path.startswith("/api/social/media/"):
             return "admin"
         return "operator"
 
