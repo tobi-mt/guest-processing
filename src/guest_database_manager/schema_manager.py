@@ -2071,6 +2071,30 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_055_first_party_publisher(conn: sqlite3.Connection) -> None:
+        """Store per-account publishing credentials for the first-party publisher."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                account_label TEXT NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                credentials_ciphertext TEXT NOT NULL,
+                scopes TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'connected'
+                    CHECK(status IN ('connected', 'needs_reauth', 'error', 'disabled')),
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(platform, account_label)
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_accounts_platform "
+            "ON social_accounts(platform, status)"
+        )
+
+    @staticmethod
     def _migration_054_social_studio(conn: sqlite3.Connection) -> None:
         """Store clip metadata and scheduled multi-platform clip posts."""
         conn.execute(
@@ -2185,6 +2209,7 @@ class SchemaManager:
             (52, "social_post_engagement", SchemaManager._migration_052_social_post_engagement),
             (53, "youtube_video_attribution", SchemaManager._migration_053_youtube_video_attribution),
             (54, "social_studio", SchemaManager._migration_054_social_studio),
+            (55, "first_party_publisher", SchemaManager._migration_055_first_party_publisher),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

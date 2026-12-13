@@ -101,12 +101,79 @@
     target.innerHTML = rows.length ? rows.slice(0, 60).map((post) => `<article class="queue-row"><div><strong>${escape(post.topic)}</strong><small>${escape(post.guest_name || '')} · ${escape(labels[post.platform] || post.platform)} · ${formatDate(post.scheduled_for)}</small><div class="queue-meta"><span class="queue-status ${escape(post.status)}">${escape(post.status)}</span>${post.provider_permalink ? `<a class="inline-link" href="${escape(post.provider_permalink)}" target="_blank" rel="noopener">View post</a>` : ''}${post.last_error ? `<span>${escape(post.last_error)}</span>` : ''}</div></div><div>${post.status === 'scheduled' ? `<button class="ghost-button" type="button" data-cancel-post="${post.id}">Cancel</button>` : ''}</div></article>`).join('') : '<p>No scheduled or recent posts yet.</p>';
   }
 
+  const accountFields = {
+    bluesky: [
+      ['identifier', 'Bluesky handle', 'mirrortalk.bsky.social'],
+      ['app_password', 'App password', 'xxxx-xxxx-xxxx-xxxx'],
+    ],
+    wordpress: [
+      ['base_url', 'Site URL', 'https://mirrortalkpodcast.com'],
+      ['username', 'WordPress username', ''],
+      ['app_password', 'Application password', ''],
+    ],
+  };
+
+  function renderAccountFields() {
+    const platform = $('#account-platform').value;
+    $('#account-fields').innerHTML = (accountFields[platform] || []).map(([name, label, placeholder]) =>
+      `<label>${escape(label)}<input name="${name}" placeholder="${escape(placeholder)}" ${name === 'app_password' ? 'type="password"' : ''} required></label>`
+    ).join('');
+  }
+
+  function renderAccounts(payload) {
+    const accounts = payload.accounts || [];
+    $('#accounts-summary').textContent = `${accounts.length} connected`;
+    $('#social-accounts').innerHTML = accounts.length ? accounts.map((account) => `<article class="account-row"><div><strong>${escape(account.account_label)}</strong><small>${escape(account.platform)} · ${escape(account.username || '')}</small></div><span class="queue-status ${account.status === 'connected' ? 'posted' : 'failed'}">${escape(account.status)}</span><button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button></article>`).join('') : '<p>No first-party accounts connected yet.</p>';
+  }
+
+  async function loadAccounts() {
+    renderAccounts(await request('/api/social/accounts'));
+  }
+
+  $('#account-platform').addEventListener('change', renderAccountFields);
+  $('#account-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const credentials = {};
+    form.querySelectorAll('#account-fields input').forEach((input) => { credentials[input.name] = input.value.trim(); });
+    const target = $('#account-message');
+    target.textContent = 'Verifying credentials…';
+    try {
+      await request('/api/social/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          platform: $('#account-platform').value,
+          account_label: form.elements.account_label.value.trim(),
+          credentials,
+        }),
+      });
+      target.textContent = 'Account connected.';
+      form.reset();
+      renderAccountFields();
+      await loadAccounts();
+    } catch (error) {
+      target.textContent = error.message;
+    }
+  });
+
+  $('#social-accounts').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-delete-account]');
+    if (!button) return;
+    try {
+      await request(`/api/social/accounts/${button.dataset.deleteAccount}`, { method: 'DELETE' });
+      await loadAccounts();
+    } catch (error) {
+      message(error.message, 'error');
+    }
+  });
+
   async function load() {
     library = await request('/api/social/library');
     renderStats();
     renderGuestOptions();
     renderClips();
     renderQueue();
+    await loadAccounts();
     await loadAmplification();
   }
 
@@ -314,6 +381,7 @@ document.getElementById("amplification-refresh")?.addEventListener("click", asyn
   button.disabled = false;
   button.textContent = "Refresh opportunities";
 });
+  renderAccountFields();
   load().catch((error) => {
     $('#clip-grid').textContent = `Could not load Social Studio: ${error.message}`;
   });

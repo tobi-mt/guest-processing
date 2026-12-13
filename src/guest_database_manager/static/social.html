@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261213.1">
   <link rel="stylesheet" href="/static/insights.css?v=20261213.1">
-  <link rel="stylesheet" href="/static/social.css?v=20261213.2">
+  <link rel="stylesheet" href="/static/social.css?v=20261213.3">
 </head>
 <body>
 <main class="page-shell social-page">
@@ -31,6 +31,21 @@
     <article><span>Scheduled</span><strong id="stat-scheduled">—</strong><small>waiting to publish</small></article>
     <article><span>Posted</span><strong id="stat-posted">—</strong><small>live posts</small></article>
     <article><span>Failed</span><strong id="stat-failed">—</strong><small>need attention</small></article>
+  </section>
+
+  <section class="panel" aria-labelledby="accounts-title">
+    <div class="section-heading">
+      <div><p class="eyebrow">First-party accounts</p><h2 id="accounts-title">Connect platforms directly</h2><p class="tool-copy">Phase A: Bluesky and WordPress. No Bundle team limits; credentials are encrypted at rest.</p></div>
+      <span id="accounts-summary" class="field-hint"></span>
+    </div>
+    <div id="social-accounts" class="account-list" aria-live="polite">Loading accounts…</div>
+    <form id="account-form" class="social-account-form">
+      <label>Platform<select id="account-platform" name="platform"><option value="bluesky">Bluesky</option><option value="wordpress">WordPress</option></select></label>
+      <label>Label<input name="account_label" placeholder="e.g. Mirror Talk Bluesky" required></label>
+      <div id="account-fields"></div>
+      <button class="primary-button" type="submit">Connect account</button>
+      <p id="account-message" class="message" aria-live="polite"></p>
+    </form>
   </section>
 
   <section class="panel" aria-labelledby="auto-publish-title">
@@ -118,6 +133,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261212.2"></script>
 <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
-<script src="/static/social.js?v=20261213.2"></script>
+<script src="/static/social.js?v=20261213.3"></script>
 </body>
 </html>

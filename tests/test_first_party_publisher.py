@@ -1,0 +1,76 @@
+from cryptography.fernet import Fernet
+
+from guest_database_manager.first_party_publisher import (
+    BlueskyPublisher,
+    SocialAccountStore,
+    WordPressPublisher,
+)
+
+
+class FakeResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+        self.ok = 200 <= status < 300
+
+    def json(self):
+        return self._payload
+
+
+def test_social_accounts_encrypt_credentials_and_hide_them_from_public(temp_db):
+    store = SocialAccountStore(temp_db.db_path, encryption_key=Fernet.generate_key().decode())
+    account = store.save(
+        platform="bluesky",
+        account_label="Mirror Talk Bluesky",
+        username="mirrortalk.bsky.social",
+        credentials={"identifier": "mirrortalk.bsky.social", "app_password": "secret"},
+    )
+
+    assert "credentials" not in account
+    assert store.credentials(account["id"])["app_password"] == "secret"
+    assert "secret" not in str(store.list())
+
+
+def test_bluesky_publisher_creates_a_post(monkeypatch):
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.endswith("createSession"):
+            return FakeResponse({"accessJwt": "jwt", "did": "did:plc:test", "handle": "mirrortalk.bsky.social"})
+        return FakeResponse({"uri": "at://did:plc:test/app.bsky.feed.post/3abc"})
+
+    monkeypatch.setattr("guest_database_manager.first_party_publisher.requests.post", fake_post)
+    publisher = BlueskyPublisher(
+        {"identifier": "mirrortalk.bsky.social", "app_password": "app-pass"}
+    )
+
+    result = publisher.publish(
+        text="A thoughtful conversation", title="Episode", link_url="https://example.com/episode"
+    )
+
+    assert result["provider"] == "bluesky"
+    assert result["provider_permalink"].endswith("/post/3abc")
+    create = calls[-1][1]["json"]
+    assert create["record"]["text"] == "A thoughtful conversation"
+    assert create["record"]["embed"]["external"]["uri"] == "https://example.com/episode"
+
+
+def test_wordpress_publisher_publishes_a_post(monkeypatch):
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return FakeResponse({"id": 123, "link": "https://mirrortalkpodcast.com/?p=123"})
+
+    monkeypatch.setattr("guest_database_manager.first_party_publisher.requests.post", fake_post)
+    publisher = WordPressPublisher(
+        {"base_url": "https://mirrortalkpodcast.com", "username": "editor", "app_password": "app-pass"}
+    )
+
+    result = publisher.publish(text="Caption", title="Episode", link_url="https://example.com/listen")
+
+    assert result["provider"] == "wordpress"
+    assert result["provider_permalink"].endswith("?p=123")
+    assert calls[0][1]["auth"] == ("editor", "app-pass")
+    assert "Listen to the episode" in calls[0][1]["json"]["content"]

@@ -97,6 +97,12 @@ from guest_database_manager.social_studio import (
     SocialStudio,
     SocialStudioError,
 )
+from guest_database_manager.first_party_publisher import (
+    BlueskyPublisher,
+    PublisherError,
+    SocialAccountStore,
+    WordPressPublisher,
+)
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -951,6 +957,7 @@ class GuestWebService:
         )
         self.guest_reach = GuestReach(self.db_path)
         self.social_studio = SocialStudio(self.db_path)
+        self.social_accounts = SocialAccountStore(self.db_path)
         self.youtube_attribution = YouTubeAttributionCollector(
             self.db_path,
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
@@ -9983,6 +9990,16 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if request_path == "/api/social/accounts":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"accounts": self.service.social_accounts.list(), "supported": ["bluesky", "wordpress"]},
+            )
+            return
+
         if request_path == "/api/social/library":
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
@@ -10855,6 +10872,33 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path == "/api/social/accounts":
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            payload = self._read_json_payload()
+            platform = _normalize_text(payload.get("platform")).lower()
+            credentials = payload.get("credentials") if isinstance(payload.get("credentials"), dict) else {}
+            try:
+                if platform == "bluesky":
+                    publisher = BlueskyPublisher(credentials)
+                    identity = publisher.verify()
+                elif platform == "wordpress":
+                    publisher = WordPressPublisher(credentials)
+                    identity = publisher.verify()
+                else:
+                    raise PublisherError("Phase A supports Bluesky and WordPress accounts.")
+                account = self.service.social_accounts.save(
+                    platform=platform,
+                    account_label=_normalize_text(payload.get("account_label")) or identity.get("username") or platform,
+                    username=identity.get("username") or _normalize_text(payload.get("username")),
+                    credentials=credentials,
+                )
+            except PublisherError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.CREATED, {"account": account})
             return
 
         if self.path in {
@@ -12005,6 +12049,15 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
             return
         request_path = urlsplit(self.path).path
+        if request_path.startswith("/api/social/accounts/"):
+            try:
+                account_id = int(request_path.rsplit("/", 1)[-1])
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid account id"})
+                return
+            self.service.social_accounts.delete(account_id)
+            self._send_json(HTTPStatus.OK, {"deleted": account_id})
+            return
         artifact_match = re.fullmatch(r"/api/guests/(\d+)/ai-artifacts/(\d+)", request_path)
         if artifact_match:
             actor = str((self._session_claims() or {}).get("sub") or "admin")
@@ -12260,7 +12313,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             return "viewer"
         if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
-            "/api/social/posts/cancel"}:
+            "/api/social/posts/cancel", "/api/social/accounts"}:
             return "admin"
         return "operator"
 

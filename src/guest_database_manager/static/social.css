@@ -45,3 +45,10 @@
   .social-window-form, .social-schedule-form { grid-template-columns: 1fr; }
   .social-window-form .platform-checks, .social-schedule-form .platform-checks { grid-column: auto; }
 }
+
+.account-list { display: grid; gap: 0.6rem; margin-bottom: 1rem; }
+.account-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.75rem 0.9rem; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-raised); }
+.account-row div { display: grid; gap: 0.15rem; }
+.account-row small { color: var(--muted); }
+.social-account-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.8rem; align-items: end; }
+.social-account-form .message { grid-column: 1 / -1; margin: 0; }
