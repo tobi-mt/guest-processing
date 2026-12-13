@@ -88,3 +88,20 @@ def test_cleanup_removes_stale_but_keeps_recent_clips(tmp_path):
 )
 def test_parse_range(header, size, expected):
     assert parse_range(header, size) == expected
+
+
+def test_store_reads_only_the_declared_content_length(tmp_path):
+    store = SocialMediaStore(tmp_path / "db.sqlite", directory=tmp_path / "media")
+
+    written = store.store(5, io.BytesIO(b"abcdefgh"), expected_bytes=4)
+
+    assert written == 4
+    assert store.path_for(5).read_bytes() == b"abcd"
+
+
+def test_store_rejects_truncated_uploads(tmp_path):
+    store = SocialMediaStore(tmp_path / "db.sqlite", directory=tmp_path / "media")
+
+    with pytest.raises(PublisherError):
+        store.store(6, io.BytesIO(b"abc"), expected_bytes=10)
+    assert not store.exists(6)

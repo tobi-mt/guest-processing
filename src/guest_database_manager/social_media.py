@@ -63,18 +63,20 @@ class SocialMediaStore:
         target = self.path_for(clip_id)
         temporary = target.with_suffix(".part")
         written = 0
+        remaining = expected_bytes if expected_bytes > 0 else MAX_CLIP_BYTES
         try:
             with temporary.open("wb") as handle:
-                while True:
-                    chunk = stream.read(CHUNK_BYTES)
+                while remaining > 0:
+                    chunk = stream.read(min(CHUNK_BYTES, remaining))
                     if not chunk:
                         break
+                    remaining -= len(chunk)
                     written += len(chunk)
-                    if written > MAX_CLIP_BYTES:
-                        raise PublisherError("That clip is larger than the 200 MB staging limit.")
                     handle.write(chunk)
             if written == 0:
                 raise PublisherError("The uploaded clip was empty.")
+            if expected_bytes > 0 and written != expected_bytes:
+                raise PublisherError("The upload ended before the whole clip arrived.")
             temporary.replace(target)
         finally:
             if temporary.exists():

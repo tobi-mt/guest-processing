@@ -10892,6 +10892,9 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid request size"})
                 return
+            if content_length <= 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "The uploaded clip was empty"})
+                return
             try:
                 written = self.service.social_media.store(
                     int(clip_text), self.rfile, expected_bytes=content_length
