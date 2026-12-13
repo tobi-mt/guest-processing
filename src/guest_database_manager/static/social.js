@@ -156,27 +156,44 @@
     </article>`;
   }
 
-  function applyFilters() {
+  let clipLimit = 24;
+
+  function filteredClips() {
     const query = $('#clip-search').value.trim().toLowerCase();
     const guest = $('#clip-guest').value;
     const status = $('#clip-status').value;
-    document.querySelectorAll('.clip-card').forEach((card) => {
-      const show = (!query || card.dataset.search.includes(query))
-        && (!guest || card.dataset.guest === guest)
-        && (!status || card.dataset.status === status);
-      card.hidden = !show;
+    return (library.clips || []).filter((clip) => {
+      const haystack = `${clip.guest_name || ''} ${clip.topic || ''} ${clip.source_filename || ''}`.toLowerCase();
+      return (!query || haystack.includes(query))
+        && (!guest || clip.guest_name === guest)
+        && (!status || clip.status === status);
     });
   }
 
   function renderClips() {
     const grid = $('#clip-grid');
-    const clips = library.clips || [];
-    grid.innerHTML = clips.length ? clips.map(clipCard).join('') : '<p>No clips imported yet.</p>';
-    applyFilters();
+    const list = filteredClips();
+    const shown = list.slice(0, clipLimit);
+    grid.innerHTML = shown.length
+      ? shown.map(clipCard).join('')
+      : '<p class="stack-empty">No clips match these filters.</p>';
+    const count = $('#clip-count');
+    if (count) {
+      count.textContent = list.length
+        ? `Showing ${number(shown.length)} of ${number(list.length)} clips`
+        : 'No clips match these filters.';
+    }
+    const more = $('#clip-more');
+    if (more) more.hidden = list.length <= clipLimit;
+  }
+
+  function applyFilters() {
+    clipLimit = 24;
+    renderClips();
   }
 
   function renderQueue() {
-    const rows = library.queue || [];
+    const rows = [...(library.queue || [])].sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for));
     const target = $('#social-queue');
     const summary = $('#queue-summary');
     const scheduled = rows.filter((post) => post.status === 'scheduled').length;
@@ -456,6 +473,10 @@
   $('#clip-search').addEventListener('input', applyFilters);
   $('#clip-guest').addEventListener('change', applyFilters);
   $('#clip-status').addEventListener('change', applyFilters);
+  $('#clip-more')?.addEventListener('click', () => {
+    clipLimit += 24;
+    renderClips();
+  });
   $('#schedule-close').addEventListener('click', () => { $('#schedule-panel').hidden = true; });
 
   $('#caption-platform').addEventListener('change', (event) => {

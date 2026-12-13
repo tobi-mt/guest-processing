@@ -892,3 +892,16 @@ def test_auto_publish_controls_live_in_social_studio() -> None:
     assert "function renderAmplification" in social_js
     assert 'id="amplification-opportunities"' not in insights_html
     assert "function renderAmplification" not in insights_js
+
+
+def test_social_studio_hides_setup_fields_for_connected_accounts() -> None:
+    social_html = (STATIC_ROOT / "social.html").read_text(encoding="utf-8")
+    social_css = (STATIC_ROOT / "social.css").read_text(encoding="utf-8")
+    social_js = (STATIC_ROOT / "social.js").read_text(encoding="utf-8")
+
+    assert 'id="account-form" class="social-account-form" hidden' in social_html
+    assert 'id="connect-wrap" class="connect-wrap" hidden' in social_html
+    assert ".social-page [hidden]" in social_css
+    assert "data-connect-platform" in social_js
+    assert "function updateConnectAvailability" in social_js
+    assert "function filteredClips" in social_js
