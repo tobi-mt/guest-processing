@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 from guest_database_manager.social_ingest import (
     SocialIngest,
@@ -9,7 +9,8 @@ from guest_database_manager.social_ingest import (
 )
 
 
-def _episode(temp_db, *, release_date: str = "2099-01-05", guest: str = "Garth Delikan"):
+def _episode(temp_db, *, release_date: str = "", guest: str = "Garth Delikan"):
+    release_date = release_date or (date.today() + timedelta(days=1)).isoformat()
     episode_id, _ = temp_db.upsert_episode(
         {
             "guest_name": guest,
@@ -157,3 +158,35 @@ def test_content_hash_detects_identical_content(tmp_path):
 
     second.write_bytes(b"x" * 5000 + b"y")
     assert content_hash(first) != content_hash(second)
+
+
+def test_clip_outside_the_current_window_is_held_for_the_archive(temp_db):
+    _episode(temp_db, release_date=(date.today() + timedelta(days=60)).isoformat())
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest([_clip("GD - Classic.mp4", "hash-archive")], actor="test")
+
+    entry = result["results"][0]
+    assert entry["schedule"]["status"] == "archive"
+    assert result["accepted"] == 1
+
+
+def test_old_release_window_is_archived_too(temp_db):
+    _episode(temp_db, release_date=(date.today() - timedelta(days=60)).isoformat())
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest([_clip("GD - Archive.mp4", "hash-old")], actor="test")
+
+    assert result["results"][0]["schedule"]["status"] == "archive"
+
+
+def test_upcoming_guest_within_two_weeks_is_scheduled(temp_db):
+    _episode(temp_db, release_date=(date.today() + timedelta(days=9)).isoformat())
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest([_clip("GD - Soon.mp4", "hash-soon")], actor="test")
+
+    assert result["results"][0]["schedule"]["status"] == "scheduled"

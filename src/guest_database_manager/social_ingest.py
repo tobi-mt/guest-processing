@@ -311,6 +311,19 @@ class SocialIngest:
             if not clip.get("guest_name") or not clip.get("episode_id"):
                 return {"status": "held_for_review", "clip_id": int(clip_id),
                         "reason": "No episode matched yet."}
+            release = self._release_date(conn, clip)
+            if release is not None:
+                window = release_window(release)
+                today = datetime.now(audience_timezone()).date()
+                if release > today + timedelta(days=14) or window[-1] < today:
+                    return {
+                        "status": "archive",
+                        "clip_id": int(clip_id),
+                        "reason": (
+                            "Not this week's guest; held for the archive so only the "
+                            "current release window posts automatically."
+                        ),
+                    }
             publishable = self._publishable_platforms(clip, conn)
             if platforms is not None:
                 requested = {str(name).lower() for name in platforms}
@@ -347,13 +360,23 @@ class SocialIngest:
                     "date": post_day.isoformat(), "slots": slots}
 
     def _publishable_platforms(self, clip: Dict[str, Any], conn: sqlite3.Connection) -> list[str]:
-        if str(clip.get("bundle_upload_id") or "").strip():
-            return [name for name in ACTIVE_PLATFORMS]
-        stages = {row["platform"] for row in conn.execute(
+        connected = {row["platform"] for row in conn.execute(
             "SELECT platform FROM social_accounts WHERE status='connected'"
         ).fetchall()}
-        supported = [name for name in ACTIVE_PLATFORMS if name in stages]
-        return supported
+        return [name for name in ACTIVE_PLATFORMS if name in connected]
+
+    @staticmethod
+    def _release_date(conn: sqlite3.Connection, clip: Dict[str, Any]) -> Optional[date]:
+        if not clip.get("episode_id"):
+            return None
+        row = conn.execute(
+            "SELECT release_date FROM episodes WHERE id=?", (int(clip["episode_id"]),)
+        ).fetchone()
+        value = str(row[0] or "")[:10] if row else ""
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
 
     def _next_open_day(self, conn: sqlite3.Connection, guest: str, clip: Dict[str, Any]) -> date:
         today = datetime.now(audience_timezone()).date()
