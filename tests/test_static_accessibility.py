@@ -413,7 +413,7 @@ def test_insight_freshness_badges_have_explicit_dark_theme_contrast() -> None:
     javascript = (STATIC_ROOT / "insights.js").read_text(encoding="utf-8")
 
     assert "insights.css?v=20261213.1" in html
-    assert "insights.js?v=20261213.2" in html
+    assert "insights.js?v=20261213.3" in html
     assert "Copy browser reset" in javascript
     assert "MirrorTalkAnalyticsCollector/${profileName}" in javascript
     assert 'provider === "apple_podcasts" ? "apple_podcasts"' in javascript
@@ -426,7 +426,7 @@ def test_web_player_analytics_contract_is_copyable_and_tracks_completion_milesto
     javascript = insights
     styles = (STATIC_ROOT / "insights.css").read_text(encoding="utf-8")
 
-    assert "insights.js?v=20261213.2" in html
+    assert "insights.js?v=20261213.3" in html
     assert "Copy player tracking snippet" in insights
     assert "web-player-analytics.js?v=20261127.1" in insights
     for event in ("audio_play", "audio_pause", "audio_progress_25", "audio_progress_50", "audio_progress_75", "audio_complete"):
@@ -880,3 +880,15 @@ def test_brand_stripe_scrolls_with_document_instead_of_covering_content() -> Non
         body_before = stylesheet.split("body::before", 1)[1].split("}", 1)[0]
         assert "position: fixed" not in body_before
         assert "position: absolute" in body_before
+
+
+def test_auto_publish_controls_live_in_social_studio() -> None:
+    social_html = (STATIC_ROOT / "social.html").read_text(encoding="utf-8")
+    social_js = (STATIC_ROOT / "social.js").read_text(encoding="utf-8")
+    insights_html = (STATIC_ROOT / "insights.html").read_text(encoding="utf-8")
+    insights_js = (STATIC_ROOT / "insights.js").read_text(encoding="utf-8")
+
+    assert 'id="amplification-opportunities"' in social_html
+    assert "function renderAmplification" in social_js
+    assert 'id="amplification-opportunities"' not in insights_html
+    assert "function renderAmplification" not in insights_js

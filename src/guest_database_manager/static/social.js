@@ -107,6 +107,7 @@
     renderGuestOptions();
     renderClips();
     renderQueue();
+    await loadAmplification();
   }
 
   async function openSchedule(clipId) {
@@ -220,6 +221,99 @@
     }
   });
 
+
+
+function renderAmplification(payload) {
+  const target = document.getElementById("amplification-opportunities");
+  if (!target) return;
+  const items = payload?.opportunities || [];
+  if (!items.length) {
+    target.innerHTML = '<div class="insights-empty"><strong>No opportunities yet</strong><p>Episode-level reach evidence is still being collected.</p></div>';
+    return;
+  }
+  const draftsById = Object.fromEntries(items.map((item) => [String(item.episode_id), item.drafts || {}]));
+  const platforms = [["linkedin", "LinkedIn"], ["x", "X thread"], ["instagram", "Instagram"], ["facebook", "Facebook"], ["threads", "Threads"], ["bluesky", "Bluesky"], ["newsletter", "Newsletter"], ["youtube", "YouTube"], ["guest_co_promotion", "Guest kit"]];
+  const publishingReady = Boolean(payload?.publishing_configured ?? payload?.publishing_webhook_configured);
+  const best = payload?.best_platform;
+  const auto = payload?.autopublish || {};
+  const queue = payload?.publish_status || {};
+  const queueCounts = queue.counts || {};
+  const autoLabel = auto.enabled
+    ? (auto.publishing_configured
+      ? `Auto-publish ON · score ${auto.min_score}+ · ${auto.daily_limit}/day · ${(auto.allowed_platforms || []).join(", ")}`
+      : "Auto-publish ON but waiting for a publishing connector")
+    : "Auto-publish OFF";
+  const connectorLabel = auto.bundle_social_configured
+    ? "Bundle.social connected"
+    : (auto.webhook_configured ? "Publishing webhook connected" : "No publishing connector configured");
+  const queueLabel = `Queued ${Number(queueCounts.queued || 0)} · Sent ${Number(queueCounts.sent || 0)} · Failed ${Number(queueCounts.failed || 0)} · ${connectorLabel}`;
+  const recentPosts = (queue.recent || []).slice(0, 3).map((item) => {
+    const label = `${item.platform}: ${item.provider_status || item.status}`;
+    const link = item.provider_permalink
+      ? ` <a class="inline-link" href="${escape(item.provider_permalink)}" target="_blank" rel="noopener">view</a>`
+      : "";
+    const error = item.last_error ? ` — ${escape(item.last_error)}` : "";
+    return `<span>${escape(label)}${link}${error}</span>`;
+  }).join(" · ");
+  target.innerHTML = `<div class="amplification-status"><span class="status-chip ${auto.enabled ? (auto.publishing_configured ? "success" : "warning") : "neutral"}">${escape(autoLabel)}</span><span class="field-hint">${escape(queueLabel)}</span>${recentPosts ? `<p class="field-hint">${recentPosts}</p>` : ""}</div><div class="amplification-grid">${items.map((item) => {
+    const clicks = Object.entries(item.clicks || {}).map(([platform, count]) => `${platform}: ${count}`).join(" · ");
+    const clickLine = item.click_total ? `${item.click_total} tracked click${item.click_total === 1 ? "" : "s"}${clicks ? ` · ${clicks}` : ""}` : "No tracked clicks yet";
+    return `<article class="amplification-card"><header><div><p class="eyebrow">${item.measurement_status === "measured" ? "Measured opportunity" : "Measurement needed"}</p><h3>${escape(item.title)}</h3><p>${escape(item.guest_name || "Guest not linked")}</p></div><span class="amplification-score" aria-label="Opportunity score">${Number(item.score)}</span></header><p class="amplification-action"><strong>${escape(item.action)}</strong></p><p>${escape(item.reason)}</p><p class="field-hint">${escape(item.category || "Uncategorised")} · released ${escape(String(item.release_date || "").slice(0, 10) || "unknown")} · ${Number(item.provider_count || 0)} measured provider${Number(item.provider_count) === 1 ? "" : "s"} · ${escape(clickLine)}</p><div class="amplification-actions">${platforms.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}<a class="ghost-button" href="/api/amplification/${item.episode_id}/quote-card.png?platform=instagram" download>Quote card</a></div>${publishingReady ? `<div class="amplification-publish"><label>Publish to connected channel<select data-publish-platform="${item.episode_id}">${[["linkedin","LinkedIn"],["x","X"],["instagram","Instagram"],["facebook","Facebook"],["threads","Threads"],["bluesky","Bluesky"]].map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label><button type="button" class="secondary-button" data-publish-amplification="${item.episode_id}">Send approved draft</button></div>` : ''}<details class="amplification-preview"><summary>Preview the LinkedIn draft</summary><pre>${escape((item.drafts || {}).linkedin || "")}</pre></details></article>`;
+  }).join("")}</div><p class="field-hint">${escape(best ? `Best tracked channel so far: ${best.platform} (${best.clicks} click${best.clicks === 1 ? "" : "s"}). ` : "")}${escape(payload.guardrails?.requires_human_approval ? "Nothing is posted automatically. Review, edit, and publish through your approved channel." : "")}</p>`;
+  target.querySelectorAll("[data-copy-amplification]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const text = draftsById[button.dataset.episode]?.[button.dataset.copyAmplification] || "";
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        button.textContent = "Copied";
+        window.setTimeout(() => { button.textContent = button.dataset.label || "Copy"; }, 1500);
+      } catch (error) {
+        button.textContent = "Copy failed";
+      }
+    });
+  });
+  target.querySelectorAll("[data-publish-amplification]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const episodeId = button.dataset.publishAmplification;
+      const platform = button.closest(".amplification-card")?.querySelector("[data-publish-platform]")?.value;
+      const text = draftsById[String(episodeId)]?.[platform] || "";
+      if (!platform || !text) return;
+      if (!window.confirm(`Send the ${platform} draft to the publishing webhook? This is the approval step.`)) return;
+      button.disabled = true;
+      button.textContent = "Sending…";
+      try {
+        await request("/api/amplification/publish", {
+          method: "POST",
+          body: JSON.stringify({episode_id: Number(episodeId), platform, text}),
+        });
+        button.textContent = "Accepted";
+      } catch (error) {
+        button.textContent = "Send failed";
+        window.setTimeout(() => { button.textContent = "Send approved draft"; button.disabled = false; }, 2500);
+      }
+    });
+  });
+}
+
+async function loadAmplification() {
+  const target = document.getElementById("amplification-opportunities");
+  if (!target) return;
+  try {
+    renderAmplification(await request("/api/amplification/opportunities?limit=8"));
+  } catch (error) {
+    target.textContent = error.message;
+  }
+}
+
+document.getElementById("amplification-refresh")?.addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  button.textContent = "Refreshing…";
+  await loadAmplification();
+  button.disabled = false;
+  button.textContent = "Refresh opportunities";
+});
   load().catch((error) => {
     $('#clip-grid').textContent = `Could not load Social Studio: ${error.message}`;
   });

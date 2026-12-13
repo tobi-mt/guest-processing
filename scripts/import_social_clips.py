@@ -36,7 +36,7 @@ GUEST_MAP = {
     "PAF": "Paige Arnof-Fenn",
     "RR": "Richard Riccardi",
     "SP": "Srini Pillay",
-    "TC": "Terry Carter",
+    "TC": "Teesha Carter",
     "XB": "Xenia Brandstetter",
 }
 
