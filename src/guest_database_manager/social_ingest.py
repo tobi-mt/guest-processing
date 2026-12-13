@@ -131,10 +131,14 @@ class SocialIngest:
             conn.commit()
         if auto_schedule:
             for result in results:
-                if result.get("status") == "registered" and result.get("clip_id"):
+                if result.get("status") != "registered" or not result.get("clip_id"):
+                    continue
+                try:
                     result["schedule"] = self.schedule_clip(
                         int(result["clip_id"]), actor=actor, platforms=platforms
                     )
+                except Exception as exc:  # one bad clip must not fail the whole batch
+                    result["schedule"] = {"status": "error", "reason": str(exc)[:200]}
         accepted = sum(1 for result in results if result.get("status") == "registered")
         duplicates = sum(1 for result in results if result.get("status") == "duplicate")
         return {
@@ -191,7 +195,7 @@ class SocialIngest:
             review = "needs_review"
             confidence = min(confidence, 0.7)
 
-        cursor = conn.execute(
+        conn.execute(
             """INSERT INTO social_clips
                (source_filename, initials, guest_name, episode_id, topic, duration_seconds,
                 width, height, size_bytes, content_hash, source_path, status,
@@ -227,9 +231,12 @@ class SocialIngest:
                 review,
             ),
         )
-        clip_id = int(cursor.lastrowid) if cursor.lastrowid else int(
-            conn.execute("SELECT id FROM social_clips WHERE source_filename=?", (filename,)).fetchone()["id"]
-        )
+        row = conn.execute(
+            "SELECT id FROM social_clips WHERE source_filename=?", (filename,)
+        ).fetchone()
+        if not row:
+            raise SocialIngestError("The clip could not be saved.")
+        clip_id = int(row["id"])
         conn.execute(
             """INSERT OR IGNORE INTO social_ingest_events
                (content_hash, source_filename, source_path, status, reason, clip_id)
