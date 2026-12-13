@@ -11034,6 +11034,25 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self.path.startswith("/api/social/clips/") and self.path.endswith("/assign"):
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            clip_text = self.path[len("/api/social/clips/"):-len("/assign")].strip("/")
+            if not clip_text.isdigit():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid clip id"})
+                return
+            payload = self._read_json_payload()
+            actor = str((self._session_claims() or {}).get("sub") or "dashboard")
+            try:
+                result = self.service.social_ingest.assign_guest(
+                    int(clip_text), str(payload.get("guest_name") or ""), actor=actor
+                )
+            except SocialIngestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
         if self.path == "/api/social/ingest":
             if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
                 return
@@ -12547,6 +12566,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
             "/api/social/posts/cancel", "/api/social/accounts", "/api/social/ingest"}:
+            return "admin"
+        if path.startswith("/api/social/clips/") and path.endswith("/assign"):
             return "admin"
         if path.startswith("/api/social/media/"):
             return "admin"

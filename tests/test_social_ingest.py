@@ -1,5 +1,7 @@
 from datetime import date, timedelta
 
+import pytest
+
 from guest_database_manager.social_ingest import (
     SocialIngest,
     content_hash,
@@ -284,3 +286,28 @@ def test_metrics_are_measured_once_and_feed_the_slot_model(temp_db):
             "SELECT samples FROM social_time_slots WHERE platform='bluesky'"
         ).fetchone()
     assert row[0] == 1
+
+
+def test_held_clip_can_be_assigned_to_a_guest_and_booked(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+    result = ingest.ingest([_clip("ZZ - Mystery.mp4", "hash-assign")], actor="test")
+    clip_id = result["results"][0]["clip_id"]
+    assert result["results"][0]["review_status"] == "needs_review"
+
+    assigned = ingest.assign_guest(clip_id, "Garth Delikan", actor="test")
+
+    assert assigned["guest"] == "Garth Delikan"
+    assert assigned["schedule"]["status"] in {"scheduled", "archive"}
+    with __import__("guest_database_manager.db_connection", fromlist=["connect_database"]).connect_database(temp_db.db_path) as conn:
+        row = conn.execute("SELECT review_status, episode_id FROM social_clips WHERE id=?", (clip_id,)).fetchone()
+    assert row[0] == "ok"
+    assert row[1] is not None
+
+
+def test_assign_rejects_unknown_guest(temp_db):
+    ingest = SocialIngest(temp_db.db_path)
+    ingest.ingest([_clip("ZZ - Other.mp4", "hash-assign-2")], actor="test")
+    with pytest.raises(Exception):
+        ingest.assign_guest(1, "Nobody Real")

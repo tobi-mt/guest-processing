@@ -271,6 +271,27 @@
   color: var(--muted);
 }
 
+.review-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.review-actions select {
+  min-height: 38px;
+}
+
+.visually-labeled {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
 .autopilot-activity {
   margin-top: 0.4rem;
   border-top: 1px solid var(--social-line);
@@ -433,6 +454,11 @@
   gap: 0.8rem;
   align-items: end;
   margin-top: 1rem;
+}
+
+.social-window-form button[type="submit"] {
+  white-space: nowrap;
+  justify-self: start;
 }
 
 .social-window-form .platform-checks,

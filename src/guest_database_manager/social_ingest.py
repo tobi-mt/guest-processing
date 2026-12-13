@@ -284,6 +284,42 @@ class SocialIngest:
         ).fetchone()
         return dict(row) if row else None
 
+    def assign_guest(self, clip_id: int, guest_name: str, *, actor: str = "dashboard") -> Dict[str, Any]:
+        """Attach a held clip to a guest, then book it like any other clip."""
+        guest = " ".join(str(guest_name or "").split())
+        if not guest:
+            raise SocialIngestError("Choose a guest for this clip.")
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            clip = conn.execute("SELECT id FROM social_clips WHERE id=?", (int(clip_id),)).fetchone()
+            if not clip:
+                raise SocialIngestError("Clip not found.")
+            episode = conn.execute(
+                """SELECT id FROM episodes WHERE lower(guest_name)=lower(?)
+                   ORDER BY release_date DESC LIMIT 1""",
+                (guest,),
+            ).fetchone()
+            if not episode:
+                raise SocialIngestError("No episode exists for that guest yet.")
+            conn.execute(
+                """UPDATE social_clips
+                   SET guest_name=?, episode_id=?, review_status='ok', match_confidence=1.0,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (guest[:200], int(episode["id"]), int(clip_id)),
+            )
+            conn.execute(
+                """INSERT OR IGNORE INTO social_ingest_events
+                   (content_hash, source_filename, source_path, status, reason, clip_id)
+                   SELECT content_hash, source_filename, source_path, 'scheduled',
+                          'Guest assigned manually: ' || ?, id
+                   FROM social_clips WHERE id=?""",
+                (guest[:120], int(clip_id)),
+            )
+            conn.commit()
+        schedule = self.schedule_clip(int(clip_id), actor=actor)
+        return {"clip_id": int(clip_id), "guest": guest, "schedule": schedule}
+
     def dedupe_days(self) -> int:
         """Keep only the earliest post for each guest and day."""
         cancelled = 0

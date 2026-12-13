@@ -316,8 +316,9 @@
       summary.className = `status-chip ${held.length ? 'warning' : 'success'}`;
       const attention = $('#stat-attention');
       if (attention) attention.textContent = number(held.length);
+      const guests = Object.keys(library.guests || {}).sort((a, b) => a.localeCompare(b));
       $('#autopilot-held').innerHTML = held.length
-        ? held.map((clip) => `<article class="review-row"><div><strong>${escape(clip.source_filename)}</strong><small>${escape(clip.guest_name || 'Guest unknown')} · ${escape(clip.topic || 'No topic')} · ${Number(clip.duration_seconds || 0).toFixed(0)}s</small></div><button class="ghost-button" type="button" data-find-clip="${escape(clip.source_filename)}">Find in library</button></article>`).join('')
+        ? held.map((clip) => `<article class="review-row"><div><strong>${escape(clip.source_filename)}</strong><small>${escape(clip.guest_name || 'Guest unknown')} · ${escape(clip.topic || 'No topic')} · ${Number(clip.duration_seconds || 0).toFixed(0)}s</small></div><div class="review-actions"><label class="visually-labeled">Guest<select data-assign-select="${clip.id}"><option value="">Choose guest</option>${guests.map((guest) => `<option value="${escape(guest)}"${guest === clip.guest_name ? ' selected' : ''}>${escape(guest)}</option>`).join('')}</select></label><button class="secondary-button" type="button" data-assign-clip="${clip.id}">Assign &amp; schedule</button></div></article>`).join('')
         : '<p class="stack-empty">Nothing is waiting. Autopilot will flag a clip here when it cannot match it.</p>';
       $('#autopilot-events').innerHTML = events.length
         ? events.slice(0, 8).map((event) => `<article class="activity-row"><div><strong>${escape(event.source_filename)}</strong><br><small>${escape(event.reason || '')}</small></div><span class="queue-status ${event.status === 'duplicate' || event.status === 'rejected' ? 'failed' : 'posted'}">${escape(event.status)}</span></article>`).join('')
@@ -418,12 +419,34 @@
     }
   });
 
-  $('#autopilot-held').addEventListener('click', (event) => {
-    const button = event.target.closest('[data-find-clip]');
+  document.querySelector('.panel-collapsible')?.addEventListener('toggle', (event) => {
+    if (event.currentTarget.open) loadAmplification();
+  });
+
+  $('#autopilot-held').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-assign-clip]');
     if (!button) return;
-    $('#clip-search').value = button.dataset.findClip;
-    applyFilters();
-    $('#clip-grid').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const row = button.closest('.review-row');
+    const select = row?.querySelector('[data-assign-select]');
+    const guest = select?.value;
+    if (!guest) {
+      select?.focus();
+      return;
+    }
+    button.disabled = true;
+    button.textContent = 'Assigning…';
+    try {
+      await request(`/api/social/clips/${button.dataset.assignClip}/assign`, {
+        method: 'POST',
+        body: JSON.stringify({ guest_name: guest }),
+      });
+      message(`Assigned to ${guest}. Autopilot booked the next open day.`, 'success');
+      await load();
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = 'Assign & schedule';
+      message(error.message, 'error');
+    }
   });
 
   async function load() {
@@ -435,7 +458,6 @@
     renderNextPost();
     await loadAccounts();
     await loadAutopilot();
-    await loadAmplification();
   }
 
   async function openSchedule(clipId) {
