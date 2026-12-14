@@ -491,7 +491,10 @@ class SocialStudio:
     def cancel_post(self, post_id: int, *, actor: str) -> None:
         with connect_database(self.db_path) as conn:
             conn.execute(
-                "UPDATE social_clip_posts SET status='cancelled' WHERE id=? AND status='scheduled'",
+                """UPDATE social_clip_posts
+                   SET status='cancelled',
+                       idempotency_key=idempotency_key || ':cancelled:' || id
+                   WHERE id=? AND status='scheduled'""",
                 (int(post_id),),
             )
             conn.commit()

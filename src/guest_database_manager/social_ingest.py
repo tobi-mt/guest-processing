@@ -355,6 +355,7 @@ class SocialIngest:
                 conn.execute(
                     """UPDATE social_clip_posts
                        SET status='cancelled',
+                           idempotency_key=idempotency_key || ':cancelled:' || id,
                            last_error='Clip is no longer in the active shorts folder.'
                        WHERE clip_id=? AND status='scheduled'""",
                     (int(row["id"]),),
@@ -386,6 +387,7 @@ class SocialIngest:
                 conn.execute(
                     """UPDATE social_clip_posts
                        SET status='cancelled',
+                           idempotency_key=idempotency_key || ':cancelled:' || id,
                            last_error='More than two clips for this guest on one day.'
                        WHERE id=?""",
                     (int(row["id"]),),
