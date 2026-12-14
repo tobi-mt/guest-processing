@@ -131,7 +131,8 @@ class SocialStudio:
                            WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending')) AS next_post_at
                    FROM social_clips c
                    LEFT JOIN episodes e ON e.id = c.episode_id
-                   ORDER BY c.guest_name COLLATE NOCASE, c.id
+                   ORDER BY CASE WHEN c.review_status='archive' THEN 1 ELSE 0 END,
+                            c.guest_name COLLATE NOCASE, c.id
                    LIMIT ?""",
                 (max(1, int(limit)),),
             ).fetchall()]

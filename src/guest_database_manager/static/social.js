@@ -187,8 +187,11 @@
       : '<p class="stack-empty">No clips match these filters.</p>';
     const count = $('#clip-count');
     if (count) {
+      const stats = library.stats || {};
+      const active = number(stats.active ?? 0);
+      const archived = number(stats.archived ?? 0);
       count.textContent = list.length
-        ? `Showing ${number(shown.length)} of ${number(list.length)} clips`
+        ? `Showing ${number(shown.length)} of ${number(list.length)} clips · ${active} active · ${archived} archived`
         : 'No clips match these filters.';
     }
     const more = $('#clip-more');
