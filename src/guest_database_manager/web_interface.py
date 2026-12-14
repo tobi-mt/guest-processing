@@ -10182,9 +10182,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 )
             except PublisherError as exc:
                 logger.warning("YouTube connection failed: %s", exc)
-                self._redirect("/social?connect=youtube&state=error")
-                return
-            self._redirect("/social?connect=youtube&state=connected")
+                target = "/social?connect=youtube&state=error"
+            else:
+                target = "/social?connect=youtube&state=connected"
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
+            else:
+                self._redirect(target)
             return
 
         if request_path == "/api/social/posts/staging":
