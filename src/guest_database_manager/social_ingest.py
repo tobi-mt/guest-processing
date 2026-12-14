@@ -614,7 +614,7 @@ class SocialIngest:
             window = [today + timedelta(days=offset) for offset in range(7)]
         used: Dict[str, int] = {}
         for item in conn.execute(
-            """SELECT substr(p.scheduled_for, 1, 10) AS day, COUNT(*) AS total
+            """SELECT substr(p.scheduled_for, 1, 10) AS day, COUNT(DISTINCT p.clip_id) AS total
                FROM social_clip_posts p
                JOIN social_clips c ON c.id = p.clip_id
                WHERE lower(c.guest_name)=lower(?)
