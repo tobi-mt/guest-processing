@@ -102,13 +102,13 @@ def test_long_clip_is_rejected_and_never_scheduled(temp_db):
     ingest = SocialIngest(temp_db.db_path)
 
     result = ingest.ingest(
-        [_clip("GD - Overcoming Depression.mp4", "hash-long", duration=92.6)],
+        [_clip("GD - Full Episode Cut.mp4", "hash-long", duration=240.0)],
         actor="test",
         platforms=["bluesky"],
     )
 
     assert result["accepted"] == 0
-    assert "90 seconds" in result["results"][0]["reason"]
+    assert "3 minutes" in result["results"][0]["reason"]
 
 
 def test_unknown_guest_is_held_for_review(temp_db):
@@ -349,3 +349,24 @@ def test_archived_clip_is_not_rescheduled(temp_db):
     again = ingest.schedule_clip(clip_id, actor="test")
 
     assert again["status"] == "archive"
+
+
+def test_two_minute_clip_is_accepted_and_trimmed_per_platform(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest([_clip("GD - Longer.mp4", "hash-longer", duration=125.0)], actor="test")
+
+    assert result["accepted"] == 1
+    assert result["results"][0]["schedule"]["status"] == "scheduled"
+
+
+def test_ingest_rejects_beyond_three_minutes(temp_db):
+    _episode(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+
+    result = ingest.ingest([_clip("GD - Too Long.mp4", "hash-too-long", duration=200.0)], actor="test")
+
+    assert result["accepted"] == 0
+    assert "3 minutes" in result["results"][0]["reason"]

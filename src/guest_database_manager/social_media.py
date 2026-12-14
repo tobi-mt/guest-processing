@@ -86,6 +86,66 @@ class SocialMediaStore:
     def delete(self, clip_id: int) -> None:
         self.path_for(clip_id).unlink(missing_ok=True)
 
+    # ------------------------------------------------------------ per-post media
+    def post_path_for(self, post_id: int) -> Path:
+        return self.root / f"post_{int(post_id)}.mp4"
+
+    def post_exists(self, post_id: int) -> bool:
+        path = self.post_path_for(post_id)
+        return path.is_file() and path.stat().st_size > 0
+
+    def store_post(self, post_id: int, stream: BinaryIO, *, expected_bytes: int = 0) -> int:
+        """Store a trimmed cut that belongs to one scheduled post."""
+        if expected_bytes > MAX_CLIP_BYTES:
+            raise PublisherError("That clip is larger than the 200 MB staging limit.")
+        self.root.mkdir(parents=True, exist_ok=True)
+        target = self.post_path_for(post_id)
+        temporary = target.with_suffix(".part")
+        written = 0
+        remaining = expected_bytes if expected_bytes > 0 else MAX_CLIP_BYTES
+        try:
+            with temporary.open("wb") as handle:
+                while remaining > 0:
+                    chunk = stream.read(min(CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    written += len(chunk)
+                    handle.write(chunk)
+            if written == 0:
+                raise PublisherError("The uploaded clip was empty.")
+            if expected_bytes > 0 and written != expected_bytes:
+                raise PublisherError("The upload ended before the whole clip arrived.")
+            temporary.replace(target)
+        finally:
+            if temporary.exists():
+                temporary.unlink(missing_ok=True)
+        return written
+
+    def delete_post(self, post_id: int) -> None:
+        self.post_path_for(post_id).unlink(missing_ok=True)
+
+    def signed_post_path(self, post_id: int, *, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> str:
+        post = str(int(post_id))
+        filename = f"mirror-talk-post-{post}.mp4"
+        expires = int(time.time()) + max(60, int(ttl_seconds))
+        token = hmac.new(
+            _secret().encode(), f"post:{post}:{expires}:{filename}".encode(), hashlib.sha256
+        ).hexdigest()[:40]
+        return f"/media/post/{post}/{expires}/{token}/{filename}"
+
+    def verify_post(self, post_id: str, expires: str, token: str, filename: str) -> bool:
+        try:
+            expires_at = int(expires)
+        except (TypeError, ValueError):
+            return False
+        if expires_at < int(time.time()):
+            return False
+        expected = hmac.new(
+            _secret().encode(), f"post:{post_id}:{expires_at}:{filename}".encode(), hashlib.sha256
+        ).hexdigest()[:40]
+        return hmac.compare_digest(expected, str(token))
+
     def signed_path(self, clip_id: int, *, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> str:
         """Return a URL path other services can fetch without credentials."""
         clip = self._clip_id(clip_id)

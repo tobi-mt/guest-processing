@@ -188,7 +188,7 @@ class SocialIngest:
                    VALUES (?, ?, ?, 'rejected', ?)""",
                 (fingerprint, filename, str(item.get("path") or ""), "Longer than 90 seconds."),
             )
-            raise SocialIngestError("Longer than 90 seconds; long clips are never posted.")
+            raise SocialIngestError("Longer than 3 minutes; longer videos stay out of the daily queue.")
 
         initials = str(item.get("initials") or parse_initials(filename)).upper()
         topic = " ".join(str(item.get("topic") or parse_topic(filename)).split())
@@ -464,7 +464,7 @@ class SocialIngest:
                 return {"status": "held_for_review", "clip_id": int(clip_id),
                         "reason": "Guest matching needs a human decision."}
             if float(clip.get("duration_seconds") or 0) > MAX_CLIP_SECONDS:
-                return {"status": "rejected", "clip_id": int(clip_id), "reason": "Longer than 90 seconds."}
+                return {"status": "rejected", "clip_id": int(clip_id), "reason": "Longer than 3 minutes."}
             if not clip.get("guest_name") or not clip.get("episode_id"):
                 return {"status": "held_for_review", "clip_id": int(clip_id),
                         "reason": "No episode matched yet."}
@@ -493,6 +493,12 @@ class SocialIngest:
                 return {"status": "waiting_for_platform", "clip_id": int(clip_id),
                         "reason": "No connected publisher can post video for this clip yet."}
             post_day = self._next_open_day(conn, str(clip["guest_name"]), clip)
+            if post_day is None:
+                return {
+                    "status": "waiting_for_slot",
+                    "clip_id": int(clip_id),
+                    "reason": "This week's daily slots are already full; it stays ready for the next window.",
+                }
             slots = []
             for index, platform in enumerate(publishable):
                 hour = self.best_hour(conn, platform, post_day)
@@ -539,7 +545,7 @@ class SocialIngest:
         except ValueError:
             return None
 
-    def _next_open_day(self, conn: sqlite3.Connection, guest: str, clip: Dict[str, Any]) -> date:
+    def _next_open_day(self, conn: sqlite3.Connection, guest: str, clip: Dict[str, Any]) -> Optional[date]:
         today = datetime.now(audience_timezone()).date()
         row = conn.execute(
             "SELECT release_date FROM episodes WHERE id=?", (int(clip["episode_id"]),)
@@ -562,7 +568,7 @@ class SocialIngest:
         for day in window:
             if day >= today and day.isoformat() not in used:
                 return day
-        return max(today, window[-1])
+        return None
 
     def best_hour(self, conn: sqlite3.Connection, platform: str, day: date) -> int:
         learned = conn.execute(

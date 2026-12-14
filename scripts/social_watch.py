@@ -179,6 +179,41 @@ def describe(path: Path) -> dict | None:
     }
 
 
+def trim_clip(source: Path, target_seconds: float) -> Path | None:
+    """Cut a copy that fits a stricter platform, without re-encoding."""
+    import tempfile
+
+    handle = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+    handle.close()
+    output = Path(handle.name)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(source), "-t", f"{target_seconds:.2f}",
+                "-c", "copy", "-avoid_negative_ts", "make_zero", str(output),
+            ],
+            capture_output=True, check=True, timeout=300,
+        )
+    except (subprocess.SubprocessError, OSError):
+        output.unlink(missing_ok=True)
+        return None
+    return output
+
+
+def stage_post(session: requests.Session, csrf: str, post_id: int, path: Path) -> bool:
+    response = session.post(
+        f"{BASE_URL}/api/social/media/post/{post_id}",
+        data=path.read_bytes(),
+        headers={
+            "X-CSRF-Token": csrf,
+            "Content-Type": "video/mp4",
+            "Content-Length": str(path.stat().st_size),
+        },
+        timeout=600,
+    )
+    return response.status_code in {200, 201}
+
+
 def stage(session: requests.Session, csrf: str, clip_id: int, path: Path) -> bool:
     response = session.post(
         f"{BASE_URL}/api/social/media/{clip_id}",
@@ -234,22 +269,19 @@ def run_once(args: argparse.Namespace, session: requests.Session, csrf: str) -> 
         print(response.text[:500])
         return {"error": response.status_code}
     result = response.json()
+    accepted = {
+        str(entry.get("filename"))
+        for entry in (result.get("results") or [])
+        if entry.get("status") in {"registered", "duplicate"}
+    }
     for key in pending_paths:
-        if key in cache:
+        if key in cache and Path(key).name in accepted:
             cache[key]["sent"] = True
     save_cache(cache)
 
     staged = 0
     if not args.no_stage:
-        for entry in result.get("results") or []:
-            clip_id = entry.get("clip_id")
-            item = next((row for row in items if row["filename"] == entry.get("filename")), None)
-            if not clip_id or not item:
-                continue
-            if entry.get("schedule", {}).get("status") not in {"scheduled", "waiting_for_platform"}:
-                continue
-            if stage(session, csrf, int(clip_id), Path(item["path"])):
-                staged += 1
+        staged = stage_due(args, session, csrf)
     result["staged"] = staged
     return result
 
@@ -269,6 +301,19 @@ def stage_due(args: argparse.Namespace, session: requests.Session, csrf: str) ->
                 print(f"  missing local file for clip {entry.get('clip_id')}: {name}")
                 continue
             path = candidates[0]
+        trim = entry.get("trim_to_seconds")
+        if trim:
+            cut = trim_clip(path, float(trim))
+            if not cut:
+                print(f"  could not trim {path.name} for post {entry.get('post_id')}")
+                continue
+            try:
+                if stage_post(session, csrf, int(entry["post_id"]), cut):
+                    staged += 1
+                    print(f"  staged trimmed {float(trim):.0f}s cut of {path.name} for post {entry['post_id']}")
+            finally:
+                cut.unlink(missing_ok=True)
+            continue
         if stage(session, csrf, int(entry["clip_id"]), path):
             staged += 1
             print(f"  staged {path.name} for clip {entry['clip_id']}")

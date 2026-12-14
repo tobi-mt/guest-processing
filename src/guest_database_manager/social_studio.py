@@ -28,7 +28,24 @@ PLATFORM_LIMITS = {
     "threads": 500, "linkedin": 3000, "bluesky": 300, "x": 280,
 }
 LINK_IN_BIO_PLATFORMS = {"instagram", "tiktok"}
-MAX_CLIP_SECONDS = 90.0
+# A clip can enter the daily queue up to the longest Short/Reel ceiling.
+MAX_CLIP_SECONDS = 180.0
+# Hard API ceilings per platform. Facebook Reels stops at 90 seconds.
+PLATFORM_MAX_SECONDS = {
+    "instagram": 180.0, "tiktok": 600.0, "youtube": 180.0, "facebook": 90.0,
+    "threads": 300.0, "linkedin": 900.0, "bluesky": 180.0, "x": 140.0,
+}
+TRIM_SAFETY_SECONDS = 2.0
+MIN_TRIM_SECONDS = 20.0
+
+
+def trim_target(duration_seconds: float, platform: str) -> Optional[float]:
+    """Seconds to cut for a platform, or None when the full clip fits."""
+    limit = PLATFORM_MAX_SECONDS.get(platform)
+    duration = float(duration_seconds or 0)
+    if not limit or duration <= limit:
+        return None
+    return round(max(MIN_TRIM_SECONDS, limit - TRIM_SAFETY_SECONDS), 2)
 
 
 class SocialStudioError(ValueError):
@@ -272,10 +289,12 @@ class SocialStudio:
                 key = f"clip:{clip_id}:{platform}:{day_key}"
                 cursor = conn.execute(
                     """INSERT OR IGNORE INTO social_clip_posts
-                       (clip_id, platform, text, scheduled_for, status, idempotency_key)
-                       VALUES (?, ?, ?, ?, 'scheduled', ?)""",
+                       (clip_id, platform, text, scheduled_for, status, idempotency_key,
+                        trim_to_seconds)
+                       VALUES (?, ?, ?, ?, 'scheduled', ?, ?)""",
                     (int(clip_id), platform, text[: PLATFORM_LIMITS.get(platform, 2200)],
-                     scheduled_for.isoformat(), key),
+                     scheduled_for.isoformat(), key,
+                     trim_target(float(clip.get("duration_seconds") or 0), platform)),
                 )
                 if cursor.rowcount:
                     created.append({"id": cursor.lastrowid, "platform": platform, "scheduled_for": scheduled_for.isoformat()})
@@ -359,17 +378,17 @@ class SocialStudio:
         return claimed
 
     def staging_needs(self, *, within_hours: int = 36) -> list[Dict[str, Any]]:
-        """Clips whose scheduled posts are close enough to need local media staged."""
+        """Scheduled posts close enough to need media staged before publishing."""
         cutoff = (datetime.now(timezone.utc) + timedelta(hours=max(1, int(within_hours)))).isoformat()
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
             rows = conn.execute(
-                """SELECT c.id AS clip_id, c.source_filename, c.source_path,
-                          MIN(p.scheduled_for) AS scheduled_for
+                """SELECT p.id AS post_id, p.platform, p.scheduled_for, p.trim_to_seconds,
+                          c.id AS clip_id, c.source_filename, c.source_path, c.duration_seconds
                    FROM social_clip_posts p
                    JOIN social_clips c ON c.id = p.clip_id
                    WHERE p.status='scheduled' AND p.scheduled_for <= ?
-                   GROUP BY c.id ORDER BY scheduled_for""",
+                   ORDER BY p.scheduled_for, p.id""",
                 (cutoff,),
             ).fetchall()
         return [dict(row) for row in rows]

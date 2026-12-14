@@ -105,3 +105,20 @@ def test_store_rejects_truncated_uploads(tmp_path):
     with pytest.raises(PublisherError):
         store.store(6, io.BytesIO(b"abc"), expected_bytes=10)
     assert not store.exists(6)
+
+
+def test_post_scoped_media_round_trips(tmp_path):
+    store = SocialMediaStore(tmp_path / "db.sqlite", directory=tmp_path / "media")
+
+    written = store.store_post(21, io.BytesIO(b"trimmed"), expected_bytes=7)
+
+    assert written == 7
+    assert store.post_exists(21)
+    path = store.signed_post_path(21, ttl_seconds=300)
+    _, kind, post, expires, token, filename = path.strip("/").split("/")
+    assert kind == "post"
+    assert store.verify_post(post, expires, token, filename)
+    assert not store.verify_post(post, expires, token + "x", filename)
+
+    store.delete_post(21)
+    assert not store.post_exists(21)

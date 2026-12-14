@@ -1390,15 +1390,19 @@ class GuestWebService:
         if not accounts:
             return False
         clip_id = int(post["clip_id"])
-        if not self.social_media.exists(clip_id):
+        post_id = int(post["id"])
+        if self.social_media.post_exists(post_id):
+            media_path = self.social_media.post_path_for(post_id)
+        elif self.social_media.exists(clip_id):
+            media_path = self.social_media.path_for(clip_id)
+        else:
             self.social_studio.mark_failed(
-                int(post["id"]),
+                post_id,
                 error="Waiting for the local agent to stage this clip.",
                 terminal=False,
                 attempts=0,
             )
             return True
-        media_path = self.social_media.path_for(clip_id)
         try:
             publisher = BlueskyPublisher(self.social_accounts.credentials(int(accounts[0]["id"])))
             result = publisher.publish_video(
@@ -1416,6 +1420,7 @@ class GuestWebService:
             provider_post_id=str(result.get("provider_post_id") or ""),
             provider_permalink=str(result.get("provider_permalink") or ""),
         )
+        self.social_media.delete_post(post_id)
         if not self.social_studio.clip_has_pending_posts(clip_id):
             self.social_media.delete(clip_id)
         return True
@@ -10116,10 +10121,14 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 hours = int(self._query_params(self.path).get("within_hours") or 36)
             except ValueError:
                 hours = 36
-            clips = [
-                clip for clip in self.service.social_studio.staging_needs(within_hours=hours)
-                if not self.service.social_media.exists(int(clip["clip_id"]))
-            ]
+            media = self.service.social_media
+            clips = []
+            for row in self.service.social_studio.staging_needs(within_hours=hours):
+                if row.get("trim_to_seconds"):
+                    if not media.post_exists(int(row["post_id"])):
+                        clips.append(row)
+                elif not media.exists(int(row["clip_id"])):
+                    clips.append(row)
             self._send_json(HTTPStatus.OK, {"clips": clips})
             return
 
@@ -11004,6 +11013,38 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path.startswith("/api/social/media/post/"):
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            post_text = urlsplit(self.path).path.rsplit("/", 1)[-1]
+            if not post_text.isdigit():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid post id"})
+                return
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid request size"})
+                return
+            if content_length <= 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "The uploaded clip was empty"})
+                return
+            try:
+                written = self.service.social_media.store_post(
+                    int(post_text), self.rfile, expected_bytes=content_length
+                )
+            except PublisherError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.CREATED,
+                {
+                    "post_id": int(post_text),
+                    "bytes": written,
+                    "path": self.service.social_media.signed_post_path(int(post_text)),
+                },
+            )
             return
 
         if self.path.startswith("/api/social/media/"):
@@ -12428,6 +12469,14 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
     def _serve_social_media(self, request_path: str) -> None:
         """Serve a staged clip to a platform through a signed, expiring link."""
         parts = request_path.strip("/").split("/")
+        if len(parts) == 6 and parts[1] == "post":
+            _, _, post_id, expires, token, filename = parts
+            store = self.service.social_media
+            if not post_id.isdigit() or not store.verify_post(post_id, expires, token, filename):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "This media link is invalid or expired"})
+                return
+            self._stream_media(store.post_path_for(int(post_id)))
+            return
         if len(parts) != 5:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Media not found"})
             return
@@ -12436,7 +12485,9 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         if not clip.isdigit() or not store.verify(clip, expires, token, filename):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "This media link is invalid or expired"})
             return
-        path = store.path_for(int(clip))
+        self._stream_media(store.path_for(int(clip)))
+
+    def _stream_media(self, path: Path) -> None:
         if not path.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Media not found"})
             return

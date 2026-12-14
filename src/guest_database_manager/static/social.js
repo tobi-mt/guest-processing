@@ -141,7 +141,7 @@
   }
 
   function clipCard(clip) {
-    const short = Number(clip.duration_seconds) <= 90;
+    const short = Number(clip.duration_seconds) <= 180;
     const archived = clip.review_status === 'archive';
     const ready = clip.status === 'ready' && Boolean(clip.bundle_upload_id);
     const next = archived
@@ -152,10 +152,10 @@
     const tone = archived ? 'archive' : scheduled || clip.status === 'ready' ? 'ready' : 'local';
     const hint = archived
       ? 'Move the file into the shorts folder to bring it back.'
-      : (short ? (ready ? '' : 'Autopilot stages and publishes this clip automatically.') : 'Long clips are never posted.');
+      : (short ? (ready ? '' : 'Autopilot stages and publishes this clip automatically.') : 'Longer than 3 minutes — never posted.');
     return `<article class="clip-card" data-clip="${clip.id}" data-search="${escape(`${clip.guest_name} ${clip.topic} ${clip.source_filename}`.toLowerCase())}" data-guest="${escape(clip.guest_name || '')}" data-status="${escape(archived ? 'archive' : clip.status)}">
       <header><div><p class="eyebrow">${escape(clip.guest_name || clip.initials || 'Unassigned')}</p><h3>${escape(clip.topic)}</h3><p>${escape(clip.source_filename)}</p></div><span class="clip-status ${escape(tone)}">${escape(label)}</span></header>
-      <div class="clip-meta"><span>${Number(clip.duration_seconds || 0).toFixed(1)}s</span><span>${escape(String(clip.width || ''))}×${escape(String(clip.height || ''))}</span><span>${short ? 'Short clip' : 'Long — excluded'}</span><span>${number(clip.scheduled_count)} scheduled</span></div>
+      <div class="clip-meta"><span>${Number(clip.duration_seconds || 0).toFixed(1)}s</span><span>${escape(String(clip.width || ''))}×${escape(String(clip.height || ''))}</span><span>${short ? 'Short clip' : 'Too long — excluded'}</span><span>${number(clip.scheduled_count)} scheduled</span></div>
       <p class="field-hint">${escape(next)}</p>
       <div class="clip-actions">${!archived && ready && short ? `<button class="primary-button" type="button" data-schedule-clip="${clip.id}">Schedule</button>` : `<span class="field-hint">${escape(hint)}</span>`}</div>
     </article>`;

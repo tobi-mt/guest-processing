@@ -2071,6 +2071,14 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_058_social_post_trim(conn: sqlite3.Connection) -> None:
+        """Record a per-platform trim so long clips still fit strict platforms."""
+        try:
+            conn.execute("ALTER TABLE social_clip_posts ADD COLUMN trim_to_seconds REAL")
+        except sqlite3.OperationalError:
+            pass
+
+    @staticmethod
     def _migration_057_social_post_metrics(conn: sqlite3.Connection) -> None:
         """Store measured post performance so time slots can learn."""
         for column, definition in (
@@ -2271,6 +2279,7 @@ class SchemaManager:
             (55, "first_party_publisher", SchemaManager._migration_055_first_party_publisher),
             (56, "social_ingest", SchemaManager._migration_056_social_ingest),
             (57, "social_post_metrics", SchemaManager._migration_057_social_post_metrics),
+            (58, "social_post_trim", SchemaManager._migration_058_social_post_trim),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

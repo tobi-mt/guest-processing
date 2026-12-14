@@ -96,3 +96,44 @@ def test_social_studio_rejects_long_clips_and_missing_media(temp_db):
         assert "not found" in str(exc).lower()
     else:
         raise AssertionError("missing clip should fail")
+
+
+def test_trim_target_only_cuts_for_stricter_platforms():
+    from guest_database_manager.social_studio import trim_target
+
+    assert trim_target(92.6, "facebook") == 88.0
+    assert trim_target(92.6, "instagram") is None
+    assert trim_target(45.0, "facebook") is None
+    assert trim_target(600.0, "tiktok") is None
+
+
+def test_scheduling_records_a_trim_for_facebook_only(temp_db):
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [{
+            "source_filename": "GD - Longish.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Longish",
+            "duration_seconds": 92.6,
+            "bundle_upload_id": "upload_long",
+        }],
+        actor="test",
+    )
+    clip_id = studio.library()["clips"][0]["id"]
+
+    studio.schedule_clip(
+        clip_id,
+        platforms=["facebook", "instagram"],
+        scheduled_for=datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc),
+        actor="test",
+    )
+
+    with __import__("guest_database_manager.db_connection", fromlist=["connect_database"]).connect_database(temp_db.db_path) as conn:
+        rows = dict(conn.execute(
+            "SELECT platform, trim_to_seconds FROM social_clip_posts WHERE clip_id=?", (clip_id,)
+        ).fetchall())
+    assert rows["facebook"] == 88.0
+    assert rows["instagram"] is None
