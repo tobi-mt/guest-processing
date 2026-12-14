@@ -24,6 +24,7 @@ from pathlib import Path
 import requests
 
 DEFAULT_FOLDER = Path.home() / "Documents" / "PODCAST" / "Podcast Videos" / "shorts"
+DEFAULT_POSTED_FOLDER = Path.home() / "Documents" / "PODCAST" / "Podcast Videos" / "posted short clips"
 CACHE_PATH = Path.home() / ".mirrortalk" / "social_watch_cache.json"
 BASE_URL = "https://guest-processing-production.up.railway.app"
 MAX_SECONDS = 90.0
@@ -200,6 +201,33 @@ def trim_clip(source: Path, target_seconds: float) -> Path | None:
     return output
 
 
+def move_posted(session: requests.Session, folder: Path, posted_folder: Path) -> int:
+    """Move clips whose posts have all been published out of the active folder."""
+    response = session.get(BASE_URL + "/api/social/clips/completed", timeout=60)
+    if not response.ok:
+        return 0
+    moved = 0
+    for entry in response.json().get("clips") or []:
+        name = str(entry.get("source_filename") or "")
+        if not name:
+            continue
+        source = folder / name
+        if not source.is_file():
+            continue
+        posted_folder.mkdir(parents=True, exist_ok=True)
+        target = posted_folder / name
+        if target.exists():
+            stem, suffix = target.stem, target.suffix
+            counter = 1
+            while (posted_folder / f"{stem} ({counter}){suffix}").exists():
+                counter += 1
+            target = posted_folder / f"{stem} ({counter}){suffix}"
+        source.replace(target)
+        moved += 1
+        print(f"  moved posted clip {name} -> {target.parent.name}/")
+    return moved
+
+
 def stage_post(session: requests.Session, csrf: str, post_id: int, path: Path) -> bool:
     response = session.post(
         f"{BASE_URL}/api/social/media/post/{post_id}",
@@ -323,6 +351,7 @@ def stage_due(args: argparse.Namespace, session: requests.Session, csrf: str) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--folder", default=str(DEFAULT_FOLDER))
+    parser.add_argument("--posted-folder", default=str(DEFAULT_POSTED_FOLDER))
     parser.add_argument("--initials", default="", help="Comma-separated initials, e.g. GD,XB")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--once", action="store_true", help="Run a single pass (default)")
@@ -359,6 +388,9 @@ def main() -> int:
                     f"guest={entry.get('guest') or '?'} conf={entry.get('confidence')} {slots}"
                 )
             print(f"  staged for publishing: {result.get('staged', 0)}")
+        moved = move_posted(session, Path(args.folder).expanduser(), Path(args.posted_folder).expanduser())
+        if moved:
+            print(f"  moved {moved} posted clip(s) to {args.posted_folder}")
         if args.interval <= 0:
             return 0
         time.sleep(max(60, args.interval))

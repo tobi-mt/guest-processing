@@ -171,3 +171,37 @@ def test_mark_handed_off_parks_the_post(temp_db):
     assert row[0] == "handed_off"
     assert row[1] == "make:123"
     assert row[2]
+
+
+def test_completed_clips_lists_only_fully_published_clips(temp_db):
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [
+            {"source_filename": "GD - Done.mp4", "initials": "GD", "guest_name": "Garth Delikan",
+             "episode_id": episode_id, "topic": "Done", "duration_seconds": 40, "bundle_upload_id": "u1"},
+            {"source_filename": "GD - Pending.mp4", "initials": "GD", "guest_name": "Garth Delikan",
+             "episode_id": episode_id, "topic": "Pending", "duration_seconds": 40, "bundle_upload_id": "u2"},
+        ],
+        actor="test",
+    )
+    clips = {clip["source_filename"]: clip["id"] for clip in studio.library()["clips"]}
+    studio.schedule_clip(clips["GD - Done.mp4"], platforms=["bluesky", "facebook"],
+                         scheduled_for=datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc), actor="test")
+    studio.schedule_clip(clips["GD - Pending.mp4"], platforms=["bluesky"],
+                         scheduled_for=datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc), actor="test")
+
+    from guest_database_manager.db_connection import connect_database
+
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            "UPDATE social_clip_posts SET status='posted' WHERE clip_id=?", (clips["GD - Done.mp4"],)
+        )
+        conn.execute(
+            "UPDATE social_clip_posts SET status='scheduled' WHERE clip_id=?", (clips["GD - Pending.mp4"],)
+        )
+        conn.commit()
+
+    completed = studio.completed_clips()
+
+    assert [row["source_filename"] for row in completed] == ["GD - Done.mp4"]

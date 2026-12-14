@@ -418,6 +418,25 @@ class SocialStudio:
             )
             conn.commit()
 
+    def completed_clips(self) -> list[Dict[str, Any]]:
+        """Active clips whose posts have all been published or handed off."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT c.id, c.source_filename
+                   FROM social_clips c
+                   WHERE c.review_status = 'ok'
+                     AND EXISTS (
+                       SELECT 1 FROM social_clip_posts p WHERE p.clip_id = c.id
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM social_clip_posts p
+                       WHERE p.clip_id = c.id AND p.status NOT IN ('posted', 'handed_off')
+                     )
+                   ORDER BY c.id"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def posts_needing_metrics(self, *, limit: int = 10) -> list[Dict[str, Any]]:
         """Posted clips old enough to measure and not measured in the last day."""
         with connect_database(self.db_path) as conn:
