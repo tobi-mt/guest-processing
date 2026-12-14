@@ -453,3 +453,11 @@ def test_dedupe_counts_clips_not_platform_posts(temp_db):
         assert conn.execute(
             "SELECT COUNT(*) FROM social_clip_posts WHERE status='scheduled'"
         ).fetchone()[0] == 4
+
+
+def test_handoff_platforms_are_gated_by_configuration(monkeypatch):
+    monkeypatch.delenv("MAKE_HANDOFF_ENABLED", raising=False)
+    assert SocialIngest.handoff_platforms() == set()
+
+    monkeypatch.setenv("MAKE_HANDOFF_ENABLED", "true")
+    assert SocialIngest.handoff_platforms() == {"facebook", "instagram"}

@@ -2071,6 +2071,62 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_060_social_handoff_status(conn: sqlite3.Connection) -> None:
+        """Allow a post to be handed to an external publisher (Make) safely."""
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_clip_posts_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                clip_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                text TEXT NOT NULL,
+                scheduled_for TIMESTAMP NOT NULL,
+                status TEXT NOT NULL DEFAULT 'scheduled'
+                    CHECK(status IN ('scheduled', 'sending', 'posted', 'failed',
+                                     'cancelled', 'handed_off')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                provider_post_id TEXT NOT NULL DEFAULT '',
+                provider_permalink TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                idempotency_key TEXT NOT NULL UNIQUE,
+                next_attempt_at TIMESTAMP,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_at TIMESTAMP,
+                trim_to_seconds REAL,
+                metric_likes INTEGER NOT NULL DEFAULT 0,
+                metric_reposts INTEGER NOT NULL DEFAULT 0,
+                metric_replies INTEGER NOT NULL DEFAULT 0,
+                metric_score REAL NOT NULL DEFAULT 0,
+                metrics_at TIMESTAMP,
+                handed_off_at TIMESTAMP,
+                FOREIGN KEY (clip_id) REFERENCES social_clips(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO social_clip_posts_new
+               (id, clip_id, platform, text, scheduled_for, status, attempts,
+                provider_post_id, provider_permalink, last_error, idempotency_key,
+                next_attempt_at, created_at, sent_at, trim_to_seconds,
+                metric_likes, metric_reposts, metric_replies, metric_score, metrics_at)
+               SELECT id, clip_id, platform, text, scheduled_for, status, attempts,
+                      provider_post_id, provider_permalink, last_error, idempotency_key,
+                      next_attempt_at, created_at, sent_at, trim_to_seconds,
+                      metric_likes, metric_reposts, metric_replies, metric_score, metrics_at
+               FROM social_clip_posts"""
+        )
+        conn.execute("DROP TABLE social_clip_posts")
+        conn.execute("ALTER TABLE social_clip_posts_new RENAME TO social_clip_posts")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_clip_posts_due "
+            "ON social_clip_posts(status, scheduled_for)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_clip_posts_clip "
+            "ON social_clip_posts(clip_id, scheduled_for)"
+        )
+        conn.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
     def _migration_059_social_provider_apps(conn: sqlite3.Connection) -> None:
         """Store per-platform OAuth app credentials for one-click connections."""
         conn.execute(
@@ -2294,6 +2350,7 @@ class SchemaManager:
             (57, "social_post_metrics", SchemaManager._migration_057_social_post_metrics),
             (58, "social_post_trim", SchemaManager._migration_058_social_post_trim),
             (59, "social_provider_apps", SchemaManager._migration_059_social_provider_apps),
+            (60, "social_handoff_status", SchemaManager._migration_060_social_handoff_status),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

@@ -406,6 +406,7 @@ class SocialIngest:
                     "SELECT platform FROM social_accounts WHERE status='connected'"
                 ).fetchall()
             ]
+            connected += [name for name in self.handoff_platforms() if name not in connected]
             if not connected:
                 return 0
             rows = conn.execute(
@@ -586,10 +587,17 @@ class SocialIngest:
             return {"status": "scheduled" if slots else "nothing_to_do", "clip_id": int(clip_id),
                     "date": post_day.isoformat(), "slots": slots}
 
+    @staticmethod
+    def handoff_platforms() -> set[str]:
+        """Platforms published through the external Make handoff, when enabled."""
+        if str(os.environ.get("MAKE_HANDOFF_ENABLED", "")).strip().lower() not in {"1", "true", "yes"}:
+            return set()
+        return {"facebook", "instagram"}
+
     def _publishable_platforms(self, clip: Dict[str, Any], conn: sqlite3.Connection) -> list[str]:
         connected = {row["platform"] for row in conn.execute(
             "SELECT platform FROM social_accounts WHERE status='connected'"
-        ).fetchall()}
+        ).fetchall()} | self.handoff_platforms()
         return [name for name in ACTIVE_PLATFORMS if name in connected]
 
     @staticmethod

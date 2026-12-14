@@ -137,3 +137,37 @@ def test_scheduling_records_a_trim_for_facebook_only(temp_db):
         ).fetchall())
     assert rows["facebook"] == 88.0
     assert rows["instagram"] is None
+
+
+def test_mark_handed_off_parks_the_post(temp_db):
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [{
+            "source_filename": "GD - Handoff.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Handoff",
+            "duration_seconds": 45,
+            "bundle_upload_id": "upload_handoff",
+        }],
+        actor="test",
+    )
+    clip_id = studio.library()["clips"][0]["id"]
+    studio.schedule_clip(
+        clip_id, platforms=["facebook"],
+        scheduled_for=datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc), actor="test",
+    )
+    post_id = studio.library()["queue"][0]["id"]
+
+    studio.mark_handed_off(post_id, reference="make:123")
+
+    with __import__("guest_database_manager.db_connection", fromlist=["connect_database"]).connect_database(temp_db.db_path) as conn:
+        row = conn.execute(
+            "SELECT status, provider_post_id, handed_off_at FROM social_clip_posts WHERE id=?",
+            (post_id,),
+        ).fetchone()
+    assert row[0] == "handed_off"
+    assert row[1] == "make:123"
+    assert row[2]

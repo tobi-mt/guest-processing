@@ -404,6 +404,20 @@ class SocialStudio:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def mark_handed_off(self, post_id: int, *, reference: str = "") -> None:
+        """Park a post that an external publisher accepted, without reposting it."""
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE social_clip_posts
+                   SET status='handed_off',
+                       handed_off_at=CURRENT_TIMESTAMP,
+                       provider_post_id=?,
+                       last_error=''
+                   WHERE id=?""",
+                (_clean(reference)[:200], int(post_id)),
+            )
+            conn.commit()
+
     def posts_needing_metrics(self, *, limit: int = 10) -> list[Dict[str, Any]]:
         """Posted clips old enough to measure and not measured in the last day."""
         with connect_database(self.db_path) as conn:

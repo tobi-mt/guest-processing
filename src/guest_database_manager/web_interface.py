@@ -1354,6 +1354,71 @@ class GuestWebService:
         )
         self._social_studio_worker_thread.start()
 
+    def _hand_off_to_make(self, post: Dict[str, Any], *, attempts: int) -> bool:
+        """Send a due post to the Make webhook that publishes it for us."""
+        if str(os.environ.get("MAKE_HANDOFF_ENABLED", "")).strip().lower() not in {"1", "true", "yes"}:
+            return False
+        webhook = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
+        if not webhook:
+            return False
+        platform = str(post.get("platform") or "").lower()
+        clip_id = int(post["clip_id"])
+        post_id = int(post["id"])
+        if self.social_media.post_exists(post_id):
+            media_path = self.social_media.signed_post_path(post_id)
+        elif self.social_media.exists(clip_id):
+            media_path = self.social_media.signed_path(clip_id)
+        else:
+            self.social_studio.mark_failed(
+                post_id,
+                error="Waiting for the local agent to stage this clip.",
+                terminal=False,
+                attempts=0,
+            )
+            return True
+        base = (
+            os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
+            or self._current_service_origin()
+        )
+        payload = {
+            "post_id": post_id,
+            "platform": platform,
+            "clip_id": clip_id,
+            "scheduled_for": str(post.get("scheduled_for") or ""),
+            "caption": str(post.get("text") or ""),
+            "media_url": f"{base}{media_path}",
+            "filename": f"mirror-talk-{post_id}.mp4",
+            "duration_seconds": post.get("duration_seconds"),
+            "trim_to_seconds": post.get("trim_to_seconds"),
+            "guest_name": post.get("guest_name"),
+            "topic": post.get("topic"),
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Idempotency-Key": f"social-post-{post_id}",
+            "X-Mirror-Talk-Post": str(post_id),
+        }
+        secret = os.environ.get("MAKE_WEBHOOK_SECRET", "").strip()
+        if secret:
+            headers["x-make-apikey"] = secret
+        try:
+            response = requests.post(webhook, json=payload, headers=headers, timeout=30)
+        except requests.RequestException as exc:
+            self.social_studio.mark_failed(
+                post_id, error=f"Make handoff failed: {exc}", terminal=False, attempts=attempts
+            )
+            return True
+        if response.status_code >= 300:
+            self.social_studio.mark_failed(
+                post_id,
+                error=f"Make handoff returned HTTP {response.status_code}.",
+                terminal=attempts >= 3,
+                attempts=attempts,
+            )
+            return True
+        self.social_studio.mark_handed_off(post_id, reference=f"make:{post_id}")
+        return True
+
     def _refresh_social_metrics(self) -> int:
         """Measure posted clips and feed the best-time model."""
         measured = 0
@@ -1392,7 +1457,9 @@ class GuestWebService:
     def _publish_first_party_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
         """Publish a due clip through a connected first-party account, when supported."""
         platform = str(post.get("platform") or "").lower()
-        if platform not in {"bluesky", "youtube", "facebook", "instagram"}:
+        if platform in {"facebook", "instagram"}:
+            return self._hand_off_to_make(post, attempts=attempts)
+        if platform not in {"bluesky", "youtube"}:
             return False
         accounts = [
             account for account in self.social_accounts.list()
