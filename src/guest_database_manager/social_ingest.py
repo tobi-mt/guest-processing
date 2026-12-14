@@ -368,25 +368,29 @@ class SocialIngest:
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                """SELECT p.id, c.guest_name, substr(p.scheduled_for, 1, 10) AS day
+                """SELECT p.id, p.clip_id, c.guest_name, substr(p.scheduled_for, 1, 10) AS day
                    FROM social_clip_posts p
                    JOIN social_clips c ON c.id = p.clip_id
                    WHERE p.status = 'scheduled'
                    ORDER BY p.scheduled_for, p.id"""
             ).fetchall()
-            seen: Dict[tuple, int] = {}
+            seen: Dict[tuple, list] = {}
             for row in rows:
                 key = (str(row["guest_name"]), str(row["day"]))
-                seen[key] = seen.get(key, 0) + 1
-                if seen[key] > MAX_POSTS_PER_GUEST_DAY:
-                    conn.execute(
-                        """UPDATE social_clip_posts
-                           SET status='cancelled',
-                               last_error='More than two clips for this guest on one day.'
-                           WHERE id=?""",
-                        (int(row["id"]),),
-                    )
-                    cancelled += 1
+                clips = seen.setdefault(key, [])
+                if int(row["clip_id"]) in clips:
+                    continue
+                if len(clips) < MAX_POSTS_PER_GUEST_DAY:
+                    clips.append(int(row["clip_id"]))
+                    continue
+                conn.execute(
+                    """UPDATE social_clip_posts
+                       SET status='cancelled',
+                           last_error='More than two clips for this guest on one day.'
+                       WHERE id=?""",
+                    (int(row["id"]),),
+                )
+                cancelled += 1
             conn.commit()
         return cancelled
 
