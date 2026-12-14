@@ -338,8 +338,14 @@
       $('#autopilot-held').innerHTML = held.length
         ? held.map((clip) => `<article class="review-row"><div><strong>${escape(clip.source_filename)}</strong><small>${escape(clip.guest_name || 'Guest unknown')} · ${Number(clip.duration_seconds || 0).toFixed(0)}s · needs a guest before it can post</small></div><div class="review-actions"><label class="visually-labeled">Guest<select data-assign-select="${clip.id}"><option value="">Choose guest</option>${guests.map((guest) => `<option value="${escape(guest)}"${guest === clip.guest_name ? ' selected' : ''}>${escape(guest)}</option>`).join('')}</select></label><button class="secondary-button" type="button" data-assign-clip="${clip.id}">Assign &amp; schedule</button></div></article>`).join('')
         : '<p class="stack-empty">Nothing is waiting. Autopilot will flag a clip here when it cannot match it.</p>';
-      $('#autopilot-events').innerHTML = events.length
-        ? events.slice(0, 8).map((event) => `<article class="activity-row"><div><strong>${escape(event.source_filename)}</strong><br><small>${escape(event.reason || '')}</small></div><span class="queue-status ${event.status === 'duplicate' || event.status === 'rejected' ? 'failed' : 'posted'}">${escape(event.status)}</span></article>`).join('')
+      const seen = new Set();
+      const latest = events.filter((event) => {
+        if (seen.has(event.source_filename)) return false;
+        seen.add(event.source_filename);
+        return true;
+      }).slice(0, 5);
+      $('#autopilot-events').innerHTML = latest.length
+        ? latest.map((event) => `<article class="activity-row"><div><strong>${escape(event.source_filename)}</strong><br><small>${escape(event.reason || '')}</small></div><span class="queue-status ${event.status === 'rejected' ? 'failed' : event.status === 'duplicate' ? 'scheduled' : 'posted'}">${escape(event.status)}</span></article>`).join('')
         : '<p class="stack-empty">No intake activity yet.</p>';
       renderTimeline();
       renderHero();
