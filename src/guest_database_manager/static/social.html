@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261213.1">
   <link rel="stylesheet" href="/static/insights.css?v=20261213.1">
-  <link rel="stylesheet" href="/static/social.css?v=20261214.8">
+  <link rel="stylesheet" href="/static/social.css?v=20261214.9">
 </head>
 <body>
 <main class="page-shell social-page">
@@ -25,6 +25,7 @@
       <a class="dashboard-link" href="/dashboard">Dashboard</a>
       <a class="dashboard-link" href="/insights">Podcast Reach</a>
       <a class="dashboard-link" href="/partners">Partners</a>
+      <a class="dashboard-link" href="#setup-guide">Setup guide</a>
     </nav>
   </header>
 
@@ -99,6 +100,44 @@
       </form>
     </div>
     <p id="accounts-note" class="field-hint"></p>
+
+    <details id="setup-guide" class="setup-guide">
+      <summary>Setup guide — exact steps and links</summary>
+      <div class="setup-guide-body">
+        <article class="setup-step">
+          <h3>Facebook, Instagram and Threads</h3>
+          <ol>
+            <li>Click <a href="https://developers.facebook.com/apps/creation/?app_creation_source=dfc_my_apps_app_create" target="_blank" rel="noopener">Open Meta setup</a> — it opens Meta's own developer site in a new tab.</li>
+            <li>Name the app <strong>Mirror Talk Publisher</strong>, choose the <strong>Pages</strong> use case, and link the <strong>Mirror Talk Soulful Conversations</strong> business portfolio.</li>
+            <li>When Meta shows <strong>“Bitte gib dein Passwort erneut ein”</strong>, type your Facebook password and click <strong>Senden</strong>. That prompt is Meta's security check, not a Social Studio screen.</li>
+            <li>Come back here and tell the assistant “Meta confirmed”. The app ID, secret and all three accounts are then connected for you.</li>
+          </ol>
+          <p class="field-hint">One Meta app unlocks the Facebook Page, <strong>mirrortalk.podcast</strong>, <strong>thereelconvos</strong> and Threads at once.</p>
+        </article>
+        <article class="setup-step">
+          <h3>Bluesky</h3>
+          <ol>
+            <li>Open <a href="https://bsky.app/settings/app-passwords" target="_blank" rel="noopener">Bluesky → App Passwords</a>.</li>
+            <li>Choose <strong>Add App Password</strong>, name it <strong>Mirror Talk Publisher</strong>, and copy the generated password.</li>
+            <li>Use <strong>Connect another platform → Bluesky</strong> with the handle <code>mirrortalk.bsky.social</code> and that password.</li>
+          </ol>
+          <p class="field-hint">Already connected — nothing to do.</p>
+        </article>
+        <article class="setup-step">
+          <h3>WordPress</h3>
+          <ol>
+            <li>Open <a href="https://mirrortalkpodcast.com/wp-admin/profile.php" target="_blank" rel="noopener">your WordPress profile</a>.</li>
+            <li>Under <strong>Application Passwords</strong>, create one named <strong>Mirror Talk Publisher</strong>.</li>
+            <li>Use <strong>Connect another platform → WordPress</strong> with the site URL, your username and that password.</li>
+          </ol>
+          <p class="field-hint">Already connected — nothing to do.</p>
+        </article>
+        <article class="setup-step">
+          <h3>Next in line</h3>
+          <p>YouTube, TikTok, Pinterest, LinkedIn, Tumblr and X need their own developer app approval. They appear here as connectable cards as each one is approved; nothing else is required from you until then.</p>
+        </article>
+      </div>
+    </details>
   </section>
 
   <section class="panel" aria-labelledby="release-window-title">
@@ -180,6 +219,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261212.2"></script>
 <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
-<script src="/static/social.js?v=20261214.6"></script>
+<script src="/static/social.js?v=20261214.7"></script>
 </body>
 </html>

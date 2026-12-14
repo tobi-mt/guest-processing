@@ -828,3 +828,88 @@
     transition: border-color 140ms ease, background-color 140ms ease;
   }
 }
+
+/* ------------------------------------------------------------- setup guide */
+
+.setup-guide {
+  margin-top: 1.1rem;
+  border: 1px solid var(--social-line);
+  border-radius: var(--social-radius-sm);
+  background: var(--social-surface);
+}
+
+.setup-guide > summary {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  padding: 0.75rem 1rem;
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--cream);
+  list-style: none;
+}
+
+.setup-guide > summary::-webkit-details-marker {
+  display: none;
+}
+
+.setup-guide > summary::before {
+  content: "＋";
+  margin-right: 0.5rem;
+  color: var(--accent);
+  font-weight: 800;
+}
+
+.setup-guide[open] > summary::before {
+  content: "−";
+}
+
+.setup-guide-body {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 0.9rem;
+  padding: 0 1rem 1.1rem;
+}
+
+.setup-step {
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--social-line);
+  border-radius: var(--social-radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.setup-step h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.98rem;
+  font-family: var(--font-ui);
+  letter-spacing: 0.01em;
+}
+
+.setup-step ol {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 0.4rem;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.setup-step li strong {
+  color: var(--text);
+}
+
+.setup-step code {
+  padding: 0.05rem 0.35rem;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 0.86em;
+}
+
+.setup-step .field-hint {
+  margin: 0.55rem 0 0;
+}
+
+.setup-guide a {
+  color: var(--accent);
+  font-weight: 700;
+}

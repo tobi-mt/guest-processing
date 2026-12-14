@@ -292,7 +292,7 @@
     const metaCard = metaMissing.length ? `<article class="platform-card pending">
       <div class="platform-card-head"><span class="platform-mark">MT</span><span class="platform-name"><strong>Facebook · Instagram · Threads</strong><small>One Meta app unlocks all three</small></span></div>
       <p class="field-hint">Meta asks for your Facebook password on its own developer site. That prompt is not part of Social Studio.</p>
-      <div class="platform-actions"><a class="secondary-button" href="https://developers.facebook.com/apps/creation/?app_creation_source=dfc_my_apps_app_create" target="_blank" rel="noopener">Open Meta setup</a></div>
+      <div class="platform-actions"><a class="secondary-button" href="https://developers.facebook.com/apps/creation/?app_creation_source=dfc_my_apps_app_create" target="_blank" rel="noopener">Open Meta setup</a><button class="ghost-button" type="button" data-open-guide>See steps</button></div>
     </article>` : '';
     grid.innerHTML = cards.length || connectCards.length || metaCard
       ? [...cards, ...connectCards, metaCard].join('')
@@ -427,6 +427,14 @@
 
   document.querySelector('.panel-collapsible')?.addEventListener('toggle', (event) => {
     if (event.currentTarget.open) loadAmplification();
+  });
+
+  $('#social-accounts').addEventListener('click', (event) => {
+    if (!event.target.closest('[data-open-guide]')) return;
+    const guide = document.getElementById('setup-guide');
+    if (!guide) return;
+    guide.open = true;
+    guide.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
 
   $('#autopilot-held').addEventListener('click', async (event) => {
