@@ -592,7 +592,9 @@ class SocialIngest:
         """Platforms published through the external Make handoff, when enabled."""
         if str(os.environ.get("MAKE_HANDOFF_ENABLED", "")).strip().lower() not in {"1", "true", "yes"}:
             return set()
-        return {"facebook", "instagram"}
+        raw = str(os.environ.get("MAKE_HANDOFF_PLATFORMS", "facebook")).strip().lower()
+        names = {item.strip() for item in raw.split(",") if item.strip()}
+        return {name for name in names if name in {"facebook", "instagram"}}
 
     def _publishable_platforms(self, clip: Dict[str, Any], conn: sqlite3.Connection) -> list[str]:
         connected = {row["platform"] for row in conn.execute(

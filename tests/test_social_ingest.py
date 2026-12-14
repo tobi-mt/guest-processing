@@ -460,4 +460,5 @@ def test_handoff_platforms_are_gated_by_configuration(monkeypatch):
     assert SocialIngest.handoff_platforms() == set()
 
     monkeypatch.setenv("MAKE_HANDOFF_ENABLED", "true")
+    monkeypatch.setenv("MAKE_HANDOFF_PLATFORMS", "facebook,instagram")
     assert SocialIngest.handoff_platforms() == {"facebook", "instagram"}
