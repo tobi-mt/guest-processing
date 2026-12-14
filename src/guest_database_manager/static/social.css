@@ -613,6 +613,11 @@
   color: #fca5a5;
 }
 
+.clip-status.archive {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+}
+
 .clip-meta {
   display: flex;
   flex-wrap: wrap;

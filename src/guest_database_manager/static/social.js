@@ -142,17 +142,22 @@
 
   function clipCard(clip) {
     const short = Number(clip.duration_seconds) <= 90;
+    const archived = clip.review_status === 'archive';
     const ready = clip.status === 'ready' && Boolean(clip.bundle_upload_id);
-    const next = clip.next_post_at ? `Next ${formatDate(clip.next_post_at)}` : 'Autopilot books this clip when its week opens.';
+    const next = archived
+      ? 'Not in the shorts folder — never posted automatically.'
+      : (clip.next_post_at ? `Next ${formatDate(clip.next_post_at)}` : 'Autopilot books this clip when its week opens.');
     const labelsForStatus = { ready: 'Ready', local: 'Waiting for media', failed: 'Failed' };
-    const hint = short
-      ? (ready ? '' : 'Autopilot stages and publishes this clip automatically.')
-      : 'Long clips are never posted.';
-    return `<article class="clip-card" data-clip="${clip.id}" data-search="${escape(`${clip.guest_name} ${clip.topic} ${clip.source_filename}`.toLowerCase())}" data-guest="${escape(clip.guest_name || '')}" data-status="${escape(clip.status)}">
-      <header><div><p class="eyebrow">${escape(clip.guest_name || clip.initials || 'Unassigned')}</p><h3>${escape(clip.topic)}</h3><p>${escape(clip.source_filename)}</p></div><span class="clip-status ${escape(clip.status)}">${escape(labelsForStatus[clip.status] || 'Failed')}</span></header>
+    const label = archived ? 'Archive' : (labelsForStatus[clip.status] || 'Failed');
+    const tone = archived ? 'archive' : clip.status;
+    const hint = archived
+      ? 'Move the file into the shorts folder to bring it back.'
+      : (short ? (ready ? '' : 'Autopilot stages and publishes this clip automatically.') : 'Long clips are never posted.');
+    return `<article class="clip-card" data-clip="${clip.id}" data-search="${escape(`${clip.guest_name} ${clip.topic} ${clip.source_filename}`.toLowerCase())}" data-guest="${escape(clip.guest_name || '')}" data-status="${escape(archived ? 'archive' : clip.status)}">
+      <header><div><p class="eyebrow">${escape(clip.guest_name || clip.initials || 'Unassigned')}</p><h3>${escape(clip.topic)}</h3><p>${escape(clip.source_filename)}</p></div><span class="clip-status ${escape(tone)}">${escape(label)}</span></header>
       <div class="clip-meta"><span>${Number(clip.duration_seconds || 0).toFixed(1)}s</span><span>${escape(String(clip.width || ''))}×${escape(String(clip.height || ''))}</span><span>${short ? 'Short clip' : 'Long — excluded'}</span><span>${number(clip.scheduled_count)} scheduled</span></div>
       <p class="field-hint">${escape(next)}</p>
-      <div class="clip-actions">${ready && short ? `<button class="primary-button" type="button" data-schedule-clip="${clip.id}">Schedule</button>` : `<span class="field-hint">${escape(hint)}</span>`}</div>
+      <div class="clip-actions">${!archived && ready && short ? `<button class="primary-button" type="button" data-schedule-clip="${clip.id}">Schedule</button>` : `<span class="field-hint">${escape(hint)}</span>`}</div>
     </article>`;
   }
 

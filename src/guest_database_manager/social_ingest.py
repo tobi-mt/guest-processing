@@ -122,6 +122,7 @@ class SocialIngest:
         actor: str,
         auto_schedule: bool = True,
         platforms: Optional[Iterable[str]] = None,
+        active_hashes: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
         results = []
         with connect_database(self.db_path) as conn:
@@ -132,6 +133,9 @@ class SocialIngest:
                 except SocialIngestError as exc:
                     results.append({"status": "rejected", "reason": str(exc), "filename": item.get("filename")})
             conn.commit()
+        archived = 0
+        if active_hashes is not None:
+            archived = self.sync_active_set(active_hashes)
         if auto_schedule:
             for result in results:
                 if result.get("status") != "registered" or not result.get("clip_id"):
@@ -148,6 +152,7 @@ class SocialIngest:
             "accepted": accepted,
             "duplicates": duplicates,
             "rejected": len(results) - accepted - duplicates,
+            "archived": archived,
             "results": results,
             "actor": actor,
         }
@@ -320,6 +325,40 @@ class SocialIngest:
         schedule = self.schedule_clip(int(clip_id), actor=actor)
         return {"clip_id": int(clip_id), "guest": guest, "schedule": schedule}
 
+    def sync_active_set(self, active_hashes: Iterable[str]) -> int:
+        """Only clips in the active folder stay eligible; everything else is archived."""
+        active = {str(item).strip() for item in active_hashes if str(item or "").strip()}
+        archived = 0
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, content_hash FROM social_clips WHERE content_hash != ''"
+            ).fetchall()
+            for row in rows:
+                inside = str(row["content_hash"]) in active
+                if inside:
+                    conn.execute(
+                        "UPDATE social_clips SET review_status='ok' WHERE id=? AND review_status='archive'",
+                        (int(row["id"]),),
+                    )
+                    continue
+                cursor = conn.execute(
+                    """UPDATE social_clips SET review_status='archive'
+                       WHERE id=? AND review_status != 'archive'""",
+                    (int(row["id"]),),
+                )
+                if cursor.rowcount:
+                    archived += 1
+                conn.execute(
+                    """UPDATE social_clip_posts
+                       SET status='cancelled',
+                           last_error='Clip is no longer in the active shorts folder.'
+                       WHERE clip_id=? AND status='scheduled'""",
+                    (int(row["id"]),),
+                )
+            conn.commit()
+        return archived
+
     def dedupe_days(self) -> int:
         """Keep only the earliest post for each guest and day."""
         cancelled = 0
@@ -417,7 +456,11 @@ class SocialIngest:
             if not clip:
                 raise SocialIngestError("Clip not found.")
             clip = dict(clip)
-            if str(clip.get("review_status") or "ok") != "ok":
+            review_status = str(clip.get("review_status") or "ok")
+            if review_status == "archive":
+                return {"status": "archive", "clip_id": int(clip_id),
+                        "reason": "Not in the active shorts folder."}
+            if review_status != "ok":
                 return {"status": "held_for_review", "clip_id": int(clip_id),
                         "reason": "Guest matching needs a human decision."}
             if float(clip.get("duration_seconds") or 0) > MAX_CLIP_SECONDS:

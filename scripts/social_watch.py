@@ -23,7 +23,7 @@ from pathlib import Path
 
 import requests
 
-DEFAULT_FOLDER = Path.home() / "Documents" / "PODCAST" / "Podcast Videos"
+DEFAULT_FOLDER = Path.home() / "Documents" / "PODCAST" / "Podcast Videos" / "shorts"
 CACHE_PATH = Path.home() / ".mirrortalk" / "social_watch_cache.json"
 BASE_URL = "https://guest-processing-production.up.railway.app"
 MAX_SECONDS = 90.0
@@ -187,6 +187,7 @@ def run_once(args: argparse.Namespace, session: requests.Session, csrf: str) -> 
     folder = Path(args.folder).expanduser()
     initials = {item.strip().upper() for item in (args.initials or "").split(",") if item.strip()}
     items = []
+    active_hashes: list[str] = []
     cache = load_cache()
     pending_paths: list[str] = []
     for path in candidate_files(folder, initials):
@@ -195,16 +196,26 @@ def run_once(args: argparse.Namespace, session: requests.Session, csrf: str) -> 
             print(f"  would inspect {path.name}: {meta.get('duration_seconds')}s")
             continue
         description, already_sent = cached_description(path, cache)
-        if description and not already_sent:
+        if not description:
+            continue
+        active_hashes.append(description["content_hash"])
+        if not already_sent:
             items.append(description)
             pending_paths.append(str(path.resolve()))
-    if args.dry_run or not items:
+    if args.dry_run:
         save_cache(cache)
-        return {"scanned": len(items), "dry_run": args.dry_run, "new": len(items)}
+        return {"scanned": len(active_hashes), "dry_run": True, "new": len(items)}
+    if not items and not active_hashes:
+        save_cache(cache)
+        return {"scanned": 0, "new": 0}
 
     response = session.post(
         BASE_URL + "/api/social/ingest",
-        json={"items": items, "auto_schedule": not args.no_schedule},
+        json={
+            "items": items,
+            "auto_schedule": not args.no_schedule,
+            "active_hashes": active_hashes,
+        },
         headers={"X-CSRF-Token": csrf},
         timeout=120,
     )

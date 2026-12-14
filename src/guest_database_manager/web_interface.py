@@ -11058,7 +11058,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 return
             payload = self._read_json_payload()
             items = payload.get("items")
-            if not isinstance(items, list) or not items:
+            if not isinstance(items, list):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "items must be a list."})
+                return
+            if not items and not payload.get("active_hashes"):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Provide at least one clip to ingest."})
                 return
             platform_names = payload.get("platforms")
@@ -11067,11 +11070,16 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 return
             actor = str((self._session_claims() or {}).get("sub") or "agent")
             try:
+                active_hashes = payload.get("active_hashes")
+                if active_hashes is not None and not isinstance(active_hashes, list):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "active_hashes must be a list."})
+                    return
                 result = self.service.social_ingest.ingest(
                     items,
                     actor=actor,
                     auto_schedule=bool(payload.get("auto_schedule", True)),
                     platforms=platform_names,
+                    active_hashes=active_hashes,
                 )
             except SocialIngestError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

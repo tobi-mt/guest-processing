@@ -311,3 +311,41 @@ def test_assign_rejects_unknown_guest(temp_db):
     ingest.ingest([_clip("ZZ - Other.mp4", "hash-assign-2")], actor="test")
     with pytest.raises(Exception):
         ingest.assign_guest(1, "Nobody Real")
+
+
+def test_active_set_archives_clips_outside_the_shorts_folder(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+    first = ingest.ingest([_clip("GD - Keep.mp4", "hash-keep")], actor="test")
+    second = ingest.ingest([_clip("GD - Drop.mp4", "hash-drop")], actor="test")
+    dropped_id = second["results"][0]["clip_id"]
+
+    archived = ingest.sync_active_set(["hash-keep"])
+
+    assert archived == 1
+    from guest_database_manager.db_connection import connect_database
+    with connect_database(temp_db.db_path) as conn:
+        row = conn.execute(
+            "SELECT review_status FROM social_clips WHERE id=?", (dropped_id,)
+        ).fetchone()
+        posts = conn.execute(
+            "SELECT COUNT(*) FROM social_clip_posts WHERE clip_id=? AND status='scheduled'",
+            (dropped_id,),
+        ).fetchone()[0]
+    assert row[0] == "archive"
+    assert posts == 0
+    assert first["results"][0]["clip_id"] != dropped_id
+
+
+def test_archived_clip_is_not_rescheduled(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+    result = ingest.ingest([_clip("GD - Parked.mp4", "hash-parked")], actor="test")
+    clip_id = result["results"][0]["clip_id"]
+    ingest.sync_active_set([])
+
+    again = ingest.schedule_clip(clip_id, actor="test")
+
+    assert again["status"] == "archive"
