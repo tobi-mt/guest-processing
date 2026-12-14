@@ -157,11 +157,12 @@
       <header><div><p class="eyebrow">${escape(clip.guest_name || clip.initials || 'Unassigned')}</p><h3>${escape(clip.topic)}</h3><p>${escape(clip.source_filename)}</p></div><span class="clip-status ${escape(tone)}">${escape(label)}</span></header>
       <div class="clip-meta"><span>${Number(clip.duration_seconds || 0).toFixed(1)}s</span><span>${escape(String(clip.width || ''))}×${escape(String(clip.height || ''))}</span><span>${short ? 'Short clip' : 'Too long — excluded'}</span><span>${number(clip.scheduled_count)} scheduled</span></div>
       <p class="field-hint">${escape(next)}</p>
-      <div class="clip-actions">${!archived && ready && short ? `<button class="primary-button" type="button" data-schedule-clip="${clip.id}">Schedule</button>` : `<span class="field-hint">${escape(hint)}</span>`}</div>
+      <div class="clip-actions">${!archived && short ? `<button class="primary-button" type="button" data-schedule-clip="${clip.id}">Schedule</button>` : `<span class="field-hint">${escape(hint)}</span>`}</div>
     </article>`;
   }
 
   let clipLimit = 24;
+  let showArchive = false;
 
   function filteredClips() {
     const query = $('#clip-search').value.trim().toLowerCase();
@@ -170,8 +171,8 @@
     return (library.clips || []).filter((clip) => {
       const haystack = `${clip.guest_name || ''} ${clip.topic || ''} ${clip.source_filename || ''}`.toLowerCase();
       const archived = clip.review_status === 'archive';
-      const statusMatch = !status
-        || (status === 'archive' ? archived : (!archived && clip.status === status));
+      if (archived && !showArchive) return false;
+      const statusMatch = !status || (!archived && clip.status === status);
       return (!query || haystack.includes(query))
         && (!guest || clip.guest_name === guest)
         && statusMatch;
@@ -522,6 +523,15 @@
   $('#clip-status').addEventListener('change', applyFilters);
   $('#clip-more')?.addEventListener('click', () => {
     clipLimit += 24;
+    renderClips();
+  });
+
+  $('#archive-toggle')?.addEventListener('click', (event) => {
+    showArchive = !showArchive;
+    const button = event.currentTarget;
+    button.setAttribute('aria-pressed', String(showArchive));
+    button.textContent = showArchive ? 'Hide archived' : 'Show archived';
+    clipLimit = 24;
     renderClips();
   });
   $('#schedule-close').addEventListener('click', () => { $('#schedule-panel').hidden = true; });

@@ -11205,6 +11205,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                         scheduled_for=scheduled_for,
                         captions=captions,
                         actor=actor,
+                        allow_local_media=True,
                     )
             except (SocialStudioError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
