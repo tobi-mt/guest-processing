@@ -141,9 +141,11 @@ class SocialStudio:
             clips = [dict(row) for row in conn.execute(
                 """SELECT c.id, c.source_filename, c.initials, c.guest_name, c.episode_id,
                           c.topic, c.duration_seconds, c.width, c.height, c.size_bytes,
-                          c.bundle_upload_id, c.status, c.scheduled_count, c.last_error,
+                          c.bundle_upload_id, c.status, c.last_error,
                           c.review_status, c.match_confidence, c.created_at,
                           e.published_title, e.episode_title, e.release_date,
+                          (SELECT COUNT(*) FROM social_clip_posts p
+                           WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending','posted')) AS scheduled_count,
                           (SELECT MIN(p.scheduled_for) FROM social_clip_posts p
                            WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending')) AS next_post_at
                    FROM social_clips c
@@ -299,7 +301,9 @@ class SocialStudio:
                 if cursor.rowcount:
                     created.append({"id": cursor.lastrowid, "platform": platform, "scheduled_for": scheduled_for.isoformat()})
             conn.execute(
-                "UPDATE social_clips SET scheduled_count=(SELECT COUNT(*) FROM social_clip_posts WHERE clip_id=?) WHERE id=?",
+                """UPDATE social_clips SET scheduled_count=(
+                       SELECT COUNT(*) FROM social_clip_posts
+                       WHERE clip_id=? AND status IN ('scheduled','sending','posted')) WHERE id=?""",
                 (int(clip_id), int(clip_id)),
             )
             conn.commit()
