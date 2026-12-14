@@ -371,3 +371,14 @@ def test_ingest_rejects_beyond_three_minutes(temp_db):
 
     assert result["accepted"] == 0
     assert "3 minutes" in result["results"][0]["reason"]
+
+
+def test_recent_does_not_list_archived_clips_as_waiting(temp_db):
+    _episode(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+    ingest.ingest([_clip("ZZ - Unmatched.mp4", "hash-unmatched")], actor="test")
+    ingest.sync_active_set([])
+
+    events, held = ingest.recent()
+
+    assert held == []

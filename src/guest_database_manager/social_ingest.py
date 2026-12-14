@@ -428,7 +428,8 @@ class SocialIngest:
             held = [dict(row) for row in conn.execute(
                 """SELECT id, source_filename, guest_name, initials, topic, review_status,
                           match_confidence, duration_seconds, created_at
-                   FROM social_clips WHERE review_status != 'ok'
+                   FROM social_clips
+                   WHERE review_status NOT IN ('ok', 'archive')
                    ORDER BY id DESC LIMIT ?""",
                 (int(limit),),
             ).fetchall()]
