@@ -10167,7 +10167,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._redirect(f"/dashboard-login?{urlencode({'next': request_path})}")
                 return
             platform = request_path.rsplit("/", 1)[-1].lower()
-            app = self.service.provider_apps.get(platform)
+            provider = "meta" if platform in {"facebook", "instagram", "threads"} else platform
+            app = self.service.provider_apps.get(provider)
             if not app:
                 self._redirect(f"/social?connect={platform}&state=not_configured")
                 return
