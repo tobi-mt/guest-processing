@@ -2071,6 +2071,19 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_059_social_provider_apps(conn: sqlite3.Connection) -> None:
+        """Store per-platform OAuth app credentials for one-click connections."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_provider_apps (
+                platform TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL,
+                secret_ciphertext TEXT NOT NULL,
+                scopes TEXT NOT NULL DEFAULT '',
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+
+    @staticmethod
     def _migration_058_social_post_trim(conn: sqlite3.Connection) -> None:
         """Record a per-platform trim so long clips still fit strict platforms."""
         try:
@@ -2280,6 +2293,7 @@ class SchemaManager:
             (56, "social_ingest", SchemaManager._migration_056_social_ingest),
             (57, "social_post_metrics", SchemaManager._migration_057_social_post_metrics),
             (58, "social_post_trim", SchemaManager._migration_058_social_post_trim),
+            (59, "social_provider_apps", SchemaManager._migration_059_social_provider_apps),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

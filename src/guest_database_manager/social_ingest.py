@@ -390,9 +390,52 @@ class SocialIngest:
             conn.commit()
         return cancelled
 
+    def extend_platforms(self, *, actor: str = "autopilot") -> int:
+        """Copy an existing scheduled slot to newly connected platforms."""
+        created = 0
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            connected = [
+                row["platform"] for row in conn.execute(
+                    "SELECT platform FROM social_accounts WHERE status='connected'"
+                ).fetchall()
+            ]
+            if not connected:
+                return 0
+            rows = conn.execute(
+                """SELECT p.clip_id, MIN(p.scheduled_for) AS slot,
+                          GROUP_CONCAT(DISTINCT p.platform) AS platforms
+                   FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE p.status='scheduled' AND c.review_status='ok'
+                   GROUP BY p.clip_id"""
+            ).fetchall()
+        for row in rows:
+            present = {name for name in str(row["platforms"] or "").split(",") if name}
+            missing = [name for name in connected if name in ACTIVE_PLATFORMS and name not in present]
+            if not missing:
+                continue
+            try:
+                moment = datetime.fromisoformat(str(row["slot"]))
+            except ValueError:
+                continue
+            try:
+                self.studio.schedule_clip(
+                    int(row["clip_id"]),
+                    platforms=missing,
+                    scheduled_for=moment,
+                    actor=actor,
+                    allow_local_media=True,
+                )
+                created += len(missing)
+            except Exception:
+                continue
+        return created
+
     def backfill(self, *, actor: str = "autopilot", limit: int = 20) -> Dict[str, Any]:
         """Schedule any matched clip in an active window that has no post yet."""
         self.dedupe_days()
+        self.extend_platforms(actor=actor)
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(

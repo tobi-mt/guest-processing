@@ -44,6 +44,11 @@
         ['app_password', 'App password', 'xxxx-xxxx-xxxx-xxxx'],
       ],
     },
+    youtube: {
+      label: 'YouTube',
+      mark: 'YT',
+      oauth: true,
+    },
     wordpress: {
       label: 'WordPress',
       mark: 'WP',
@@ -256,7 +261,9 @@
     const form = $('#account-form');
     const toggle = $('#connect-toggle');
     if (!wrap || !form) return;
-    const available = accountState.supported.filter((name) => !accountState.connected.has(name));
+    const available = accountState.supported.filter(
+      (name) => !accountState.connected.has(name) && !CONNECT_PLATFORMS[name]?.oauth,
+    );
     if (!available.length) return;
     wrap.hidden = false;
     form.hidden = false;
@@ -271,7 +278,9 @@
     const wrap = $('#connect-wrap');
     const note = $('#accounts-note');
     const select = $('#account-platform');
-    const available = accountState.supported.filter((name) => !accountState.connected.has(name));
+    const available = accountState.supported.filter(
+      (name) => !accountState.connected.has(name) && !CONNECT_PLATFORMS[name]?.oauth,
+    );
     if (select) {
       select.innerHTML = available.map((name) => `<option value="${name}">${escape(CONNECT_PLATFORMS[name]?.label || name)}</option>`).join('');
     }
@@ -296,10 +305,16 @@
       <div class="platform-actions"><span class="status-chip success">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span><button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button></div>
     </article>`);
     const available = accountState.supported.filter((name) => !accountState.connected.has(name));
-    const connectCards = available.map((name) => `<article class="platform-card">
-      <div class="platform-card-head"><span class="platform-mark">${escape(platformMarks[name] || name.slice(0, 2).toUpperCase())}</span><span class="platform-name"><strong>${escape(CONNECT_PLATFORMS[name]?.label || name)}</strong><small>Not connected</small></span></div>
-      <div class="platform-actions"><button class="secondary-button" type="button" data-connect-platform="${name}">Connect</button></div>
-    </article>`);
+    const connectCards = available.map((name) => {
+      const config = CONNECT_PLATFORMS[name] || {};
+      const action = config.oauth
+        ? `<a class="secondary-button" href="/api/social/connect/${escape(name)}">Connect</a>`
+        : `<button class="secondary-button" type="button" data-connect-platform="${escape(name)}">Connect</button>`;
+      return `<article class="platform-card">
+      <div class="platform-card-head"><span class="platform-mark">${escape(platformMarks[name] || name.slice(0, 2).toUpperCase())}</span><span class="platform-name"><strong>${escape(config.label || name)}</strong><small>Not connected</small></span></div>
+      <div class="platform-actions">${action}</div>
+    </article>`;
+    });
     const metaMissing = ['facebook', 'instagram', 'threads'].filter((name) => !accountState.connected.has(name));
     const metaCard = metaMissing.length ? `<article class="platform-card pending">
       <div class="platform-card-head"><span class="platform-mark">MT</span><span class="platform-name"><strong>Facebook · Instagram · Threads</strong><small>One Meta app unlocks all three</small></span></div>
@@ -706,6 +721,20 @@ document.getElementById("amplification-refresh")?.addEventListener("click", asyn
   button.disabled = false;
   button.textContent = "Refresh opportunities";
 });
+  const connectResult = new URLSearchParams(location.search);
+  const connectedPlatform = connectResult.get('connect');
+  if (connectedPlatform) {
+    const state = connectResult.get('state');
+    const label = CONNECT_PLATFORMS[connectedPlatform]?.label || connectedPlatform;
+    const tone = state === 'connected' ? 'success' : state === 'not_configured' || state === 'not_implemented' ? '' : 'error';
+    message(
+      state === 'connected' ? `${label} connected. Autopilot will include it from the next post.`
+        : state === 'denied' ? `${label} authorization was cancelled.`
+        : state === 'error' ? `${label} could not be connected. Try again from the accounts panel.`
+        : `${label} is not configured yet.`,
+      tone,
+    );
+  }
   renderAccountFields();
   load().catch((error) => {
     $('#clip-grid').textContent = `Could not load Social Studio: ${error.message}`;

@@ -382,3 +382,29 @@ def test_recent_does_not_list_archived_clips_as_waiting(temp_db):
     events, held = ingest.recent()
 
     assert held == []
+
+
+def test_connecting_a_platform_extends_existing_slots(temp_db):
+    _episode(temp_db)
+    _bluesky_account(temp_db)
+    ingest = SocialIngest(temp_db.db_path)
+    result = ingest.ingest([_clip("GD - Extend.mp4", "hash-extend")], actor="test")
+    assert result["results"][0]["schedule"]["status"] == "scheduled"
+
+    from guest_database_manager.db_connection import connect_database
+
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT INTO social_accounts (platform, account_label, username, credentials_ciphertext, status)
+               VALUES ('youtube', 'Test YouTube', 'chan', 'cipher', 'connected')"""
+        )
+        conn.commit()
+
+    created = ingest.extend_platforms()
+
+    assert created == 1
+    with connect_database(temp_db.db_path) as conn:
+        platforms = {row[0] for row in conn.execute(
+            "SELECT platform FROM social_clip_posts WHERE status='scheduled'"
+        ).fetchall()}
+    assert platforms == {"bluesky", "youtube"}

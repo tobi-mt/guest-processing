@@ -105,6 +105,13 @@ from guest_database_manager.first_party_publisher import (
 )
 from guest_database_manager.social_media import SocialMediaStore, parse_range
 from guest_database_manager.social_ingest import SocialIngest, SocialIngestError
+from guest_database_manager.social_providers import (
+    GoogleOAuth,
+    ProviderAppStore,
+    YouTubePublisher,
+    signed_state,
+    verify_state,
+)
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
@@ -962,6 +969,7 @@ class GuestWebService:
         self.social_accounts = SocialAccountStore(self.db_path)
         self.social_media = SocialMediaStore(self.db_path)
         self.social_ingest = SocialIngest(self.db_path)
+        self.provider_apps = ProviderAppStore(self.db_path)
         self.youtube_attribution = YouTubeAttributionCollector(
             self.db_path,
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
@@ -1381,11 +1389,11 @@ class GuestWebService:
     def _publish_first_party_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
         """Publish a due clip through a connected first-party account, when supported."""
         platform = str(post.get("platform") or "").lower()
-        if platform != "bluesky":
+        if platform not in {"bluesky", "youtube"}:
             return False
         accounts = [
             account for account in self.social_accounts.list()
-            if account["platform"] == "bluesky" and account["status"] == "connected"
+            if account["platform"] == platform and account["status"] == "connected"
         ]
         if not accounts:
             return False
@@ -1404,12 +1412,25 @@ class GuestWebService:
             )
             return True
         try:
-            publisher = BlueskyPublisher(self.social_accounts.credentials(int(accounts[0]["id"])))
-            result = publisher.publish_video(
-                text=str(post.get("text") or ""),
-                video=media_path.read_bytes(),
-                alt=f"{post.get('topic') or 'Mirror Talk clip'} with {post.get('guest_name') or 'a guest'}",
-            )
+            credentials = self.social_accounts.credentials(int(accounts[0]["id"]))
+            if platform == "youtube":
+                app = self.provider_apps.get("youtube")
+                if not app:
+                    raise PublisherError("YouTube app credentials are not configured.")
+                publisher = YouTubePublisher(credentials, app=app)
+                result = publisher.upload(
+                    video=media_path.read_bytes(),
+                    title=f"{post.get('topic') or 'Mirror Talk clip'} | {post.get('guest_name') or 'Mirror Talk'}",
+                    description=str(post.get("text") or ""),
+                    tags=["Mirror Talk", "Soulful Conversations", str(post.get("guest_name") or "Podcast")],
+                )
+            else:
+                publisher = BlueskyPublisher(credentials)
+                result = publisher.publish_video(
+                    text=str(post.get("text") or ""),
+                    video=media_path.read_bytes(),
+                    alt=f"{post.get('topic') or 'Mirror Talk clip'} with {post.get('guest_name') or 'a guest'}",
+                )
         except PublisherError as exc:
             self.social_studio.mark_failed(
                 int(post["id"]), error=str(exc), terminal=attempts >= 3, attempts=attempts
@@ -10109,8 +10130,61 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(
                 HTTPStatus.OK,
-                {"accounts": self.service.social_accounts.list(), "supported": ["bluesky", "wordpress"]},
+                {
+                    "accounts": self.service.social_accounts.list(),
+                    "supported": [
+                        name for name in ("bluesky", "wordpress", "youtube")
+                        if name in {"bluesky", "wordpress"} or self.service.provider_apps.configured(name)
+                    ],
+                },
             )
+            return
+
+        if request_path.startswith("/api/social/connect/"):
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': request_path})}")
+                return
+            platform = request_path.rsplit("/", 1)[-1].lower()
+            app = self.service.provider_apps.get(platform)
+            if not app:
+                self._redirect(f"/social?connect={platform}&state=not_configured")
+                return
+            if platform != "youtube":
+                self._redirect(f"/social?connect={platform}&state=not_implemented")
+                return
+            redirect_uri = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
+            url = GoogleOAuth(app).authorize_url(redirect_uri, signed_state(platform))
+            self._redirect(url)
+            return
+
+        if request_path == "/api/social/oauth/youtube/callback":
+            query = self._query_params(self.path)
+            if query.get("error"):
+                self._redirect("/social?connect=youtube&state=denied")
+                return
+            try:
+                if not verify_state(query.get("state", ""), "youtube"):
+                    raise PublisherError("This connection link expired; start again from Social Studio.")
+                app = self.service.provider_apps.get("youtube")
+                if not app:
+                    raise PublisherError("YouTube app credentials are not configured.")
+                redirect_uri = f"{self._current_service_origin()}/api/social/oauth/youtube/callback"
+                tokens = GoogleOAuth(app).exchange(query.get("code", ""), redirect_uri)
+                refresh_token = str(tokens.get("refresh_token") or "")
+                if not refresh_token:
+                    raise PublisherError("Google did not return a refresh token; remove the app's access and retry.")
+                channel = YouTubePublisher({"refresh_token": refresh_token}, app=app).channel()
+                self.service.social_accounts.save(
+                    platform="youtube",
+                    account_label=str(channel.get("title") or "YouTube")[:120],
+                    username=str(channel.get("id") or "")[:200],
+                    credentials={"refresh_token": refresh_token},
+                )
+            except PublisherError as exc:
+                logger.warning("YouTube connection failed: %s", exc)
+                self._redirect("/social?connect=youtube&state=error")
+                return
+            self._redirect("/social?connect=youtube&state=connected")
             return
 
         if request_path == "/api/social/posts/staging":
@@ -11126,6 +11200,24 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.CREATED, result)
+            return
+
+        if self.path.startswith("/api/social/providers/") and self.path.endswith("/credentials"):
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            platform = self.path[len("/api/social/providers/"):-len("/credentials")].strip("/").lower()
+            payload = self._read_json_payload()
+            try:
+                stored = self.service.provider_apps.save(
+                    platform,
+                    client_id=str(payload.get("client_id") or ""),
+                    client_secret=str(payload.get("client_secret") or ""),
+                    scopes=str(payload.get("scopes") or ""),
+                )
+            except PublisherError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.CREATED, {"platform": stored["platform"], "configured": True})
             return
 
         if self.path == "/api/social/accounts":
@@ -12628,6 +12720,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             "/api/social/posts/cancel", "/api/social/accounts", "/api/social/ingest"}:
             return "admin"
         if path.startswith("/api/social/clips/") and path.endswith("/assign"):
+            return "admin"
+        if path.startswith("/api/social/providers/"):
             return "admin"
         if path.startswith("/api/social/media/"):
             return "admin"
