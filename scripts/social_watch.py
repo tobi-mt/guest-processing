@@ -40,16 +40,26 @@ def railway_values() -> dict:
 
 
 def login(session: requests.Session, values: dict) -> str:
-    response = session.post(
-        BASE_URL + "/api/dashboard/login",
-        json={
-            "username": values.get("MIRROR_TALK_DASHBOARD_USERNAME", ""),
-            "password": values.get("MIRROR_TALK_DASHBOARD_PASSWORD", ""),
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    return session.cookies.get("dashboard_csrf", "")
+    last_error = ""
+    for attempt in range(6):
+        try:
+            response = session.post(
+                BASE_URL + "/api/dashboard/login",
+                json={
+                    "username": values.get("MIRROR_TALK_DASHBOARD_USERNAME", ""),
+                    "password": values.get("MIRROR_TALK_DASHBOARD_PASSWORD", ""),
+                },
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            last_error = str(exc)
+        else:
+            if response.status_code < 500:
+                response.raise_for_status()
+                return session.cookies.get("dashboard_csrf", "")
+            last_error = f"HTTP {response.status_code}"
+        time.sleep(15)
+    raise RuntimeError(f"Social Studio login failed after retries: {last_error}")
 
 
 def fingerprint(path: Path, sample: int = 1024 * 1024) -> str:

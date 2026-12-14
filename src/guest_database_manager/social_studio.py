@@ -125,7 +125,7 @@ class SocialStudio:
                 """SELECT c.id, c.source_filename, c.initials, c.guest_name, c.episode_id,
                           c.topic, c.duration_seconds, c.width, c.height, c.size_bytes,
                           c.bundle_upload_id, c.status, c.scheduled_count, c.last_error,
-                          c.created_at,
+                          c.review_status, c.match_confidence, c.created_at,
                           e.published_title, e.episode_title, e.release_date,
                           (SELECT MIN(p.scheduled_for) FROM social_clip_posts p
                            WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending')) AS next_post_at
@@ -162,6 +162,8 @@ class SocialStudio:
                 "posted": sum(1 for post in queue if post["status"] == "posted"),
                 "failed": sum(1 for post in queue if post["status"] == "failed"),
                 "short_clips": sum(1 for clip in clips if float(clip["duration_seconds"] or 0) <= MAX_CLIP_SECONDS),
+                "active": sum(1 for clip in clips if (clip.get("review_status") or "ok") == "ok"),
+                "archived": sum(1 for clip in clips if (clip.get("review_status") or "ok") == "archive"),
             },
         }
 

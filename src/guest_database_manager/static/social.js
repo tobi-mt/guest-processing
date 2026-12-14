@@ -169,9 +169,12 @@
     const status = $('#clip-status').value;
     return (library.clips || []).filter((clip) => {
       const haystack = `${clip.guest_name || ''} ${clip.topic || ''} ${clip.source_filename || ''}`.toLowerCase();
+      const archived = clip.review_status === 'archive';
+      const statusMatch = !status
+        || (status === 'archive' ? archived : (!archived && clip.status === status));
       return (!query || haystack.includes(query))
         && (!guest || clip.guest_name === guest)
-        && (!status || clip.status === status);
+        && statusMatch;
     });
   }
 
