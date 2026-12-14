@@ -289,6 +289,13 @@ class SocialStudio:
                 if not text:
                     continue
                 key = f"clip:{clip_id}:{platform}:{day_key}"
+                # A cancelled post may still hold this slot key; release it first.
+                conn.execute(
+                    """UPDATE social_clip_posts
+                       SET idempotency_key = idempotency_key || ':cancelled:' || id
+                       WHERE idempotency_key = ? AND status = 'cancelled'""",
+                    (key,),
+                )
                 cursor = conn.execute(
                     """INSERT OR IGNORE INTO social_clip_posts
                        (clip_id, platform, text, scheduled_for, status, idempotency_key,
