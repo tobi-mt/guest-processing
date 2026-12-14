@@ -106,7 +106,10 @@ from guest_database_manager.first_party_publisher import (
 from guest_database_manager.social_media import SocialMediaStore, parse_range
 from guest_database_manager.social_ingest import SocialIngest, SocialIngestError
 from guest_database_manager.social_providers import (
+    FacebookPublisher,
     GoogleOAuth,
+    InstagramPublisher,
+    MetaOAuth,
     ProviderAppStore,
     YouTubePublisher,
     signed_state,
@@ -1389,7 +1392,7 @@ class GuestWebService:
     def _publish_first_party_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
         """Publish a due clip through a connected first-party account, when supported."""
         platform = str(post.get("platform") or "").lower()
-        if platform not in {"bluesky", "youtube"}:
+        if platform not in {"bluesky", "youtube", "facebook", "instagram"}:
             return False
         accounts = [
             account for account in self.social_accounts.list()
@@ -1413,7 +1416,26 @@ class GuestWebService:
             return True
         try:
             credentials = self.social_accounts.credentials(int(accounts[0]["id"]))
-            if platform == "youtube":
+            if platform == "facebook":
+                publisher = FacebookPublisher(credentials)
+                result = publisher.publish_video(
+                    video=media_path.read_bytes(), caption=str(post.get("text") or "")
+                )
+            elif platform == "instagram":
+                signed = (
+                    self.social_media.signed_post_path(post_id)
+                    if self.social_media.post_exists(post_id)
+                    else self.social_media.signed_path(clip_id)
+                )
+                public_base = (
+                    os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
+                    or self._current_service_origin()
+                )
+                publisher = InstagramPublisher(credentials)
+                result = publisher.publish_reel(
+                    video_url=f"{public_base}{signed}", caption=str(post.get("text") or "")
+                )
+            elif platform == "youtube":
                 app = self.provider_apps.get("youtube")
                 if not app:
                     raise PublisherError("YouTube app credentials are not configured.")
@@ -10133,7 +10155,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 {
                     "accounts": self.service.social_accounts.list(),
                     "supported": [
-                        name for name in ("bluesky", "wordpress", "youtube")
+                        name for name in ("bluesky", "wordpress", "youtube", "facebook", "instagram")
                         if name in {"bluesky", "wordpress"} or self.service.provider_apps.configured(name)
                     ],
                 },
@@ -10149,12 +10171,73 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             if not app:
                 self._redirect(f"/social?connect={platform}&state=not_configured")
                 return
+            redirect_uri = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
+            if platform in {"facebook", "instagram", "threads"}:
+                meta_app = self.service.provider_apps.get("meta")
+                if not meta_app:
+                    self._redirect("/social?connect=meta&state=not_configured")
+                    return
+                if platform == "threads":
+                    self._redirect("/social?connect=threads&state=not_implemented")
+                    return
+                callback = f"{self._current_service_origin()}/api/social/oauth/meta/callback"
+                self._redirect(MetaOAuth(meta_app).authorize_url(callback, signed_state("meta")))
+                return
             if platform != "youtube":
                 self._redirect(f"/social?connect={platform}&state=not_implemented")
                 return
-            redirect_uri = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
             url = GoogleOAuth(app).authorize_url(redirect_uri, signed_state(platform))
             self._redirect(url)
+            return
+
+        if request_path == "/api/social/oauth/meta/callback":
+            query = self._query_params(self.path)
+            if query.get("error"):
+                self._redirect("/social?connect=meta&state=denied")
+                return
+            try:
+                if not verify_state(query.get("state", ""), "meta"):
+                    raise PublisherError("This connection link expired; start again from Social Studio.")
+                app = self.service.provider_apps.get("meta")
+                if not app:
+                    raise PublisherError("Meta app credentials are not configured.")
+                callback = f"{self._current_service_origin()}/api/social/oauth/meta/callback"
+                user_token = MetaOAuth(app).long_lived_token(query.get("code", ""), callback)
+                pages = MetaOAuth(app).pages(user_token)
+                if not pages:
+                    raise PublisherError("No Facebook Page is available for this account.")
+                for page in pages:
+                    page_id = str(page.get("id") or "")
+                    page_token = str(page.get("access_token") or "")
+                    if not page_id or not page_token:
+                        continue
+                    self.service.social_accounts.save(
+                        platform="facebook",
+                        account_label=str(page.get("name") or "Facebook Page")[:120],
+                        username=page_id,
+                        credentials={"page_id": page_id, "page_token": page_token, "user_token": user_token},
+                    )
+                    ig = page.get("instagram_business_account") or {}
+                    if ig.get("id"):
+                        self.service.social_accounts.save(
+                            platform="instagram",
+                            account_label="@" + str(ig.get("username") or ig.get("id")),
+                            username=str(ig.get("id")),
+                            credentials={
+                                "ig_user_id": str(ig.get("id")),
+                                "page_id": page_id,
+                                "page_token": page_token,
+                            },
+                        )
+            except PublisherError as exc:
+                logger.warning("Meta connection failed: %s", exc)
+                target = "/social?connect=meta&state=error"
+            else:
+                target = "/social?connect=meta&state=connected"
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
+            else:
+                self._redirect(target)
             return
 
         if request_path == "/api/social/oauth/youtube/callback":

@@ -37,6 +37,12 @@ YOUTUBE_SCOPES = (
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 YOUTUBE_UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+META_GRAPH = "https://graph.facebook.com/v26.0"
+META_DIALOG = "https://www.facebook.com/v26.0/dialog/oauth"
+META_SCOPES = (
+    "pages_show_list,pages_read_engagement,pages_manage_posts,"
+    "instagram_basic,instagram_content_publish,business_management"
+)
 YOUTUBE_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
 STATE_TTL_SECONDS = 900
 
@@ -275,4 +281,170 @@ class YouTubePublisher:
             "provider_post_id": video_id,
             "provider_permalink": f"https://www.youtube.com/shorts/{video_id}",
             "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+
+class MetaOAuth:
+    """Facebook Login flow that yields page and Instagram publishing tokens."""
+
+    def __init__(self, app: Dict[str, str]):
+        self.client_id = app["client_id"]
+        self.client_secret = app["client_secret"]
+
+    def authorize_url(self, redirect_uri: str, state: str) -> str:
+        query = urlencode({
+            "client_id": self.client_id,
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "scope": META_SCOPES,
+            "response_type": "code",
+        })
+        return f"{META_DIALOG}?{query}"
+
+    def long_lived_token(self, code: str, redirect_uri: str) -> str:
+        try:
+            short = requests.get(
+                f"{META_GRAPH}/oauth/access_token",
+                params={
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "redirect_uri": redirect_uri,
+                    "code": code,
+                },
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Facebook could not be reached.") from exc
+        if not short.ok:
+            raise PublisherError(f"Facebook rejected the authorization (HTTP {short.status_code}).")
+        short_token = str((short.json() or {}).get("access_token") or "")
+        if not short_token:
+            raise PublisherError("Facebook did not return an access token.")
+        try:
+            long_resp = requests.get(
+                f"{META_GRAPH}/oauth/access_token",
+                params={
+                    "grant_type": "fb_exchange_token",
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "fb_exchange_token": short_token,
+                },
+                timeout=30,
+            )
+        except requests.RequestException:
+            return short_token
+        return str((long_resp.json() or {}).get("access_token") or short_token) if long_resp.ok else short_token
+
+    def pages(self, user_token: str) -> list[Dict[str, Any]]:
+        try:
+            response = requests.get(
+                f"{META_GRAPH}/me/accounts",
+                params={
+                    "access_token": user_token,
+                    "fields": "id,name,access_token,instagram_business_account{id,username}",
+                    "limit": "50",
+                },
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Facebook pages could not be read.") from exc
+        if not response.ok:
+            raise PublisherError(f"Facebook rejected the page list (HTTP {response.status_code}).")
+        return list((response.json() or {}).get("data") or [])
+
+
+class FacebookPublisher:
+    """Publish a clip to a Facebook Page."""
+
+    def __init__(self, credentials: Dict[str, Any]):
+        self.page_id = _text(credentials.get("page_id"))
+        self.page_token = _text(credentials.get("page_token"))
+        if not self.page_id or not self.page_token:
+            raise PublisherError("Reconnect Facebook to refresh the page token.")
+
+    def publish_video(self, *, video: bytes, caption: str) -> Dict[str, Any]:
+        if not video:
+            raise PublisherError("The clip file is empty.")
+        try:
+            response = requests.post(
+                f"{META_GRAPH}/{self.page_id}/videos",
+                data={"description": _text(caption)[:5000], "access_token": self.page_token},
+                files={"source": ("clip.mp4", video, "video/mp4")},
+                timeout=600,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Facebook could not receive the clip.") from exc
+        if not response.ok:
+            raise PublisherError(f"Facebook rejected the clip (HTTP {response.status_code}).")
+        post_id = str((response.json() or {}).get("id") or "")
+        return {
+            "provider": "facebook",
+            "provider_post_id": post_id,
+            "provider_permalink": f"https://www.facebook.com/{post_id}" if post_id else "",
+        }
+
+
+class InstagramPublisher:
+    """Publish a Reel through the Instagram Graph API."""
+
+    def __init__(self, credentials: Dict[str, Any]):
+        self.ig_id = _text(credentials.get("ig_user_id"))
+        self.page_token = _text(credentials.get("page_token"))
+        if not self.ig_id or not self.page_token:
+            raise PublisherError("Reconnect Instagram to refresh the page token.")
+
+    def publish_reel(self, *, video_url: str, caption: str) -> Dict[str, Any]:
+        if not video_url.startswith("https://"):
+            raise PublisherError("Instagram needs a public https link to the clip.")
+        try:
+            created = requests.post(
+                f"{META_GRAPH}/{self.ig_id}/media",
+                data={
+                    "media_type": "REELS",
+                    "video_url": video_url,
+                    "caption": _text(caption)[:2200],
+                    "share_to_feed": "true",
+                    "access_token": self.page_token,
+                },
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Instagram could not start the upload.") from exc
+        if not created.ok:
+            raise PublisherError(f"Instagram rejected the upload (HTTP {created.status_code}).")
+        creation_id = str((created.json() or {}).get("id") or "")
+        if not creation_id:
+            raise PublisherError("Instagram did not return a container id.")
+        for _ in range(30):
+            time.sleep(6)
+            try:
+                status = requests.get(
+                    f"{META_GRAPH}/{creation_id}",
+                    params={"fields": "status_code", "access_token": self.page_token},
+                    timeout=30,
+                )
+            except requests.RequestException:
+                continue
+            code = str((status.json() or {}).get("status_code") or "")
+            if code == "FINISHED":
+                break
+            if code == "ERROR":
+                raise PublisherError("Instagram could not process the clip.")
+        else:
+            raise PublisherError("Instagram did not finish processing the clip in time.")
+        try:
+            published = requests.post(
+                f"{META_GRAPH}/{self.ig_id}/media_publish",
+                data={"creation_id": creation_id, "access_token": self.page_token},
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Instagram could not publish the reel.") from exc
+        if not published.ok:
+            raise PublisherError(f"Instagram rejected the publish (HTTP {published.status_code}).")
+        media_id = str((published.json() or {}).get("id") or "")
+        return {
+            "provider": "instagram",
+            "provider_post_id": media_id,
+            "provider_permalink": f"https://www.instagram.com/reel/{media_id}/" if media_id else "",
         }
