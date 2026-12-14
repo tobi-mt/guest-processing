@@ -288,8 +288,14 @@
       <div class="platform-card-head"><span class="platform-mark">${escape(platformMarks[name] || name.slice(0, 2).toUpperCase())}</span><span class="platform-name"><strong>${escape(CONNECT_PLATFORMS[name]?.label || name)}</strong><small>Not connected</small></span></div>
       <div class="platform-actions"><button class="secondary-button" type="button" data-connect-platform="${name}">Connect</button></div>
     </article>`);
-    grid.innerHTML = cards.length || connectCards.length
-      ? [...cards, ...connectCards].join('')
+    const metaMissing = ['facebook', 'instagram', 'threads'].filter((name) => !accountState.connected.has(name));
+    const metaCard = metaMissing.length ? `<article class="platform-card pending">
+      <div class="platform-card-head"><span class="platform-mark">MT</span><span class="platform-name"><strong>Facebook · Instagram · Threads</strong><small>One Meta app unlocks all three</small></span></div>
+      <p class="field-hint">Meta asks for your Facebook password on its own developer site. That prompt is not part of Social Studio.</p>
+      <div class="platform-actions"><a class="secondary-button" href="https://developers.facebook.com/apps/creation/?app_creation_source=dfc_my_apps_app_create" target="_blank" rel="noopener">Open Meta setup</a></div>
+    </article>` : '';
+    grid.innerHTML = cards.length || connectCards.length || metaCard
+      ? [...cards, ...connectCards, metaCard].join('')
       : '<p class="stack-empty">No platforms available yet.</p>';
     const summary = $('#accounts-summary');
     if (summary) {

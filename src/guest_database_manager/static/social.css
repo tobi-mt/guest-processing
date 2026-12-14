@@ -352,6 +352,26 @@
   background: rgba(74, 222, 128, 0.06);
 }
 
+.platform-card.pending {
+  border-style: dashed;
+  background: transparent;
+}
+
+.platform-card.pending .platform-mark {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+}
+
+.platform-card.pending .field-hint {
+  margin: 0;
+}
+
+.platform-card.pending a.secondary-button {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
 .platform-card-head {
   display: flex;
   align-items: center;
