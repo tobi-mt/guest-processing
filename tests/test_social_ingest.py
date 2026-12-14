@@ -225,11 +225,12 @@ def test_duplicate_days_are_cancelled_keeping_the_earliest(temp_db):
     with connect_database(temp_db.db_path) as conn:
         conn.row_factory = __import__("sqlite3").Row
         row = conn.execute("SELECT id, clip_id, platform, text, scheduled_for, idempotency_key FROM social_clip_posts").fetchone()
-        conn.execute(
-            """INSERT INTO social_clip_posts (clip_id, platform, text, scheduled_for, status, idempotency_key)
-               VALUES (?, ?, ?, ?, 'scheduled', 'duplicate-day-test')""",
-            (row["clip_id"], row["platform"], row["text"], row["scheduled_for"]),
-        )
+        for index in range(2):
+            conn.execute(
+                """INSERT INTO social_clip_posts (clip_id, platform, text, scheduled_for, status, idempotency_key)
+                   VALUES (?, ?, ?, ?, 'scheduled', ?)""",
+                (row["clip_id"], row["platform"], row["text"], row["scheduled_for"], f"duplicate-day-test-{index}"),
+            )
         conn.commit()
 
     cancelled = ingest.dedupe_days()
@@ -239,7 +240,7 @@ def test_duplicate_days_are_cancelled_keeping_the_earliest(temp_db):
             "SELECT COUNT(*) FROM social_clip_posts WHERE status='scheduled'"
         ).fetchone()[0]
     assert cancelled == 1
-    assert remaining == 1
+    assert remaining == 2
 
 
 def test_previous_week_guest_is_not_scheduled_as_catch_up(temp_db):

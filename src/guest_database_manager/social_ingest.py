@@ -59,6 +59,9 @@ BEST_TIME_PRIORS = {
 }
 
 CONFIDENCE_AUTO = 0.8
+# One clip per day is the target; a second cut is allowed when a guest has more
+# clips than release days.
+MAX_POSTS_PER_GUEST_DAY = 2
 # Serialise day assignment so two passes can never book the same day twice.
 _SCHEDULE_LOCK = threading.Lock()
 
@@ -371,20 +374,19 @@ class SocialIngest:
                    WHERE p.status = 'scheduled'
                    ORDER BY p.scheduled_for, p.id"""
             ).fetchall()
-            seen = set()
+            seen: Dict[tuple, int] = {}
             for row in rows:
                 key = (str(row["guest_name"]), str(row["day"]))
-                if key in seen:
+                seen[key] = seen.get(key, 0) + 1
+                if seen[key] > MAX_POSTS_PER_GUEST_DAY:
                     conn.execute(
                         """UPDATE social_clip_posts
                            SET status='cancelled',
-                               last_error='Duplicate day; an earlier clip already holds it.'
+                               last_error='More than two clips for this guest on one day.'
                            WHERE id=?""",
                         (int(row["id"]),),
                     )
                     cancelled += 1
-                else:
-                    seen.add(key)
             conn.commit()
         return cancelled
 
@@ -499,9 +501,17 @@ class SocialIngest:
                     "clip_id": int(clip_id),
                     "reason": "This week's daily slots are already full; it stays ready for the next window.",
                 }
+            same_day = conn.execute(
+                """SELECT COUNT(*) FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE lower(c.guest_name)=lower(?)
+                     AND substr(p.scheduled_for, 1, 10)=?
+                     AND p.status IN ('scheduled', 'sending', 'posted')""",
+                (str(clip["guest_name"]), post_day.isoformat()),
+            ).fetchone()[0]
             slots = []
             for index, platform in enumerate(publishable):
-                hour = self.best_hour(conn, platform, post_day)
+                hour = (self.best_hour(conn, platform, post_day) + 6 * int(same_day)) % 24
                 moment = self._to_utc(post_day, hour, offset_minutes=index * 7)
                 try:
                     created = self.studio.schedule_clip(
@@ -554,19 +564,22 @@ class SocialIngest:
         window = release_window(release)
         if window[-1] < today:
             window = [today + timedelta(days=offset) for offset in range(7)]
-        used = {
-            str(item["day"])
-            for item in conn.execute(
-                """SELECT substr(p.scheduled_for, 1, 10) AS day
-                   FROM social_clip_posts p
-                   JOIN social_clips c ON c.id = p.clip_id
-                   WHERE lower(c.guest_name)=lower(?)
-                     AND p.status IN ('scheduled', 'sending', 'posted')""",
-                (guest,),
-            ).fetchall()
-        }
+        used: Dict[str, int] = {}
+        for item in conn.execute(
+            """SELECT substr(p.scheduled_for, 1, 10) AS day, COUNT(*) AS total
+               FROM social_clip_posts p
+               JOIN social_clips c ON c.id = p.clip_id
+               WHERE lower(c.guest_name)=lower(?)
+                 AND p.status IN ('scheduled', 'sending', 'posted')
+               GROUP BY day""",
+            (guest,),
+        ).fetchall():
+            used[str(item["day"])] = int(item["total"])
         for day in window:
-            if day >= today and day.isoformat() not in used:
+            if day >= today and used.get(day.isoformat(), 0) == 0:
+                return day
+        for day in reversed(window):
+            if day >= today and used.get(day.isoformat(), 0) < MAX_POSTS_PER_GUEST_DAY:
                 return day
         return None
 
