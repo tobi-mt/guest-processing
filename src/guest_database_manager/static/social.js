@@ -147,9 +147,9 @@
     const next = archived
       ? 'Not in the shorts folder — never posted automatically.'
       : (clip.next_post_at ? `Next ${formatDate(clip.next_post_at)}` : 'Autopilot books this clip when its week opens.');
-    const labelsForStatus = { ready: 'Ready', local: 'Waiting for media', failed: 'Failed' };
-    const label = archived ? 'Archive' : (labelsForStatus[clip.status] || 'Failed');
-    const tone = archived ? 'archive' : clip.status;
+    const scheduled = Number(clip.scheduled_count || 0) > 0;
+    const label = archived ? 'Archive' : scheduled ? 'Scheduled' : clip.status === 'ready' ? 'Ready' : 'Auto';
+    const tone = archived ? 'archive' : scheduled || clip.status === 'ready' ? 'ready' : 'local';
     const hint = archived
       ? 'Move the file into the shorts folder to bring it back.'
       : (short ? (ready ? '' : 'Autopilot stages and publishes this clip automatically.') : 'Long clips are never posted.');
