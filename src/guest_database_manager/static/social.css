@@ -156,6 +156,17 @@
   min-width: 0;
 }
 
+.autopilot-next {
+  margin: 0.9rem 0 0;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid var(--social-line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--social-radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  line-height: 1.5;
+}
+
 .autopilot-heading {
   margin: 0;
   font-size: 0.78rem;

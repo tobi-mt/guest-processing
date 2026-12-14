@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261213.1">
   <link rel="stylesheet" href="/static/insights.css?v=20261213.1">
-  <link rel="stylesheet" href="/static/social.css?v=20261216.1">
+  <link rel="stylesheet" href="/static/social.css?v=20261217.1">
 </head>
 <body>
 <main class="page-shell social-page">
@@ -61,20 +61,15 @@
       </div>
       <span id="autopilot-summary" class="status-chip neutral">Loading…</span>
     </div>
+    <p id="autopilot-next" class="autopilot-next" aria-live="polite">Loading the next posts…</p>
     <div class="autopilot-layout">
-      <div class="autopilot-column">
-        <h3 class="autopilot-heading">Upcoming</h3>
-        <ol id="autopilot-timeline" class="timeline" aria-live="polite">
-          <li class="timeline-empty">Loading the next posts…</li>
-        </ol>
-      </div>
       <div class="autopilot-column">
         <h3 class="autopilot-heading">Waiting for you</h3>
         <div id="autopilot-held" class="stack-list" aria-live="polite"></div>
-        <details class="autopilot-activity">
-          <summary>Recent intake activity</summary>
-          <div id="autopilot-events" class="stack-list" aria-live="polite"></div>
-        </details>
+      </div>
+      <div class="autopilot-column">
+        <h3 class="autopilot-heading">Recent intake</h3>
+        <div id="autopilot-events" class="stack-list" aria-live="polite"></div>
       </div>
     </div>
   </section>
@@ -196,7 +191,7 @@
 
   <section class="panel" aria-labelledby="queue-title">
     <div class="section-heading">
-      <div><p class="eyebrow">Queue</p><h2 id="queue-title">Scheduled and recent posts</h2></div>
+      <div><p class="eyebrow">Queue</p><h2 id="queue-title">The schedule, one row per post</h2><p class="tool-copy">Every scheduled, published or failed post appears exactly once, in date order.</p></div>
       <span id="queue-summary" class="status-chip neutral">Loading…</span>
     </div>
     <div id="social-queue" class="social-queue" aria-live="polite">Loading queue…</div>
@@ -220,6 +215,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261212.2"></script>
 <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
-<script src="/static/social.js?v=20261216.1"></script>
+<script src="/static/social.js?v=20261217.1"></script>
 </body>
 </html>

@@ -350,23 +350,20 @@
   }
 
   function renderTimeline() {
-    const target = $('#autopilot-timeline');
+    const target = $('#autopilot-next');
     if (!target) return;
     const upcoming = (library.queue || [])
       .filter((post) => post.status === 'scheduled' && post.scheduled_for)
-      .sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for))
-      .slice(0, 6);
+      .sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for));
     if (!upcoming.length) {
-      target.innerHTML = '<li class="timeline-empty">No posts booked yet. The next guest week fills this automatically.</li>';
+      target.textContent = 'No posts booked yet. The next guest week fills this automatically.';
       return;
     }
-    target.innerHTML = upcoming.map((post) => {
-      const date = new Date(post.scheduled_for);
-      return `<li class="timeline-item">
-        <span class="timeline-when"><strong>${escape(date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }))}</strong><span>${escape(date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }))}</span></span>
-        <span class="timeline-body"><strong>${escape(post.topic)}</strong><small>${escape(post.guest_name || 'Mirror Talk')}</small><span class="timeline-tags"><span class="platform-tag">${escape(labels[post.platform] || post.platform)}</span><span class="platform-tag">${escape(post.platform === 'bluesky' ? 'Video' : 'Clip')}</span></span></span>
-      </li>`;
-    }).join('');
+    const first = upcoming[0];
+    const date = new Date(first.scheduled_for);
+    const when = `${date.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} at ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
+    const remaining = upcoming.length - 1;
+    target.textContent = `Next: ${when} — ${first.topic} with ${first.guest_name || 'Mirror Talk'} on ${labels[first.platform] || first.platform}.${remaining ? ` ${remaining} more post${remaining === 1 ? '' : 's'} queued below.` : ''}`;
   }
 
   async function loadAccounts() {
