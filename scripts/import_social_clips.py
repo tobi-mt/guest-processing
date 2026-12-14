@@ -29,6 +29,7 @@ GUEST_MAP = {
     "EB": "Eric Brotman",
     "GD": "Garth Delikan",
     "JB": "Justin Buonomo",
+    "KL": "Kris Land",
     "JGH": "John Graham Harper",
     "KA": "Kelsey Aida",
     "MO": "Meredith Oke",

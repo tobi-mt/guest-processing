@@ -34,6 +34,7 @@ GUEST_INITIALS = {
     "EB": "Eric Brotman",
     "GD": "Garth Delikan",
     "JB": "Justin Buonomo",
+    "KL": "Kris Land",
     "JGH": "John Graham Harper",
     "KA": "Kelsey Aida",
     "MO": "Meredith Oke",
@@ -526,7 +527,7 @@ class SocialIngest:
                 window = release_window(release)
                 today = datetime.now(audience_timezone()).date()
                 if (
-                    release > today + timedelta(days=14)
+                    release > today + timedelta(days=21)
                     or window[-1] < today
                     or release < today - timedelta(days=1)
                 ):
