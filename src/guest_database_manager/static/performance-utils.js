@@ -557,7 +557,8 @@ function renderActionQueue(container, queuePayload, options = {}) {
   const allItems = Array.isArray(payload.items) ? payload.items : [];
   const ownerFilter = container.dataset.ownerFilter || "";
   const focusFilter = container.dataset.focusFilter || "all";
-  const categoryFilter = container.dataset.categoryFilter || "all";
+  const workspaceDomain = ["guest", "interview", "episode"].includes(options.activeDomain) ? options.activeDomain : "all";
+  const categoryFilter = container.dataset.categoryFilter || workspaceDomain;
   const bucketFilter = container.dataset.bucketFilter || "active";
   const sortMode = container.dataset.sortMode || "priority";
   const counts = payload.counts || {};
@@ -580,13 +581,19 @@ function renderActionQueue(container, queuePayload, options = {}) {
   };
   const availableOwners = [...new Set(allItems.map((item) => String(item.owner || "").trim()).filter(Boolean))]
     .sort((left, right) => left.localeCompare(right));
-  const filtered = bucketItems.filter((item) => {
+  const matchesQueueFilters = (item) => {
     if (ownerFilter === "unassigned" && item.assignment_state !== "unassigned") return false;
     if (ownerFilter && ownerFilter !== "unassigned" && item.owner !== ownerFilter) return false;
     if (focusFilter === "urgent" && item.priority !== "urgent") return false;
-    if (categoryFilter !== "all" && item.domain !== categoryFilter) return false;
     return true;
-  });
+  };
+  const filtered = bucketItems.filter((item) => (
+    matchesQueueFilters(item) && (categoryFilter === "all" || item.domain === categoryFilter)
+  ));
+  const otherDomainCount = categoryFilter === "all"
+    ? 0
+    : bucketItems.filter((item) => matchesQueueFilters(item) && item.domain !== categoryFilter).length;
+  const categoryLabels = { all: "all workspaces", guest: "guest", interview: "interview", episode: "release" };
   const domainOrder = { guest: 0, interview: 1, episode: 2 };
   const sorted = filtered.map((item, index) => ({ item, index })).sort((left, right) => {
     if (sortMode === "category") {
@@ -689,9 +696,11 @@ function renderActionQueue(container, queuePayload, options = {}) {
           </div>
           <a class="secondary-button action-queue-link" href="${escapeUtilityHtml(safeHref(item.href))}">${escapeUtilityHtml(item.action_label || "Open")}</a>
         </article>
-      `).join("") : `<p class="action-queue-empty">No actions match this view. The current queue is clear.</p>`}
+      `).join("") : `<p class="action-queue-empty"><span>${otherDomainCount
+        ? `No ${escapeUtilityHtml(categoryLabels[categoryFilter] || categoryFilter)} actions right now. ${escapeUtilityHtml(otherDomainCount)} action${otherDomainCount === 1 ? "" : "s"} from other workspaces ${otherDomainCount === 1 ? "is" : "are"} waiting.`
+        : "No actions match this view. The current queue is clear."}</span>${otherDomainCount ? `<button type="button" class="ghost-button small-button" data-action-show-all>Show all actions</button>` : ""}</p>`}
     </div>
-    <p class="action-queue-meta">Showing ${escapeUtilityHtml(visible.length)} of ${escapeUtilityHtml(sorted.length)} ${escapeUtilityHtml(bucketLabels[bucketFilter] || "matching")} actions${hiddenFromView && bucketFilter !== "all" ? ` · ${escapeUtilityHtml(hiddenFromView)} more in other queue views` : ""}${payload.remaining ? ` · ${escapeUtilityHtml(payload.remaining)} lower-priority actions remain outside this focused payload` : ""}. Updated ${escapeUtilityHtml(generatedAt)}.</p>
+    <p class="action-queue-meta">Showing ${escapeUtilityHtml(visible.length)} of ${escapeUtilityHtml(sorted.length)} ${escapeUtilityHtml(bucketLabels[bucketFilter] || "matching")} actions${categoryFilter !== "all" ? ` · ${escapeUtilityHtml(categoryLabels[categoryFilter] || categoryFilter)} view` : ""}${hiddenFromView && bucketFilter !== "all" ? ` · ${escapeUtilityHtml(hiddenFromView)} more in other queue views` : ""}${payload.remaining ? ` · ${escapeUtilityHtml(payload.remaining)} lower-priority actions remain outside this focused payload` : ""}. Updated ${escapeUtilityHtml(generatedAt)}.</p>
     ${sorted.length > collapsedLimit ? `<button type="button" class="ghost-button action-queue-expand" data-action-expand>${expanded ? "Show priority actions only" : `Show all ${escapeUtilityHtml(sorted.length)} actions`}</button>` : ""}
   `;
 
@@ -727,6 +736,11 @@ function renderActionQueue(container, queuePayload, options = {}) {
   });
   container.querySelector("[data-action-expand]")?.addEventListener("click", () => {
     container.dataset.expanded = expanded ? "false" : "true";
+    renderActionQueue(container, payload, options);
+  });
+  container.querySelector("[data-action-show-all]")?.addEventListener("click", () => {
+    container.dataset.categoryFilter = "all";
+    container.dataset.expanded = "false";
     renderActionQueue(container, payload, options);
   });
 }

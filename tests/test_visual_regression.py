@@ -453,3 +453,106 @@ def test_reach_keeps_expanded_chart_and_episode_table_inside_a_narrow_viewport(v
         assert page.evaluate("document.documentElement.scrollWidth - innerWidth") == 0
         assert badge.evaluate("el => el.getClientRects().length") == 1
         browser.close()
+
+
+def test_dashboard_keeps_guest_pipeline_as_main_column_and_growth_panel_below(visual_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        browser_errors = []
+        page.on("console", lambda message: browser_errors.append(message.text) if message.type == "error" else None)
+        page.on("pageerror", lambda error: browser_errors.append(str(error)))
+        page.goto(f"{visual_server}/dashboard-login")
+        page.get_by_label("Username").fill("visual-qa")
+        page.get_by_label("Password").fill("local-only")
+        page.get_by_role("button", name="Sign In").click()
+        page.wait_for_url(f"{visual_server}/dashboard")
+        page.wait_for_function("() => document.querySelectorAll('.guest-card').length > 0")
+        page.wait_for_selector(".growth-home-panel")
+
+        layout = page.evaluate("""() => {
+          const box = (selector) => {
+            const node = document.querySelector(selector);
+            if (!node) return null;
+            const rect = node.getBoundingClientRect();
+            return { x: rect.x + scrollX, y: rect.y + scrollY, width: rect.width, height: rect.height };
+          };
+          const main = document.querySelector(".main-grid");
+          const growth = document.querySelector(".growth-home-panel");
+          const directSections = [...main.children]
+            .filter((node) => node.tagName === "SECTION" && getComputedStyle(node).display !== "none")
+            .map((node) => node.className);
+          return {
+            overflow: document.documentElement.scrollWidth - innerWidth,
+            directSections,
+            list: box(".main-grid > .list-panel"),
+            form: box(".main-grid > .form-panel"),
+            growth: box(".growth-home-panel"),
+            growthInsideMain: growth ? main.contains(growth) : false,
+          };
+        }""")
+        assert layout["overflow"] == 0
+        assert layout["directSections"] == ["panel form-panel", "panel list-panel"]
+        assert layout["form"]["x"] < layout["list"]["x"]
+        assert layout["list"]["width"] > layout["form"]["width"] * 1.5
+        assert abs(layout["form"]["y"] - layout["list"]["y"]) <= 2
+        assert layout["growthInsideMain"] is False
+        assert layout["growth"]["y"] >= layout["list"]["y"] + layout["list"]["height"]
+        assert layout["growth"]["width"] > layout["list"]["width"]
+        assert browser_errors == []
+        browser.close()
+
+
+def test_workspace_action_queue_is_contextual_and_availability_preview_renders(visual_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        browser_errors = []
+        page.on("console", lambda message: browser_errors.append(message.text) if message.type == "error" else None)
+        page.on("pageerror", lambda error: browser_errors.append(str(error)))
+        page.goto(f"{visual_server}/dashboard-login")
+        page.get_by_label("Username").fill("visual-qa")
+        page.get_by_label("Password").fill("local-only")
+        page.get_by_role("button", name="Sign In").click()
+        page.wait_for_url(f"{visual_server}/dashboard")
+
+        for route, domain in (("/operations", "interview"), ("/planning", "episode")):
+            page.goto(f"{visual_server}{route}", wait_until="domcontentloaded")
+            page.wait_for_function("() => document.querySelector('#workspace-action-queue [data-action-category]')")
+            assert page.locator(f'#workspace-action-queue [data-action-category="{domain}"]').get_attribute("aria-pressed") == "true"
+            domains = {value.strip().lower() for value in page.locator("#workspace-action-queue .action-domain").all_text_contents()}
+            assert domains <= {domain}, f"{route} queue leaked items from other workspaces: {domains}"
+
+        page.goto(f"{visual_server}/availability", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.querySelector('#preview-summary')?.textContent.trim().length > 0")
+        preview = page.evaluate("""() => ({
+          summary: document.querySelector('#preview-summary').textContent.trim(),
+          slots: document.querySelectorAll('#preview-slots span').length,
+        })""")
+        assert preview["summary"]
+        assert preview["slots"] >= 0
+        assert browser_errors == []
+        browser.close()
+
+
+def test_booking_invitation_state_is_clean_and_accessible(visual_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        for width, height in ((1280, 900), (390, 844)):
+            page = browser.new_page(viewport={"width": width, "height": height})
+            page.goto(f"{visual_server}/book", wait_until="domcontentloaded")
+            page.wait_for_function("() => !document.body.classList.contains('booking-loading')")
+            assert not page.locator(".booking-grid").is_visible()
+            assert page.locator("#booking-invitation").is_visible()
+            assert page.locator("#booking-proposal").get_attribute("aria-labelledby") is None
+            assert page.locator("h1").count() == 1
+            assert page.locator("h1").evaluate("el => el.getBoundingClientRect().width > 0")
+            assert page.locator("#booking-invitation a.secondary-button").evaluate(
+                "el => getComputedStyle(el).textDecorationLine === 'none'"
+            )
+            assert page.evaluate("document.documentElement.scrollWidth - innerWidth") == 0
+            page.close()
+        browser.close()

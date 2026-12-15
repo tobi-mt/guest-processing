@@ -13,6 +13,9 @@
 .growth-decision-row { display: flex; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; padding: 0.5rem 0.7rem; border: 1px solid var(--border); border-radius: 10px; font-size: 0.86rem; color: var(--muted); }
 @media (max-width: 640px) { .growth-loop-row { flex-direction: column; align-items: flex-start; } }
 
+.growth-home-panel,
+.growth-loops-panel { margin-top: 20px; min-width: 0; }
+.growth-home-panel .growth-loop-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); align-items: start; }
 .growth-home-alerts:empty { display: none; }
 .growth-home-alerts { display: grid; gap: 0.45rem; margin-top: 0.9rem; }
 .growth-home-alerts h3 { margin: 0; font-size: 0.78rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }

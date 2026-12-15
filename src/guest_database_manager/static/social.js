@@ -200,7 +200,7 @@
     const shown = list.slice(0, clipLimit);
     grid.innerHTML = shown.length
       ? shown.map(clipCard).join('')
-      : '<p class="stack-empty">No clips match these filters.</p>';
+      : '<p class="stack-empty">No clips match these filters. Clear the search or guest filter, or show archived clips to see more.</p>';
     const count = $('#clip-count');
     if (count) {
       const stats = library.stats || {};
@@ -208,7 +208,7 @@
       const archived = number(stats.archived ?? 0);
       count.textContent = list.length
         ? `Showing ${number(shown.length)} of ${number(list.length)} clips · ${active} active · ${archived} archived`
-        : 'No clips match these filters.';
+        : `${active} active · ${archived} archived`;
     }
     const more = $('#clip-more');
     if (more) more.hidden = list.length <= clipLimit;

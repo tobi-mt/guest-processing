@@ -3,6 +3,7 @@ const bookingSubtitle = document.getElementById("booking-subtitle");
 const bookingExisting = document.getElementById("booking-existing");
 const bookingMeta = document.getElementById("booking-meta");
 const bookingProposal = document.getElementById("booking-proposal");
+const bookingGrid = document.querySelector(".booking-grid");
 const bookingForm = document.getElementById("booking-form");
 const bookingSubmit = document.getElementById("booking-submit");
 const bookingTitle = document.getElementById("booking-title");
@@ -43,9 +44,11 @@ function setMessage(text, tone = "") {
 
 function showInvitationState() {
   bookingInvitation.classList.remove("hidden");
+  bookingGrid?.classList.add("hidden");
   bookingMeta.classList.add("hidden");
   bookingExisting.classList.add("hidden");
   bookingProposal.classList.add("hidden");
+  bookingProposal.removeAttribute("aria-labelledby");
   bookingAvailability.classList.add("hidden");
   bookingSelectedSlot.classList.add("hidden");
   bookingCalendarGrid.innerHTML = "";
@@ -210,9 +213,11 @@ function renderRescheduleProposal(proposal) {
   bookingProposal.innerHTML = "";
   if (!proposal || proposal.mode === "open_calendar" || !Array.isArray(proposal.options) || !proposal.options.length) {
     bookingProposal.classList.add("hidden");
+    bookingProposal.removeAttribute("aria-labelledby");
     return;
   }
   bookingProposal.classList.remove("hidden");
+  bookingProposal.setAttribute("aria-labelledby", "booking-proposal-heading");
   const heading = document.createElement("h3");
   heading.id = "booking-proposal-heading";
   heading.textContent = proposal.mode === "specific" ? "Your proposed new time" : "Choose from these proposed times";
@@ -426,6 +431,7 @@ async function loadBookingPage() {
 
   try {
     bookingInvitation.classList.add("hidden");
+    bookingGrid?.classList.remove("hidden");
     setMessage("Loading your booking page...", "pending");
     const [context, availability] = await Promise.all([
       fetchJSON(`/api/booking/context?token=${encodeURIComponent(bookingToken)}`),

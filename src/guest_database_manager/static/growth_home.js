@@ -1,6 +1,7 @@
 (() => {
-  const host = document.querySelector('.main-grid');
-  if (!host) return;
+  const main = document.querySelector('.main-grid');
+  const host = main?.parentElement;
+  if (!main || !host) return;
   const escape = (value) => String(value ?? '').replace(/[&<>'"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
   const csrf = () => decodeURIComponent((document.cookie.match(/(?:^|;\s*)dashboard_csrf=([^;]+)/) || [])[1] || '');
 
@@ -8,7 +9,9 @@
   section.className = 'panel growth-home-panel';
   section.setAttribute('aria-labelledby', 'growth-home-title');
   section.innerHTML = `<div class="section-heading"><div><p class="eyebrow">Self-learning</p><h2 id="growth-home-title">Growth loops and alerts</h2><p class="tool-copy">Every loop measures its own outcomes and only changes behaviour with evidence. Pause any loop at any time; nothing spends money or replies automatically.</p></div><a class="secondary-button" href="/insights#growth-loops-title">Open in Podcast Reach</a></div><div id="growth-home-alerts" class="growth-home-alerts" aria-live="polite"></div><div id="growth-home-list" class="growth-loop-list">Loading growth loops…</div>`;
-  host.prepend(section);
+  // Keep this secondary panel out of .main-grid so it never consumes a column
+  // meant for the guest list (main column) or guest tools (sidebar).
+  main.insertAdjacentElement('afterend', section);
 
   const list = section.querySelector('#growth-home-list');
   const alertsBox = section.querySelector('#growth-home-alerts');

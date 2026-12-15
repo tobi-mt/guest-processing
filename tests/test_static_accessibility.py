@@ -109,8 +109,8 @@ def test_booking_slot_selection_is_explicit_and_conflicts_are_contextual() -> No
     assert "existing calendar event" not in javascript
     assert "safety window" not in javascript
     assert 'brand-system.css?v=20261018.1' in html
-    assert 'booking.css?v=20261018.1' in html
-    assert 'booking.js?v=20261016.3' in html
+    assert 'booking.css?v=20261215.2' in html
+    assert 'booking.js?v=20261215.1' in html
 
 
 def test_partner_async_submit_handlers_retain_the_form_reference() -> None:
@@ -507,9 +507,9 @@ def test_availability_calendar_preserves_week_context_and_accessible_dates() -> 
     assert ".calendar-day.today" in styles
     assert "overflow-x: auto" in styles
     assert "grid-template-columns: repeat(2, 1fr)" not in styles
-    assert "availability.css?v=20261120.2" in html
+    assert "availability.css?v=20261215.2" in html
     assert "availability-window.js?v=20261119.1" in html
-    assert "availability.js?v=20261119.1" in html
+    assert "availability.js?v=20261215.2" in html
     assert 'windowPosition === "after" ? "Outside booking window"' in javascript
     assert "error.message" not in javascript
     assert "Availability could not be fully loaded" in javascript
@@ -569,8 +569,8 @@ def test_authenticated_workspaces_share_search_personal_view_and_mobile_navigati
         html = (STATIC_ROOT / name).read_text(encoding="utf-8")
         assert 'workspace-shell.js?v=20261120.2' in html
         assert 'brand-system.css?v=20261018.1' in html
-        assert 'styles.css?v=20261213.1' in html
-        assert 'performance-utils.js?v=20261212.2' in html
+        assert 'styles.css?v=20261215.3' in html
+        assert 'performance-utils.js?v=20261215.1' in html
     assert 'id="workspace-command-dialog"' in shell
     assert "/api/search?q=" in shell
     assert "/api/personal-briefing?window=" in shell
@@ -905,3 +905,70 @@ def test_social_studio_hides_setup_fields_for_connected_accounts() -> None:
     assert "data-connect-platform" in social_js
     assert "function updateConnectAvailability" in social_js
     assert "function filteredClips" in social_js
+
+
+def test_dashboard_keeps_import_tools_in_sidebar_and_guests_as_main_column() -> None:
+    dashboard = (STATIC_ROOT / "index.html").read_text(encoding="utf-8")
+    styles = (STATIC_ROOT / "styles.css").read_text(encoding="utf-8")
+    growth_home = (STATIC_ROOT / "growth_home.js").read_text(encoding="utf-8")
+
+    main_markup = dashboard.split('<main class="main-grid">', 1)[1].split("</main>", 1)[0]
+    assert main_markup.count('<section class="panel') == 2
+    assert main_markup.index('class="panel form-panel"') < main_markup.index('class="panel list-panel"')
+    assert '<datalist' not in main_markup
+    assert "Upload CSV or Excel" in main_markup
+    assert 'grid-template-areas: "sidebar guests"' in styles
+    assert "main.insertAdjacentElement('afterend', section)" in growth_home
+    assert "host.prepend(section)" not in growth_home
+
+
+def test_workspace_action_queue_defaults_to_the_active_workspace_domain() -> None:
+    queue_js = (STATIC_ROOT / "performance-utils.js").read_text(encoding="utf-8")
+    operations_js = (STATIC_ROOT / "operations.js").read_text(encoding="utf-8")
+    planning_js = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
+
+    assert '{ activeDomain: "interview" }' in operations_js
+    assert '{ activeDomain: "episode" }' in planning_js
+    assert 'const workspaceDomain = ["guest", "interview", "episode"].includes(options.activeDomain)' in queue_js
+    assert "const categoryFilter = container.dataset.categoryFilter || workspaceDomain;" in queue_js
+    assert "No ${escapeUtilityHtml(categoryLabels[categoryFilter] || categoryFilter)} actions right now." in queue_js
+    assert "data-action-show-all" in queue_js
+
+
+def test_availability_preview_and_social_empty_states_are_informative() -> None:
+    availability_js = (STATIC_ROOT / "availability.js").read_text(encoding="utf-8")
+    social_js = (STATIC_ROOT / "social.js").read_text(encoding="utf-8")
+    social_html = (STATIC_ROOT / "social.html").read_text(encoding="utf-8")
+
+    assert "function renderPreview(" in availability_js
+    assert 'document.querySelector("#preview-summary")' in availability_js
+    assert 'document.querySelector("#preview-slots")' in availability_js
+    assert social_js.count("No clips match these filters") == 1
+    assert "Already connected — nothing to do." not in social_html
+
+
+def test_growth_loops_stay_outside_main_content_grids() -> None:
+    insights = (STATIC_ROOT / "insights.html").read_text(encoding="utf-8")
+    growth_home = (STATIC_ROOT / "growth_home.js").read_text(encoding="utf-8")
+
+    insights_main = insights.split("<main>", 1)[1].split("</main>", 1)[0]
+    after_main = insights.split("</main>", 1)[1]
+    assert "growth-loops-title" not in insights_main
+    assert 'class="panel growth-loops-panel"' in after_main
+    assert "main.insertAdjacentElement('afterend', section)" in growth_home
+    assert "host.prepend(section)" not in growth_home
+
+
+def test_public_booking_and_availability_edge_states_are_accessible() -> None:
+    booking_html = (STATIC_ROOT / "booking.html").read_text(encoding="utf-8")
+    booking_js = (STATIC_ROOT / "booking.js").read_text(encoding="utf-8")
+    booking_css = (STATIC_ROOT / "booking.css").read_text(encoding="utf-8")
+    availability_js = (STATIC_ROOT / "availability.js").read_text(encoding="utf-8")
+
+    assert 'aria-labelledby="booking-proposal-heading"' not in booking_html
+    assert 'bookingProposal.setAttribute("aria-labelledby", "booking-proposal-heading")' in booking_js
+    assert 'bookingGrid?.classList.add("hidden")' in booking_js
+    assert "a.secondary-button" in booking_css
+    assert "clip: rect(0, 0, 0, 0)" in booking_css
+    assert 'aria-label="Recording time"' in availability_js
+    assert "recording time ${index + 1}" in availability_js

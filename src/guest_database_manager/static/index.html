@@ -6,10 +6,10 @@
     <title>Mirror Talk Guest Dashboard</title>
     <link rel="icon" href="/static/mirror-talk-logo.png" type="image/png">
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1" />
-    <link rel="stylesheet" href="/static/styles.css?v=20261213.1" />
-    <link rel="stylesheet" href="/static/growth.css?v=20261215.2" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261215.3" />
+    <link rel="stylesheet" href="/static/growth.css?v=20261215.4" />
   </head>
-  <body>
+  <body class="dashboard-page">
     <div class="page-shell">
       <header class="hero dashboard-hero">
         <div class="hero-intro">
@@ -112,17 +112,26 @@
 
       <section id="workspace-action-queue" class="action-queue-shell" aria-label="Today action queue" aria-live="polite"></section>
 
+      <datalist id="dashboard-team-members"></datalist>
       <main class="main-grid">
-        <datalist id="dashboard-team-members"></datalist>
-        <section class="panel form-panel">
+        <section class="panel form-panel" aria-labelledby="guest-tools-title">
+          <div class="form-panel-heading">
+            <p class="eyebrow">Guest tools</p>
+            <h2 id="guest-tools-title">Import &amp; add guests</h2>
+          </div>
           <details class="operations-tool">
-            <summary>Administration: import, export, research, and identity review</summary>
+            <summary>
+              <span class="operations-tool-title">
+                <strong>Upload CSV or Excel</strong>
+                <small>Bulk import, export, research, and duplicate review</small>
+              </span>
+            </summary>
             <div class="operations-tool-body">
           <div class="section-heading">
-            <p class="eyebrow">Occasional Import</p>
-            <h2>Upload CSV Or Excel</h2>
+            <p class="eyebrow">Occasional import</p>
+            <h2>Import guests from a file</h2>
             <p class="hero-copy">
-              Use this only when you need to backfill or bulk import guests. Direct website intake will still be your main flow.
+              Use this only when you need to backfill or bulk import guests. Direct website intake remains your main flow.
             </p>
           </div>
 
@@ -156,11 +165,16 @@
           </details>
 
           <details id="manual-guest-entry" class="operations-tool">
-            <summary>Add a guest manually</summary>
+            <summary>
+              <span class="operations-tool-title">
+                <strong>Add a guest manually</strong>
+                <small>Direct entry for off-platform guests</small>
+              </span>
+            </summary>
             <div class="operations-tool-body">
           <div class="section-heading">
-            <p class="eyebrow">Manual Entry</p>
-            <h2>Add Guest Directly</h2>
+            <p class="eyebrow">Manual entry</p>
+            <h2>Add a guest directly</h2>
             <p class="hero-copy">Use this for an off-platform guest. Website applications already appear in the review queue automatically.</p>
           </div>
 
@@ -250,7 +264,6 @@
             </div>
           </details>
         </section>
-
         <section class="panel list-panel">
           <div class="section-heading section-heading-inline">
             <div>
@@ -384,9 +397,9 @@
         });
       })();
     </script>
-    <script src="/static/performance-utils.js?v=20261212.2"></script>
+    <script src="/static/performance-utils.js?v=20261215.1"></script>
     <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
-    <script src="/static/growth_home.js?v=20261215.1" defer></script>
+    <script src="/static/growth_home.js?v=20261215.2" defer></script>
     <script
       src="/static/app.js?v=20261203.1"
       defer

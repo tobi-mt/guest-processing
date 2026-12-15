@@ -23,7 +23,7 @@ function isoWeekNumber(date) {
 function addTime(value = "") {
   const row = document.createElement("div");
   row.className = "time-row";
-  row.innerHTML = `<input type="time" value="${escapeHtml(value)}" required><button type="button" class="secondary-button" aria-label="Remove time">×</button>`;
+  row.innerHTML = `<input type="time" value="${escapeHtml(value)}" aria-label="Recording time" required><button type="button" class="secondary-button" aria-label="Remove time">×</button>`;
   row.querySelector("button").onclick = () => { row.remove(); render(); };
   document.querySelector("#times").append(row);
 }
@@ -64,7 +64,13 @@ function render() {
   const mondayOffset = (firstOfMonth.getDay() + 6) % 7;
   const start = new Date(year, monthIndex, 1 - mondayOffset);
   const selected = [...document.querySelectorAll("#weekdays input:checked")].map((input) => input.value);
-  const slotCount = [...document.querySelectorAll(".time-row input")].filter((input) => input.value).length;
+  document.querySelectorAll("#times .time-row").forEach((row, index) => {
+    row.querySelector("input")?.setAttribute("aria-label", `Recording time ${index + 1}`);
+    const remove = row.querySelector("button");
+    if (remove) remove.setAttribute("aria-label", `Remove recording time ${index + 1}`);
+  });
+  const times = [...document.querySelectorAll(".time-row input")].map((input) => input.value).filter(Boolean).sort();
+  const slotCount = times.length;
   const codes = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
   const todayKey = iso(new Date());
   const bookingWindow = AvailabilityWindow.bookingWindow(
@@ -123,6 +129,40 @@ function render() {
   document.querySelectorAll(".calendar-day[data-date]").forEach((button) => { button.onclick = () => showDay(button.dataset.date); });
   document.querySelector("#blackout-list").innerHTML = availability.blackouts.map((date) => `<button type="button" data-date="${escapeHtml(date)}">${escapeHtml(date)} ×</button>`).join("");
   document.querySelectorAll("#blackout-list button").forEach((button) => { button.onclick = () => { availability.blackouts = availability.blackouts.filter((date) => date !== button.dataset.date); render(); }; });
+  renderPreview(selected, times, bookingWindow);
+}
+
+function renderPreview(selectedDays, times, bookingWindow) {
+  const summary = document.querySelector("#preview-summary");
+  const slots = document.querySelector("#preview-slots");
+  if (!summary || !slots) return;
+  const codes = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+  const openDates = [];
+  const daysAhead = Math.max(7, Math.min(180, Number(form.days_ahead.value || availability.days_ahead || 45)));
+  for (let offset = 0; offset <= daysAhead && openDates.length < 3; offset += 1) {
+    const date = new Date();
+    date.setHours(12, 0, 0, 0);
+    date.setDate(date.getDate() + offset);
+    const key = iso(date);
+    if (AvailabilityWindow.positionInBookingWindow(date, bookingWindow) !== "inside") continue;
+    if (!selectedDays.includes(codes[date.getDay()])) continue;
+    if (availability.blackouts.includes(key)) continue;
+    const items = dayEvents(key);
+    const googleAway = items.some((item) => item.all_day && /podcast break|vacation|away|holiday/i.test(item.title || ""));
+    if (items.length || googleAway) continue;
+    openDates.push({
+      label: date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }),
+    });
+  }
+  if (!times.length || !selectedDays.length) {
+    summary.textContent = "Choose at least one recording day and time to preview open slots.";
+    slots.innerHTML = "";
+    return;
+  }
+  summary.textContent = openDates.length
+    ? `${times.length} time${times.length === 1 ? "" : "s"} per day · showing the next ${openDates.length === 1 ? "open date" : `${openDates.length} open dates`}.`
+    : "No open slots in the current booking window. Adjust your days, notice period, or blackout dates.";
+  slots.innerHTML = openDates.map((item) => `<span><strong>${escapeHtml(item.label)}</strong><small>${escapeHtml(times.join(" · "))}</small></span>`).join("");
 }
 
 function showDay(date) {
