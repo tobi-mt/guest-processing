@@ -1361,6 +1361,13 @@ class GuestWebService:
         )
         self._social_studio_worker_thread.start()
 
+    @staticmethod
+    def _service_public_url() -> str:
+        return (
+            os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
+            or "https://guest-processing-production.up.railway.app"
+        )
+
     def _hand_off_to_make(self, post: Dict[str, Any], *, attempts: int) -> bool:
         """Send a due post to the Make webhook that publishes it for us."""
         if str(os.environ.get("MAKE_HANDOFF_ENABLED", "")).strip().lower() not in {"1", "true", "yes"}:
@@ -1383,10 +1390,7 @@ class GuestWebService:
                 attempts=0,
             )
             return True
-        base = (
-            os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
-            or self._current_service_origin()
-        )
+        base = self._service_public_url()
         payload = {
             "post_id": post_id,
             "platform": platform,
@@ -1512,10 +1516,7 @@ class GuestWebService:
                     if self.social_media.post_exists(post_id)
                     else self.social_media.signed_path(clip_id)
                 )
-                public_base = (
-                    os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
-                    or self._current_service_origin()
-                )
+                public_base = self._service_public_url()
                 publisher = InstagramPublisher(credentials)
                 result = publisher.publish_reel(
                     video_url=f"{public_base}{signed}", caption=str(post.get("text") or "")
