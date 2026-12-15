@@ -62,6 +62,7 @@ const episodeReleaseFilter = document.getElementById("episode-release-filter");
 const episodeProductionFilter = document.getElementById("episode-production-filter");
 const episodeTranscriptFilter = document.getElementById("episode-transcript-filter");
 const episodeSort = document.getElementById("episode-sort");
+const episodeFilterCount = document.getElementById("episode-filter-count");
 const episodeResultsMeta = document.getElementById("episode-results-meta");
 window.PerformanceUtils?.installSavedViews(document.getElementById("planning-saved-views"), "planning");
 const episodeLoadMoreButton = document.getElementById("episode-load-more");
@@ -3379,6 +3380,18 @@ function renderPlanning() {
   const recommendations = latestPlanningPayload.recommendations || [];
   const categories = latestPlanningPayload.available_categories || [];
   const episodeNumberMap = buildEpisodeNumberMap(episodes, recommendations);
+  const activeSecondaryFilters = [
+    episodeCategoryFilter.value,
+    episodeYearFilter.value,
+    episodeReleaseFilter.value,
+    episodeProductionFilter.value,
+    episodeTranscriptFilter.value,
+  ].filter(Boolean).length;
+  if (episodeFilterCount) {
+    episodeFilterCount.textContent = activeSecondaryFilters
+      ? `${activeSecondaryFilters} active`
+      : "Optional";
+  }
 
   window.PerformanceUtils?.renderActionQueue(
     workspaceActionQueue,

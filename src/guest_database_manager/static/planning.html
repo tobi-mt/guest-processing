@@ -7,7 +7,7 @@
     <link rel="icon" href="/static/mirror-talk-logo.png" type="image/png">
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1" />
     <link rel="stylesheet" href="/static/styles.css?v=20261215.3" />
-    <link rel="stylesheet" href="/static/operations.css?v=20261215.1" />
+    <link rel="stylesheet" href="/static/operations.css?v=20261215.2" />
   </head>
   <body>
     <div class="page-shell operations-shell">
@@ -619,46 +619,6 @@
               <input id="episode-search" type="search" placeholder="Search guest, title, topic, or email" />
             </label>
             <label class="toolbar-field">
-              <span>Category</span>
-              <select id="episode-category-filter">
-                <option value="">All Categories</option>
-              </select>
-            </label>
-            <label class="toolbar-field">
-              <span>Year</span>
-              <select id="episode-year-filter">
-                <option value="">All Years</option>
-              </select>
-            </label>
-            <label class="toolbar-field">
-              <span>Release</span>
-              <select id="episode-release-filter">
-                <option value="">All Release Statuses</option>
-                <option value="scheduled">Scheduled</option>
-                <option value="unplanned">Unplanned</option>
-                <option value="released">Released</option>
-              </select>
-            </label>
-            <label class="toolbar-field">
-              <span>Production</span>
-              <select id="episode-production-filter">
-                <option value="">All Production Stages</option>
-                <option value="idea">Idea</option>
-                <option value="recorded">Recorded</option>
-                <option value="editing">Editing</option>
-                <option value="ready">Ready</option>
-                <option value="released">Released</option>
-              </select>
-            </label>
-            <label class="toolbar-field">
-              <span>Transcript</span>
-              <select id="episode-transcript-filter">
-                <option value="">All Transcript States</option>
-                <option value="has_transcript">Has Transcript</option>
-                <option value="missing_transcript">Missing Transcript</option>
-              </select>
-            </label>
-            <label class="toolbar-field">
               <span>Sort By</span>
               <select id="episode-sort">
                 <option value="release_asc">Release Date · Oldest First</option>
@@ -674,6 +634,51 @@
               </select>
             </label>
           </div>
+          <details class="planning-advanced episode-filter-more">
+            <summary>More filters <span id="episode-filter-count">Optional</span></summary>
+            <div class="planning-advanced-grid">
+              <label>
+                Category
+                <select id="episode-category-filter">
+                  <option value="">All Categories</option>
+                </select>
+              </label>
+              <label>
+                Year
+                <select id="episode-year-filter">
+                  <option value="">All Years</option>
+                </select>
+              </label>
+              <label>
+                Release
+                <select id="episode-release-filter">
+                  <option value="">All Release Statuses</option>
+                  <option value="scheduled">Scheduled</option>
+                  <option value="unplanned">Unplanned</option>
+                  <option value="released">Released</option>
+                </select>
+              </label>
+              <label>
+                Production
+                <select id="episode-production-filter">
+                  <option value="">All Production Stages</option>
+                  <option value="idea">Idea</option>
+                  <option value="recorded">Recorded</option>
+                  <option value="editing">Editing</option>
+                  <option value="ready">Ready</option>
+                  <option value="released">Released</option>
+                </select>
+              </label>
+              <label>
+                Transcript
+                <select id="episode-transcript-filter">
+                  <option value="">All Transcript States</option>
+                  <option value="has_transcript">Has Transcript</option>
+                  <option value="missing_transcript">Missing Transcript</option>
+                </select>
+              </label>
+            </div>
+          </details>
           <p id="episode-results-meta" class="results-meta"></p>
           <div id="episode-list" class="guest-list"></div>
           <div class="list-footer">
@@ -729,6 +734,6 @@
     <script src="/static/workspace-shell.js?v=20261120.2" defer></script>
     <script src="/static/planning-sort.js?v=20260802.11"></script>
     <script src="/static/planning-intelligence.js?v=20261018.1" defer></script>
-    <script src="/static/planning.js?v=20261215.2" defer></script>
+    <script src="/static/planning.js?v=20261215.3" defer></script>
   </body>
 </html>

@@ -199,7 +199,13 @@ def build_interview_workflow(
         )
         stage = "closed"
     elif episode:
-        action = _action("open_planning", "Continue in Planning", "The production record already exists.", f"/planning?episode_id={episode.get('id')}", domain="episode")
+        action = _action(
+            "open_planning",
+            "Continue in Planning",
+            "The production record already exists.",
+            f"/planning?episode_id={episode.get('id')}&source=operations&action=thank_you",
+            domain="episode",
+        )
         stage = "production"
     elif status == "completed" or (scheduled_for and scheduled_for < now and status == "scheduled"):
         action = _action("complete_and_plan", "Complete & create episode", "Carry the booking details into production without retyping them.", "", domain="interview")

@@ -1727,6 +1727,29 @@
   }
 }
 
+.episode-filter-more {
+  margin: 0 0 10px;
+}
+
+.episode-filter-more > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.episode-filter-more > summary span {
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.episode-filter-more .planning-advanced-grid {
+  padding-top: 4px;
+}
+
 .operations-card.episode-card-highlight {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(255, 100, 34, 0.28), var(--shadow);

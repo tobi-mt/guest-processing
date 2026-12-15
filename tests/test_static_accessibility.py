@@ -478,7 +478,7 @@ def test_scheduling_intelligence_sidebar_never_requires_horizontal_scrolling() -
     html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
     styles = (STATIC_ROOT / "operations.css").read_text(encoding="utf-8")
 
-    assert 'operations.css?v=20261215.1' in html
+    assert 'operations.css?v=20261215.2' in html
     assert "overflow-x: hidden;\n  overflow-y: auto;" in styles
     assert (
         '.operations-form-panel > .workspace-panel[data-planning-panel="scheduling_intelligence"] .guest-form {\n'
@@ -682,8 +682,8 @@ def test_learning_console_exposes_shadow_progress_and_safe_automation() -> None:
     html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
     javascript = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
     assert 'id="learning-shadow-cycle"' in html
-    assert "planning.js?v=20261215.2" in html
-    assert "operations.css?v=20261215.1" in html
+    assert "planning.js?v=20261215.3" in html
+    assert "operations.css?v=20261215.2" in html
     assert '"/api/recommendation-learning/shadow-cycle"' in javascript
     assert "credible target" in javascript
 
@@ -1008,3 +1008,35 @@ def test_planning_handoff_focuses_guest_card_and_exposes_thank_you_preview() -> 
     assert "Preview Thank You" in planning_js
     assert "source=dashboard&action=thank_you" in dashboard_js
     assert "source=operations&action=thank_you" in operations_js
+
+
+def test_planning_secondary_filters_are_progressively_disclosed() -> None:
+    planning_html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
+    planning_js = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
+    workflow = (STATIC_ROOT.parent / "workflow.py").read_text(encoding="utf-8")
+
+    more_filters = planning_html.split('class="planning-advanced episode-filter-more"', 1)[1].split("</details>", 1)[0]
+    assert 'id="episode-filter-count"' in more_filters
+    for field_id in (
+        "episode-category-filter",
+        "episode-year-filter",
+        "episode-release-filter",
+        "episode-production-filter",
+        "episode-transcript-filter",
+    ):
+        assert f'id="{field_id}"' in more_filters
+    assert 'id="episode-search"' in planning_html
+    assert 'id="episode-sort"' in planning_html
+    assert 'id="episode-search"' not in more_filters
+    assert 'id="episode-sort"' not in more_filters
+    assert "activeSecondaryFilters" in planning_js
+    assert "source=operations&action=thank_you" in workflow
+
+
+def test_sensitive_account_actions_request_confirmation() -> None:
+    accounts_js = (STATIC_ROOT / "accounts.js").read_text(encoding="utf-8")
+    settings_js = (STATIC_ROOT / "account-settings.js").read_text(encoding="utf-8")
+
+    assert "They will lose dashboard access immediately." in accounts_js
+    assert "Change ${account.username} from ${roleLabel(account.role)}" in accounts_js
+    assert "Sign out every browser using this account, including this one?" in settings_js
