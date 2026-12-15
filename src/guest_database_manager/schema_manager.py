@@ -2071,6 +2071,77 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_061_growth_loops(conn: sqlite3.Connection) -> None:
+        """Unified self-learning loops: signal feed, loop state, decisions."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS growth_loops (
+                name TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK(status IN ('active', 'paused')),
+                exploration_rate REAL NOT NULL DEFAULT 0.15,
+                min_samples INTEGER NOT NULL DEFAULT 20,
+                last_run_at TIMESTAMP,
+                last_error TEXT NOT NULL DEFAULT '',
+                settings_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS growth_signals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id INTEGER,
+                metric TEXT NOT NULL,
+                value REAL NOT NULL,
+                arm TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_growth_signals_domain "
+            "ON growth_signals(domain, created_at)"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS growth_loop_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                loop_name TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK(status IN ('ok', 'skipped', 'error')),
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                error TEXT NOT NULL DEFAULT '',
+                started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                finished_at TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS growth_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                loop_name TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                action TEXT NOT NULL,
+                before_json TEXT NOT NULL DEFAULT '{}',
+                after_json TEXT NOT NULL DEFAULT '{}',
+                evidence_json TEXT NOT NULL DEFAULT '{}',
+                confidence REAL NOT NULL DEFAULT 0,
+                actor TEXT NOT NULL DEFAULT 'growth_loop',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                reverted_at TIMESTAMP,
+                revert_reason TEXT NOT NULL DEFAULT ''
+            )"""
+        )
+        try:
+            conn.execute(
+                "ALTER TABLE social_clip_posts ADD COLUMN experiment_arm TEXT NOT NULL DEFAULT ''"
+            )
+        except sqlite3.OperationalError:
+            pass
+
+    @staticmethod
     def _migration_060_social_handoff_status(conn: sqlite3.Connection) -> None:
         """Allow a post to be handed to an external publisher (Make) safely."""
         conn.execute("PRAGMA foreign_keys = OFF")
@@ -2351,6 +2422,7 @@ class SchemaManager:
             (58, "social_post_trim", SchemaManager._migration_058_social_post_trim),
             (59, "social_provider_apps", SchemaManager._migration_059_social_provider_apps),
             (60, "social_handoff_status", SchemaManager._migration_060_social_handoff_status),
+            (61, "growth_loops", SchemaManager._migration_061_growth_loops),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

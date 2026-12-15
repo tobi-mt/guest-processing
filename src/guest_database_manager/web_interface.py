@@ -104,6 +104,8 @@ from guest_database_manager.first_party_publisher import (
     WordPressPublisher,
 )
 from guest_database_manager.social_media import SocialMediaStore, parse_range
+from guest_database_manager.growth_loops import GrowthLoops
+from guest_database_manager.social_ingest import audience_timezone
 from guest_database_manager.social_ingest import SocialIngest, SocialIngestError
 from guest_database_manager.social_providers import (
     FacebookPublisher,
@@ -973,6 +975,7 @@ class GuestWebService:
         self.social_media = SocialMediaStore(self.db_path)
         self.social_ingest = SocialIngest(self.db_path)
         self.provider_apps = ProviderAppStore(self.db_path)
+        self.growth_loops = GrowthLoops(self.db_path)
         self.youtube_attribution = YouTubeAttributionCollector(
             self.db_path,
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
@@ -1323,6 +1326,10 @@ class GuestWebService:
                         self._refresh_social_metrics()
                     except Exception:
                         logger.exception("Social Studio metrics refresh failed")
+                    try:
+                        self.growth_loops.run_if_due(every_hours=6.0)
+                    except Exception:
+                        logger.exception("Growth loop cycle failed")
                     for row in (self.social_studio.recent_posted(limit=10) if client else []):
                         try:
                             provider_post = client.get_post(f"social-clip:{row['id']}")
@@ -1450,6 +1457,16 @@ class GuestWebService:
             )
             self.social_ingest.learn_from_post(
                 platform=str(post["platform"]), posted_at=posted_at, score=score
+            )
+            local = posted_at.astimezone(audience_timezone())
+            self.growth_loops.record_signal(
+                domain="social",
+                entity_type="social_post",
+                entity_id=int(post["id"]),
+                metric="score",
+                value=score,
+                arm=f"{post['platform']}|{local.weekday()}|{local.hour}",
+                source=str(post["platform"]),
             )
             measured += 1
         return measured
@@ -10368,6 +10385,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"clips": self.service.social_studio.completed_clips()})
             return
 
+        if request_path == "/api/growth/overview":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.growth_loops.overview())
+            return
+
         if request_path == "/api/social/ingest":
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
@@ -11325,6 +11349,28 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     int(clip_text), str(payload.get("guest_name") or ""), actor=actor
                 )
             except SocialIngestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path == "/api/growth/cycle":
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            self._send_json(HTTPStatus.OK, self.service.growth_loops.run_cycle())
+            return
+
+        if self.path.startswith("/api/growth/loops/") and self.path.endswith("/status"):
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            name = self.path[len("/api/growth/loops/"):-len("/status")].strip("/")
+            payload = self._read_json_payload()
+            actor = str((self._session_claims() or {}).get("sub") or "dashboard")
+            try:
+                result = self.service.growth_loops.set_status(
+                    name, str(payload.get("status") or ""), actor=actor
+                )
+            except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, result)
@@ -12879,7 +12925,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             return "viewer"
         if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
-            "/api/social/posts/cancel", "/api/social/accounts", "/api/social/ingest"}:
+            "/api/social/posts/cancel", "/api/social/accounts", "/api/social/ingest",
+            "/api/growth/cycle"}:
+            return "admin"
+        if path.startswith("/api/growth/loops/"):
             return "admin"
         if path.startswith("/api/social/clips/") and path.endswith("/assign"):
             return "admin"
