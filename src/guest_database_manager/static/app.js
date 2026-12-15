@@ -1674,10 +1674,10 @@ function renderGuests(payload) {
               method: "POST",
               body: JSON.stringify({}),
             });
-            const planningLink = `/planning?guest_id=${encodeURIComponent(guest.id)}&episode_id=${encodeURIComponent(episode.id || "")}`;
+            const planningLink = `/planning?guest_id=${encodeURIComponent(guest.id)}&episode_id=${encodeURIComponent(episode.id || "")}&source=dashboard&action=thank_you`;
             activeGuestActionFeedback = {
               guestId: guest.id,
-              text: `${guest.full_name || "Guest"} is ready in Planning. Open the planning page to confirm the interview date and release details.`,
+              text: `${guest.full_name || "Guest"} is ready in Planning. Open Planning to confirm the interview date, preview the thank-you email, and review release details.`,
               tone: "success",
               link: planningLink,
               linkLabel: "Open Planning",

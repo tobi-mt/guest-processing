@@ -228,7 +228,7 @@ def test_weekly_confirmations_uses_one_empty_state_message() -> None:
     javascript = (STATIC_ROOT / "operations.js").read_text(encoding="utf-8")
 
     assert javascript.count("No reminder emails are due for this week.") == 1
-    assert "operations.js?v=20261203.2" in html
+    assert "operations.js?v=20261215.1" in html
 
 
 def test_ai_email_tailoring_exposes_working_success_and_failure_feedback() -> None:
@@ -478,7 +478,7 @@ def test_scheduling_intelligence_sidebar_never_requires_horizontal_scrolling() -
     html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
     styles = (STATIC_ROOT / "operations.css").read_text(encoding="utf-8")
 
-    assert 'operations.css?v=20261120.2' in html
+    assert 'operations.css?v=20261215.1' in html
     assert "overflow-x: hidden;\n  overflow-y: auto;" in styles
     assert (
         '.operations-form-panel > .workspace-panel[data-planning-panel="scheduling_intelligence"] .guest-form {\n'
@@ -682,8 +682,8 @@ def test_learning_console_exposes_shadow_progress_and_safe_automation() -> None:
     html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
     javascript = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
     assert 'id="learning-shadow-cycle"' in html
-    assert "planning.js?v=20261206.4" in html
-    assert "operations.css?v=20261120.2" in html
+    assert "planning.js?v=20261215.2" in html
+    assert "operations.css?v=20261215.1" in html
     assert '"/api/recommendation-learning/shadow-cycle"' in javascript
     assert "credible target" in javascript
 
@@ -767,7 +767,7 @@ def test_dashboard_defaults_to_all_guests_and_needs_review_uses_canonical_stage(
     assert 'class="preset-chip" data-guest-preset="needs_review"' in html
     assert 'let activeGuestPreset = "all";' in javascript
     assert 'guest.workflow?.stage === "review"' in javascript
-    assert 'app.js?v=20261203.1' in html
+    assert 'app.js?v=20261215.1' in html
 
 
 def test_schedule_dialog_uses_native_modal_and_restores_focus() -> None:
@@ -844,7 +844,7 @@ def test_planning_separates_daily_decisions_from_data_administration() -> None:
     assert html.count('data-planning-panel="data_tools"') == 2
     assert "Episode data and recommendation safeguards" in html
     assert "Use the right tool for the job" in html
-    assert "intermediate steps are not required" in html
+    assert "Status overrides are for legacy repair only." in html
     scheduling_start = html.index('data-planning-panel="scheduling_intelligence"')
     data_tools_start = html.index('data-planning-panel="data_tools"')
     assert 'id="episode-import-form"' not in html[scheduling_start:data_tools_start]
@@ -972,3 +972,39 @@ def test_public_booking_and_availability_edge_states_are_accessible() -> None:
     assert "clip: rect(0, 0, 0, 0)" in booking_css
     assert 'aria-label="Recording time"' in availability_js
     assert "recording time ${index + 1}" in availability_js
+
+
+def test_planning_form_autofills_dates_and_hides_status_overrides_in_advanced() -> None:
+    planning_html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
+    planning_js = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
+
+    release_section = planning_html.split('data-episode-section="release"', 1)[1].split("</details>", 1)[0]
+    assert 'name="release_status"' not in release_section
+    assert 'name="production_status"' not in release_section
+    assert 'name="promotion_status"' not in release_section
+    governance_section = planning_html.split("Governance and advanced controls", 1)[1].split("</details>", 1)[0]
+    assert 'name="release_status"' in governance_section
+    assert 'name="production_status"' in governance_section
+    assert 'name="promotion_status"' in governance_section
+    assert "Status overrides are for legacy repair only." in planning_html
+    assert "When the guest conversation took place." in planning_html
+    assert "When the audio or video was actually captured." in planning_html
+    assert "function localTodayDateInput()" in planning_js
+    assert "episodeForm.elements.interview_date.value = today;" in planning_js
+    assert "episodeForm.elements.recording_date.value = today;" in planning_js
+    assert 'episodeRecordingDateInput.dataset.linked' in planning_js
+
+
+def test_planning_handoff_focuses_guest_card_and_exposes_thank_you_preview() -> None:
+    planning_js = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
+    dashboard_js = (STATIC_ROOT / "app.js").read_text(encoding="utf-8")
+    operations_js = (STATIC_ROOT / "operations.js").read_text(encoding="utf-8")
+
+    focus_function = planning_js[planning_js.index("async function applyEpisodeFocusFromUrl"):planning_js.index("async function loadPlanning")]
+    assert "loadEpisodeIntoForm" not in focus_function
+    assert "focusEpisodeCard(episode.id" in focus_function
+    assert "observeThankYouPreview" in focus_function
+    assert "data-episode-quick-thanks" in planning_js
+    assert "Preview Thank You" in planning_js
+    assert "source=dashboard&action=thank_you" in dashboard_js
+    assert "source=operations&action=thank_you" in operations_js

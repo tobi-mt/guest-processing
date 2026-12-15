@@ -1714,6 +1714,25 @@
   background: rgba(196, 61, 0, 0.055);
 }
 
+.episode-next-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 700px) {
+  .episode-next-action-buttons {
+    justify-content: flex-start;
+  }
+}
+
+.operations-card.episode-card-highlight {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(255, 100, 34, 0.28), var(--shadow);
+  scroll-margin-top: 84px;
+}
+
 .episode-next-action.urgent {
   border-color: rgba(153, 74, 39, 0.24);
   background: rgba(153, 74, 39, 0.07);

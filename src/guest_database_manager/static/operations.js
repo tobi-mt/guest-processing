@@ -1272,7 +1272,7 @@ function renderInterviews(interviews, totalCount) {
         activeInterviewActionFeedback = { id: interview.id, text: successText, tone: "success" };
         actionFeedbackNode.innerHTML = actionFeedbackMarkup(activeInterviewActionFeedback);
         setMessage(interviewMessage, successText, "success");
-        const planningTarget = `/planning?episode_id=${encodeURIComponent(episode.id)}&source=operations&q=${encodeURIComponent(
+        const planningTarget = `/planning?episode_id=${encodeURIComponent(episode.id)}&source=operations&action=thank_you&q=${encodeURIComponent(
           episode.guest_name || episode.guest_email || episode.episode_title || "",
         )}`;
         window.location.assign(planningTarget);

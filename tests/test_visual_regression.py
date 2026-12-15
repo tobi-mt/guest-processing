@@ -556,3 +556,101 @@ def test_booking_invitation_state_is_clean_and_accessible(visual_server):
             assert page.evaluate("document.documentElement.scrollWidth - innerWidth") == 0
             page.close()
         browser.close()
+
+
+def test_planning_episode_form_autofills_linked_dates_and_keeps_statuses_advanced(visual_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        browser_errors = []
+        page.on("console", lambda message: browser_errors.append(message.text) if message.type == "error" else None)
+        page.on("pageerror", lambda error: browser_errors.append(str(error)))
+        page.goto(f"{visual_server}/dashboard-login")
+        page.get_by_label("Username").fill("visual-qa")
+        page.get_by_label("Password").fill("local-only")
+        page.get_by_role("button", name="Sign In").click()
+        page.wait_for_url(f"{visual_server}/dashboard")
+        page.goto(f"{visual_server}/planning", wait_until="domcontentloaded")
+        page.wait_for_function("() => !document.body.classList.contains('page-loading') && document.querySelector('#episode-editor-create')")
+        page.locator("#episode-editor-create").click()
+        page.wait_for_selector("#episode-editor-modal:not(.hidden) #episode-form")
+        today = page.evaluate("""() => {
+          const d = new Date();
+          return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+        }""")
+        values = page.evaluate("""() => {
+          const form = document.querySelector('#episode-form');
+          return {
+            interview: form.elements.interview_date.value,
+            recording: form.elements.recording_date.value,
+            releaseSectionStatuses: [...form.querySelectorAll('[data-episode-section="release"] select')].map(el => el.name),
+            advancedStatuses: [...form.querySelectorAll('.planning-advanced select')].map(el => el.name),
+          };
+        }""")
+        assert values["interview"] == today
+        assert values["recording"] == today
+        assert "release_status" not in values["releaseSectionStatuses"]
+        assert "production_status" not in values["releaseSectionStatuses"]
+        assert "promotion_status" not in values["releaseSectionStatuses"]
+        assert {"release_status", "production_status", "promotion_status"} <= set(values["advancedStatuses"])
+        page.locator('#episode-form [data-episode-section="release"] summary').click()
+        page.locator('#episode-form [name="interview_date"]').fill("2026-11-02")
+        assert page.locator('#episode-form [name="recording_date"]').input_value() == "2026-11-02"
+        page.locator('#episode-form [name="recording_date"]').fill("2026-11-04")
+        page.locator('#episode-form [name="interview_date"]').fill("2026-11-03")
+        assert page.locator('#episode-form [name="recording_date"]').input_value() == "2026-11-04"
+        assert browser_errors == []
+        browser.close()
+
+
+def test_planning_handoff_shows_guest_entry_and_thank_you_preview(visual_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        browser_errors = []
+        page.on("console", lambda message: browser_errors.append(message.text) if message.type == "error" else None)
+        page.on("pageerror", lambda error: browser_errors.append(str(error)))
+        page.goto(f"{visual_server}/dashboard-login")
+        page.get_by_label("Username").fill("visual-qa")
+        page.get_by_label("Password").fill("local-only")
+        page.get_by_role("button", name="Sign In").click()
+        page.wait_for_url(f"{visual_server}/dashboard")
+
+        episode = page.evaluate("""async () => {
+          const csrf = decodeURIComponent((document.cookie.match(/(?:^|;\\s*)dashboard_csrf=([^;]+)/) || [])[1] || '');
+          const response = await fetch('/api/episodes', {
+            method: 'POST', credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+            body: JSON.stringify({guest_name: 'Visual Thanks Guest', guest_email: 'visual-thanks@example.test', episode_title: 'Visual Thanks Episode'}),
+          });
+          return response.json();
+        }""")
+        page.goto(
+            f"{visual_server}/planning?episode_id={episode['id']}&source=operations&action=thank_you&q=Visual%20Thanks%20Guest",
+            wait_until="domcontentloaded",
+        )
+        page.wait_for_selector(f"#episode-list .operations-card[data-episode-id='{episode['id']}']")
+        page.wait_for_selector("#episode-list [data-episode-appreciation-preview]:not(.hidden) [data-appreciation-subject]")
+        assert page.locator("#episode-editor-modal").evaluate("el => el.classList.contains('hidden')")
+        card = page.locator(f"#episode-list .operations-card[data-episode-id='{episode['id']}']")
+        assert "episode-card-highlight" in card.get_attribute("class")
+        assert card.locator("details.episode-card-disclosure").evaluate("el => el.open")
+        assert card.locator("[data-episode-quick-thanks]").is_visible()
+        assert "use this guest entry" not in page.locator("#episode-message").inner_text().lower()
+        assert page.locator("#episode-message").inner_text().strip()
+
+        # Editing in the full editor should return the operator to the same visible card.
+        card.locator("[data-episode-action='form']").click()
+        page.wait_for_selector("#episode-editor-modal:not(.hidden) #episode-form")
+        page.locator('#episode-form [name="episode_title"]').fill("Visual Thanks Episode Updated")
+        page.locator("#episode-submit-button").click()
+        page.wait_for_function("() => document.querySelector('#episode-editor-modal').classList.contains('hidden')")
+        updated = page.locator(f"#episode-list .operations-card[data-episode-id='{episode['id']}']")
+        assert updated.is_visible()
+        assert updated.get_by_text("Visual Thanks Episode Updated").first.is_visible()
+        assert "episode-card-highlight" in updated.get_attribute("class")
+        assert updated.locator("details.episode-card-disclosure").evaluate("el => el.open")
+        assert browser_errors == []
+        browser.close()

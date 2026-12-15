@@ -109,6 +109,7 @@ let visibleRecommendationCount = 6;
 let visibleEpisodeCount = 10;
 let pendingEpisodeIdFromUrl = null;
 let pendingEpisodeActionFromUrl = "";
+let pendingEpisodeSourceFromUrl = "";
 let pendingPlanningSuccessMessage = "";
 let activePlanningTab = "release_planning";
 let aiCopilotHydrationInFlight = false;
@@ -634,6 +635,14 @@ function formatDateTime(value) {
 function formatDateForDateInput(value) {
   if (!value) return "";
   return String(value).slice(0, 10);
+}
+
+function localTodayDateInput() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
 }
 
 function formatDateForDateTimeInput(value) {
@@ -1752,6 +1761,10 @@ function resetEpisodeForm() {
   episodeForm.elements.production_status.value = "idea";
   episodeForm.elements.promotion_status.value = "unknown";
   episodeForm.elements.editorial_disposition.value = "active";
+  const today = localTodayDateInput();
+  episodeForm.elements.interview_date.value = today;
+  episodeForm.elements.recording_date.value = today;
+  episodeForm.elements.recording_date.dataset.linked = "true";
   episodeForm.elements.priority_score.value = String(clampPriorityScore(suggestPriorityScoreForEpisode({}), 3));
   episodeForm.elements.legacy_episode_number.value = computeNextLegacyEpisodeNumber(latestPlanningPayload.episodes || []);
   episodeSubmitButton.textContent = "Save Episode";
@@ -1884,8 +1897,13 @@ function loadEpisodeIntoForm(episode, { releaseDate = "", releaseStatus = "" } =
   episodeForm.elements.format_type.value = episode.format_type || "";
   episodeForm.elements.primary_pillar.value = episode.primary_pillar || "";
   episodeForm.elements.secondary_pillar.value = episode.secondary_pillar || "";
-  episodeForm.elements.interview_date.value = formatDateForDateInput(episode.interview_date);
-  episodeForm.elements.recording_date.value = formatDateForDateInput(episode.recording_date);
+  const interviewDate = formatDateForDateInput(episode.interview_date);
+  const recordingDate = formatDateForDateInput(episode.recording_date);
+  const effectiveInterviewDate = interviewDate || recordingDate;
+  const effectiveRecordingDate = recordingDate || interviewDate;
+  episodeForm.elements.interview_date.value = effectiveInterviewDate;
+  episodeForm.elements.recording_date.value = effectiveRecordingDate;
+  episodeForm.elements.recording_date.dataset.linked = effectiveRecordingDate && effectiveRecordingDate === effectiveInterviewDate ? "true" : "false";
   episodeForm.elements.owner.value = episode.owner || "";
   episodeForm.elements.release_date.value = formatDateForDateTimeInput(releaseDate || episode.release_date);
   episodeForm.elements.release_status.value = effectiveReleaseStatus;
@@ -1931,30 +1949,35 @@ function renderEpisodeInlineEditor(container, episode) {
       ${createFieldMarkup("Guest Email", `<input name="guest_email" type="text" inputmode="email" autocapitalize="off" spellcheck="false" value="${escapeHtml(episode.guest_email || "")}" />`)}
       ${createFieldMarkup("Category", `<input name="category" type="text" list="episode-category-options" value="${escapeHtml(episode.category || "")}" />`)}
       ${createFieldMarkup("Release Date", `<input name="release_date" type="datetime-local" value="${formatDateForDateTimeInput(episode.release_date)}" />`)}
-      ${createFieldMarkup("Release Status", `
-        <select name="release_status">
-          <option value="unplanned" ${normalizeText(episode.release_status) === "unplanned" ? "selected" : ""}>Unplanned</option>
-          <option value="scheduled" ${normalizeText(episode.release_status) === "scheduled" ? "selected" : ""}>Scheduled</option>
-          <option value="released" ${normalizeText(episode.release_status) === "released" ? "selected" : ""}>Released</option>
-        </select>
-      `)}
-      ${createFieldMarkup("Production", `
-        <select name="production_status">
-          <option value="idea" ${normalizeText(episode.production_status) === "idea" ? "selected" : ""}>Idea</option>
-          <option value="recorded" ${normalizeText(episode.production_status) === "recorded" ? "selected" : ""}>Recorded</option>
-          <option value="editing" ${normalizeText(episode.production_status) === "editing" ? "selected" : ""}>Editing</option>
-          <option value="ready" ${normalizeText(episode.production_status) === "ready" ? "selected" : ""}>Ready</option>
-          <option value="released" ${normalizeText(episode.production_status) === "released" ? "selected" : ""}>Released</option>
-        </select>
-      `)}
-      ${createFieldMarkup("Promotion", `
-        <select name="promotion_status">
-          <option value="unknown" ${normalizeText(episode.promotion_status) === "unknown" ? "selected" : ""}>Unknown</option>
-          <option value="needs_assets" ${normalizeText(episode.promotion_status) === "needs_assets" ? "selected" : ""}>Needs Assets</option>
-          <option value="ready" ${normalizeText(episode.promotion_status) === "ready" ? "selected" : ""}>Ready</option>
-          <option value="released" ${normalizeText(episode.promotion_status) === "released" ? "selected" : ""}>Released</option>
-        </select>
-      `)}
+      <details class="planning-advanced full-width">
+        <summary>Status overrides (legacy repair)</summary>
+        <div class="planning-advanced-grid">
+          ${createFieldMarkup("Release Status", `
+            <select name="release_status">
+              <option value="unplanned" ${normalizeText(episode.release_status) === "unplanned" ? "selected" : ""}>Unplanned</option>
+              <option value="scheduled" ${normalizeText(episode.release_status) === "scheduled" ? "selected" : ""}>Scheduled</option>
+              <option value="released" ${normalizeText(episode.release_status) === "released" ? "selected" : ""}>Released</option>
+            </select>
+          `)}
+          ${createFieldMarkup("Production", `
+            <select name="production_status">
+              <option value="idea" ${normalizeText(episode.production_status) === "idea" ? "selected" : ""}>Idea</option>
+              <option value="recorded" ${normalizeText(episode.production_status) === "recorded" ? "selected" : ""}>Recorded</option>
+              <option value="editing" ${normalizeText(episode.production_status) === "editing" ? "selected" : ""}>Editing</option>
+              <option value="ready" ${normalizeText(episode.production_status) === "ready" ? "selected" : ""}>Ready</option>
+              <option value="released" ${normalizeText(episode.production_status) === "released" ? "selected" : ""}>Released</option>
+            </select>
+          `)}
+          ${createFieldMarkup("Promotion", `
+            <select name="promotion_status">
+              <option value="unknown" ${normalizeText(episode.promotion_status) === "unknown" ? "selected" : ""}>Unknown</option>
+              <option value="needs_assets" ${normalizeText(episode.promotion_status) === "needs_assets" ? "selected" : ""}>Needs Assets</option>
+              <option value="ready" ${normalizeText(episode.promotion_status) === "ready" ? "selected" : ""}>Ready</option>
+              <option value="released" ${normalizeText(episode.promotion_status) === "released" ? "selected" : ""}>Released</option>
+            </select>
+          `)}
+        </div>
+      </details>
       ${createFieldMarkup("Priority", `<input name="priority_score" type="number" min="0" max="10" step="0.5" value="${clampPriorityScore(episode.priority_score, suggestPriorityScoreForEpisode(episode))}" />`)}
       ${createFieldMarkup("Disposition", `
         <select name="editorial_disposition">
@@ -2429,7 +2452,10 @@ function renderEpisodes(episodes, totalCount, episodeNumberMap) {
           <h4>${escapeHtml(nextAction.label)}</h4>
           <p>${escapeHtml(nextAction.reason)}</p>
         </div>
-        <button type="button" class="primary-button" data-episode-primary-action="${escapeHtml(nextAction.action)}">${escapeHtml(nextAction.button)}</button>
+        <div class="episode-next-action-buttons">
+          ${hasEmail ? `<button type="button" class="secondary-button" data-episode-quick-thanks>Preview Thank You</button>` : ""}
+          <button type="button" class="primary-button" data-episode-primary-action="${escapeHtml(nextAction.action)}">${escapeHtml(nextAction.button)}</button>
+        </div>
       </div>
       <details class="episode-card-disclosure">
         <summary>Details, evidence, and all actions</summary>
@@ -2439,6 +2465,7 @@ function renderEpisodes(episodes, totalCount, episodeNumberMap) {
           <span>Email: ${renderLinkedValue(episode.guest_email)}</span>
           <span>Website: ${renderLinkedValue(episode.website)}</span>
           <span>Interviewed: ${formatDateTime(episode.interview_date)}</span>
+          <span>Recorded: ${formatDateTime(episode.recording_date)}</span>
           <span>Disposition: ${escapeHtml(episode.editorial_disposition || "active")}</span>
           <span>Priority: ${episode.priority_score ?? 0}</span>
           <span>Show Notes: ${renderLinkedValue(episode.show_notes_url, "Missing")}</span>
@@ -2508,6 +2535,7 @@ function renderEpisodes(episodes, totalCount, episodeNumberMap) {
     const previewReleaseButton = card.querySelector("[data-episode-action='preview-release-email']");
     const sendReleaseButton = card.querySelector("[data-episode-action='send-release-email']");
     const deleteButton = card.querySelector("[data-episode-action='delete']");
+    const quickThanksButton = card.querySelector("[data-episode-quick-thanks]");
     const primaryActionButton = card.querySelector("[data-episode-primary-action]");
     const editorNode = card.querySelector("[data-episode-editor]");
     const actionFeedbackNode = card.querySelector(".card-action-feedback");
@@ -2667,6 +2695,12 @@ function renderEpisodes(episodes, totalCount, episodeNumberMap) {
       editorNode.classList.remove("hidden");
       renderEpisodeInlineEditor(editorNode, episode);
     }
+    quickThanksButton?.addEventListener("click", () => {
+      const disclosure = card.querySelector("details.episode-card-disclosure");
+      if (disclosure) disclosure.open = true;
+      observeThankYouPreview(appreciationPreviewNode);
+      previewAppreciationButton?.click();
+    });
     if (previewAppreciationButton) {
       previewAppreciationButton.addEventListener("click", async () => {
         if (!episode.guest_email) {
@@ -3021,6 +3055,7 @@ function renderRecommendations(recommendations, totalCount, episodeNumberMap) {
           <span>${episodeNumberLabel}</span>
           <span>Category: ${escapeHtml(episode.category || "Not set")}</span>
           <span>Interviewed: ${formatDateTime(episode.interview_date)}</span>
+          <span>Recorded: ${formatDateTime(episode.recording_date)}</span>
           <span>Production: ${escapeHtml(episode.production_status || "idea")}</span>
           <span>Promo: ${escapeHtml(episode.promotion_status || "unknown")}</span>
           <span>Pillar: ${escapeHtml(episode.editorial_fit?.pillar || "Not classified")}</span>
@@ -3578,14 +3613,52 @@ async function hydrateAiSchedulingCopilot() {
   }
 }
 
+function observeThankYouPreview(previewNode) {
+  if (!previewNode) return;
+  const reveal = () => {
+    if (previewNode.classList.contains("hidden") || !previewNode.innerHTML.trim()) {
+      return false;
+    }
+    previewNode.scrollIntoView({ behavior: "smooth", block: "center" });
+    previewNode.querySelector("input, textarea, button")?.focus({ preventScroll: true });
+    return true;
+  };
+  if (reveal()) return;
+  const observer = new MutationObserver(() => {
+    if (reveal()) observer.disconnect();
+  });
+  observer.observe(previewNode, { attributes: true, childList: true, subtree: true });
+  window.setTimeout(() => observer.disconnect(), 8000);
+}
+
+function focusEpisodeCard(episodeId, { openDetails = true, previewThankYou = false } = {}) {
+  const card = episodeList.querySelector(`.operations-card[data-episode-id="${String(episodeId)}"]`);
+  if (!card) return null;
+  const disclosure = card.querySelector("details.episode-card-disclosure");
+  if (disclosure && openDetails) disclosure.open = true;
+  card.classList.add("episode-card-highlight");
+  card.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (previewThankYou) {
+    const previewNode = card.querySelector("[data-episode-appreciation-preview]");
+    const previewButton = card.querySelector("[data-episode-action='preview-appreciation']");
+    if (previewNode && previewButton && !previewButton.disabled) {
+      observeThankYouPreview(previewNode);
+      previewButton.click();
+    }
+  }
+  return card;
+}
+
 async function applyEpisodeFocusFromUrl() {
   if (!pendingEpisodeIdFromUrl) {
     return;
   }
   const requestedEpisodeId = pendingEpisodeIdFromUrl;
   const requestedAction = pendingEpisodeActionFromUrl;
+  const requestedSource = pendingEpisodeSourceFromUrl;
   pendingEpisodeIdFromUrl = null;
   pendingEpisodeActionFromUrl = "";
+  pendingEpisodeSourceFromUrl = "";
   const episode = (latestPlanningPayload.episodes || []).find(
     (item) => String(item.id || "") === String(requestedEpisodeId),
   );
@@ -3602,10 +3675,33 @@ async function applyEpisodeFocusFromUrl() {
     pendingPlanningSuccessMessage = "";
     return;
   }
-  const fullEpisode = await hydrateEpisodeForEditing(episode);
-  loadEpisodeIntoForm(fullEpisode);
+  const visibleEpisodes = filterEpisodes(latestPlanningPayload.episodes || []);
+  const visibleIndex = visibleEpisodes.findIndex((item) => String(item.id || "") === String(episode.id || ""));
+  if (visibleIndex >= visibleEpisodeCount) {
+    visibleEpisodeCount = visibleIndex + 1;
+    renderPlanning();
+  }
+  const shouldPreviewThankYou = requestedAction === "thank_you"
+    || ["operations", "dashboard"].includes(requestedSource);
+  const card = focusEpisodeCard(episode.id, { previewThankYou: false });
+  if (!card) {
+    throw new Error("The requested episode is not visible in the current release-planning view.");
+  }
+  const previewButton = card.querySelector("[data-episode-action='preview-appreciation']");
+  const previewNode = card.querySelector("[data-episode-appreciation-preview]");
+  let previewStarted = false;
+  if (shouldPreviewThankYou && previewButton && previewNode && !previewButton.disabled) {
+    observeThankYouPreview(previewNode);
+    previewButton.click();
+    previewStarted = true;
+  }
   if (pendingPlanningSuccessMessage) {
     setMessage(episodeMessage, pendingPlanningSuccessMessage, "success");
+  } else if (previewStarted) {
+    setMessage(episodeMessage, "Review the guest entry and preview the thank-you email below.", "success");
+  }
+  if (shouldPreviewThankYou && !previewStarted) {
+    setMessage(episodeMessage, "This episode needs a guest email before the thank-you email can be previewed.", "warning");
   }
   pendingPlanningSuccessMessage = "";
 }
@@ -3781,6 +3877,7 @@ if (episodeForm && episodeSubmitButton) {
       closeEpisodeEditor({ restoreFocus: false });
       setMessage(episodeMessage, episodeId ? "Episode updated." : "Episode saved.", "success");
       renderPlanning();
+      window.requestAnimationFrame(() => focusEpisodeCard(savedEpisode.id, { openDetails: true }));
       refreshPlanningQuietly();
     } catch (error) {
       console.error("Episode save error:", error);
@@ -4034,13 +4131,16 @@ function applyUrlState() {
   if (episodeId) {
     pendingEpisodeIdFromUrl = episodeId;
     pendingEpisodeActionFromUrl = action || "";
+    pendingEpisodeSourceFromUrl = source || "";
     if (action === "release_heads_up") visibleEpisodeCount = Number.MAX_SAFE_INTEGER;
     activeEpisodePreset = "all";
     activePlanningTab = "release_planning";
     pendingPlanningSuccessMessage =
       source === "operations"
-        ? "Interview moved into planning. You can finish the episode details here and send the thank-you email when ready."
-        : "";
+        ? "Interview moved into planning. Review the guest entry and send the thank-you email when ready."
+        : action === "thank_you" || source === "dashboard"
+          ? "Guest moved into planning. Review the episode and preview the thank-you email below."
+          : "";
   }
   if (tab && planningTabButtons.some((button) => button.dataset.planningTab === tab)) {
     activePlanningTab = tab;
@@ -4064,9 +4164,24 @@ episodeForm.elements.outreach_plan.value = JSON.stringify(normalizeOutreachPlan(
 
 const episodeGuestNameInput = episodeForm.elements.guest_name;
 const episodeTitleInput = episodeForm.elements.episode_title;
+const episodeInterviewDateInput = episodeForm.elements.interview_date;
+const episodeRecordingDateInput = episodeForm.elements.recording_date;
 
 episodeTitleInput.addEventListener("input", () => {
   delete episodeTitleInput.dataset.autofilled;
+});
+
+episodeInterviewDateInput.addEventListener("input", () => {
+  if (!episodeRecordingDateInput.value || episodeRecordingDateInput.dataset.linked !== "false") {
+    episodeRecordingDateInput.value = episodeInterviewDateInput.value;
+    episodeRecordingDateInput.dataset.linked = "true";
+  }
+});
+
+episodeRecordingDateInput.addEventListener("input", () => {
+  episodeRecordingDateInput.dataset.linked = episodeRecordingDateInput.value && episodeRecordingDateInput.value !== episodeInterviewDateInput.value
+    ? "false"
+    : "true";
 });
 
 episodeGuestNameInput.addEventListener("input", () => {
