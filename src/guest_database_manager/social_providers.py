@@ -221,6 +221,34 @@ class YouTubePublisher:
             raise PublisherError("This Google account has no YouTube channel.")
         return {"id": items[0].get("id"), "title": (items[0].get("snippet") or {}).get("title")}
 
+    def metrics(self, video_id: str) -> Dict[str, Any]:
+        """Read public statistics for an uploaded video."""
+        target = _text(video_id)
+        if not target:
+            raise PublisherError("A video id is required.")
+        token = self.oauth.refresh(self.refresh_token)
+        try:
+            response = requests.get(
+                "https://www.googleapis.com/youtube/v3/videos",
+                params={"part": "statistics", "id": target},
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("YouTube metrics could not be read.") from exc
+        if not response.ok:
+            raise PublisherError(f"YouTube metrics failed (HTTP {response.status_code}).")
+        items = (response.json() or {}).get("items") or []
+        if not items:
+            raise PublisherError("YouTube did not return that video.")
+        stats = items[0].get("statistics") or {}
+        def number(key: str) -> int:
+            try:
+                return int(stats.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+        return {"views": number("viewCount"), "likes": number("likeCount"), "comments": number("commentCount")}
+
     def upload(
         self,
         *,

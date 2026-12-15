@@ -105,3 +105,23 @@ def test_youtube_channel_requires_a_channel(monkeypatch):
 
     with pytest.raises(Exception):
         publisher.channel()
+
+
+def test_youtube_metrics_reads_video_statistics(monkeypatch):
+    def fake_post(url, **kwargs):
+        return FakeResponse({"access_token": "token"})
+
+    def fake_get(url, **kwargs):
+        assert "youtube/v3/videos" in url
+        return FakeResponse({"items": [{"statistics": {"viewCount": "1200", "likeCount": "45", "commentCount": "7"}}]})
+
+    monkeypatch.setattr("guest_database_manager.social_providers.requests.post", fake_post)
+    monkeypatch.setattr("guest_database_manager.social_providers.requests.get", fake_get)
+    publisher = YouTubePublisher(
+        {"refresh_token": "refresh"},
+        app={"client_id": "cid", "client_secret": "secret"},
+    )
+
+    stats = publisher.metrics("abc123")
+
+    assert stats == {"views": 1200, "likes": 45, "comments": 7}

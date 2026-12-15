@@ -1433,19 +1433,40 @@ class GuestWebService:
     def _refresh_social_metrics(self) -> int:
         """Measure posted clips and feed the best-time model."""
         measured = 0
-        accounts = [
-            account for account in self.social_accounts.list()
-            if account["platform"] == "bluesky" and account["status"] == "connected"
-        ]
+        accounts = {
+            account["platform"]: account for account in self.social_accounts.list()
+            if account["platform"] in {"bluesky", "youtube"} and account["status"] == "connected"
+        }
         if not accounts:
             return 0
-        publisher = BlueskyPublisher(self.social_accounts.credentials(int(accounts[0]["id"])))
-        for post in self.social_studio.posts_needing_metrics(limit=5):
+        bluesky = (
+            BlueskyPublisher(self.social_accounts.credentials(int(accounts["bluesky"]["id"])))
+            if "bluesky" in accounts else None
+        )
+        youtube = None
+        if "youtube" in accounts:
+            app = self.provider_apps.get("youtube")
+            if app:
+                youtube = YouTubePublisher(
+                    self.social_accounts.credentials(int(accounts["youtube"]["id"])), app=app
+                )
+        for post in self.social_studio.posts_needing_metrics(limit=10):
+            platform = str(post.get("platform") or "").lower()
+            provider_id = str(post.get("provider_post_id") or "")
             try:
-                counts = publisher.metrics(str(post.get("provider_post_id") or ""))
+                if platform == "bluesky" and bluesky:
+                    counts = bluesky.metrics(provider_id)
+                    interactions = counts["likes"] * 3 + counts["reposts"] * 5 + counts["replies"] * 2
+                    extra = {}
+                elif platform == "youtube" and youtube:
+                    raw = youtube.metrics(provider_id)
+                    counts = {"likes": raw["likes"], "reposts": 0, "replies": raw["comments"]}
+                    interactions = raw["likes"] * 3 + raw["comments"] * 2 + raw["views"] / 50.0
+                    extra = {"views": raw["views"]}
+                else:
+                    continue
             except PublisherError:
                 continue
-            interactions = counts["likes"] * 3 + counts["reposts"] * 5 + counts["replies"] * 2
             score = min(2.0, 0.2 + interactions / 25.0)
             sent_at = str(post.get("sent_at") or "")
             try:
@@ -1471,7 +1492,7 @@ class GuestWebService:
                 value=score,
                 arm=f"{post['platform']}|{local.weekday()}|{local.hour}",
                 source=str(post["platform"]),
-                meta={"style": str(post.get("experiment_arm") or "default")},
+                meta={"style": str(post.get("experiment_arm") or "default"), **extra},
             )
             measured += 1
         return measured
