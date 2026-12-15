@@ -435,11 +435,13 @@ class SocialStudio:
                    FROM social_clips c
                    WHERE c.review_status = 'ok'
                      AND EXISTS (
-                       SELECT 1 FROM social_clip_posts p WHERE p.clip_id = c.id
+                       SELECT 1 FROM social_clip_posts p
+                       WHERE p.clip_id = c.id AND p.status IN ('posted', 'handed_off')
                      )
                      AND NOT EXISTS (
                        SELECT 1 FROM social_clip_posts p
-                       WHERE p.clip_id = c.id AND p.status NOT IN ('posted', 'handed_off')
+                       WHERE p.clip_id = c.id
+                         AND p.status NOT IN ('posted', 'handed_off', 'cancelled')
                      )
                    ORDER BY c.id"""
             ).fetchall()

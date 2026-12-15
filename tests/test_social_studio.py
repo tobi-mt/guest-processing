@@ -202,6 +202,14 @@ def test_completed_clips_lists_only_fully_published_clips(temp_db):
         )
         conn.commit()
 
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT INTO social_clip_posts (clip_id, platform, text, scheduled_for, status, idempotency_key)
+               VALUES (?, 'bluesky', 'old', '2026-12-01T09:00:00+00:00', 'cancelled', 'cancelled-extra')""",
+            (clips["GD - Done.mp4"],),
+        )
+        conn.commit()
+
     completed = studio.completed_clips()
 
     assert [row["source_filename"] for row in completed] == ["GD - Done.mp4"]
