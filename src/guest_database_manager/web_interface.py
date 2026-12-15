@@ -1467,6 +1467,7 @@ class GuestWebService:
                 value=score,
                 arm=f"{post['platform']}|{local.weekday()}|{local.hour}",
                 source=str(post["platform"]),
+                meta={"style": str(post.get("experiment_arm") or "default")},
             )
             measured += 1
         return measured

@@ -95,3 +95,77 @@ def test_run_if_due_skips_when_recently_run(temp_db):
     again = loops.run_if_due(every_hours=6.0)
 
     assert again["status"] == "skipped"
+
+
+def test_recommendations_loop_reads_recorded_outcomes(temp_db):
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    episode_id, _ = temp_db.upsert_episode(
+        {"guest_name": "Garth Delikan", "episode_title": "x", "release_date": "2026-12-15", "release_status": "scheduled"}
+    )
+    from guest_database_manager.db_connection import connect_database
+
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT INTO recommendation_outcomes
+               (episode_id, outcome_type, value, actor, source, idempotency_key, occurred_at)
+               VALUES (?, 'accepted', 1, 'tester', 'test', 'k1', datetime('now'))""",
+            (episode_id,),
+        )
+        conn.execute(
+            """INSERT INTO recommendation_outcomes
+               (episode_id, outcome_type, value, actor, source, idempotency_key, occurred_at)
+               VALUES (?, 'booked', 1, 'tester', 'test', 'k2', datetime('now'))""",
+            (episode_id,),
+        )
+        conn.commit()
+
+    result = loops.run_cycle()
+
+    loop = next(item for item in result["results"] if item["loop"] == "recommendations")
+    assert loop["status"] == "ok"
+    assert loop["outcomes"]["accepted"] == 1
+    assert loop["outcomes"]["booked"] == 1
+    assert loops.overview()["signals"]["recommendation"] >= 2
+
+
+def test_reach_loop_reads_metrics_audience_and_clicks(temp_db):
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    episode_id, _ = temp_db.upsert_episode(
+        {"guest_name": "Garth Delikan", "episode_title": "x", "release_date": "2026-12-15", "release_status": "scheduled"}
+    )
+    from guest_database_manager.db_connection import connect_database
+
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT INTO growth_metric_observations
+               (provider, metric_name, metric_value, unit, period_start, period_end,
+                source_reference, source_hash, observation_key, idempotency_key, actor)
+               VALUES ('spotify', 'downloads', 120, 'count', date('now'), date('now'),
+                       'test-ref', 'hash-1', 'ok1', 'ik1', 'tester')"""
+        )
+        conn.execute(
+            """INSERT INTO social_audience_snapshots (platform, account, snapshot_date, followers, source)
+               VALUES ('instagram', 'mirrortalk.podcast', date('now'), 4200, 'test')"""
+        )
+        conn.execute(
+            """INSERT INTO amplification_clicks (episode_id, platform, campaign, destination, clicked_at)
+               VALUES (?, 'linkedin', 'campaign', 'listen', datetime('now'))""",
+            (episode_id,),
+        )
+        conn.commit()
+
+    result = loops.run_cycle()
+
+    reach = next(item for item in result["results"] if item["loop"] == "podcast_reach")
+    assert reach["status"] == "ok"
+    assert reach["signals_recorded"] >= 3
+    assert loops.overview()["signals"]["reach"] >= 3
+
+
+def test_overview_reports_alerts_for_loops_without_signals(temp_db):
+    loops = GrowthLoops(temp_db.db_path)
+    overview = loops.overview()
+    types = {alert["type"] for alert in overview["alerts"]}
+    assert "no_signals" in types

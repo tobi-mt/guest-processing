@@ -194,10 +194,14 @@ class GrowthLoops:
                 results.append({"loop": name, "status": "skipped", "reason": "paused"})
                 continue
             try:
-                if name == "social_timing":
-                    summary = self._run_social_timing(loop)
-                else:
-                    summary = self._freshness_check(loop)
+                runner = {
+                    "social_timing": self._run_social_timing,
+                    "recommendations": self._run_recommendations,
+                    "episode_planning": self._run_planning,
+                    "podcast_reach": self._run_reach,
+                    "amplification": self._run_amplification,
+                }.get(name, self._freshness_check)
+                summary = runner(loop)
             except Exception as exc:  # noqa: BLE001 - one loop must not stop others
                 with connect_database(self.db_path) as conn:
                     conn.execute(
@@ -296,7 +300,273 @@ class GrowthLoops:
                     confidence=min(1.0, int(row["samples"]) / (min_samples * 3)),
                 )
                 decisions += 1
-        return {"status": "ok", "slots_updated": updated, "decisions": decisions}
+        style_summary: Dict[str, float] = {}
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    """SELECT arm, json_extract(meta_json, '$.style') AS style,
+                              COUNT(*) AS n, AVG(value) AS score
+                       FROM growth_signals
+                       WHERE domain='social' AND metric='score' AND json_extract(meta_json, '$.style') IS NOT NULL
+                       GROUP BY arm, style HAVING n >= 3"""
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            by_style: Dict[tuple, list] = {}
+            for row in rows:
+                style = str(row["style"])
+                by_style.setdefault((row["arm"], style), []).append(float(row["score"]))
+            for row in rows:
+                style = str(row["style"])
+                style_summary[f"{row['arm']}:{style}"] = round(float(row["score"]), 3)
+            if len(by_style) > 1:
+                means: Dict[tuple, float] = {}
+                for row in rows:
+                    means[(row["arm"], str(row["style"]))] = float(row["score"])
+                labels = {key[1] for key in means}
+                if len(labels) > 1:
+                    for arm_key in {key[0] for key in means}:
+                        arm_means = {k[1]: v for k, v in means.items() if k[0] == arm_key}
+                        if len(arm_means) > 1:
+                            best = max(arm_means, key=arm_means.get)
+                            worst = min(arm_means, key=arm_means.get)
+                            if arm_means[best] >= arm_means[worst] * 1.2:
+                                self.log_decision(
+                                    loop_name="social_timing",
+                                    subject=f"{arm_key} copy style",
+                                    action="style_preference",
+                                    after={"preferred": best, "scores": arm_means},
+                                    evidence={"rule": "at least 20% higher mean score with 3+ samples each"},
+                                    confidence=0.5,
+                                )
+        return {
+            "status": "ok",
+            "slots_updated": updated,
+            "decisions": decisions,
+            "style_scores": style_summary,
+        }
+
+    # ---------------------------------------------------------- domain runners
+    def _record_domain_signals(self, loop: Dict[str, Any], items: list[Dict[str, Any]]) -> int:
+        count = 0
+        for item in items:
+            try:
+                self.record_signal(
+                    domain=loop["domain"],
+                    entity_type=item.get("entity_type", "summary"),
+                    entity_id=item.get("entity_id"),
+                    metric=item["metric"],
+                    value=float(item["value"]),
+                    arm=str(item.get("arm", "")),
+                    source=str(item.get("source", "")),
+                    meta=item.get("meta"),
+                )
+                count += 1
+            except Exception:
+                continue
+        return count
+
+    def _run_recommendations(self, loop: Dict[str, Any]) -> Dict[str, Any]:
+        """Turn recorded recommendation outcomes into learning signals."""
+        since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT outcome_type, COUNT(*) AS n, AVG(value) AS avg_value
+                   FROM recommendation_outcomes WHERE created_at >= ?
+                   GROUP BY outcome_type""",
+                (since,),
+            ).fetchall()
+            policy = conn.execute(
+                "SELECT version FROM recommendation_policies WHERE status='active' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        arm = str(policy["version"]) if policy else "no_policy"
+        items = [
+            {
+                "entity_type": "outcome",
+                "metric": f"outcome_{row['outcome_type']}",
+                "value": float(row["n"]),
+                "arm": arm,
+                "source": "recommendation_outcomes",
+            }
+            for row in rows
+        ]
+        recorded = self._record_domain_signals(loop, items)
+        return {
+            "status": "ok" if recorded else "skipped",
+            "reason": "" if recorded else "no_outcomes",
+            "signals_recorded": recorded,
+            "active_policy": arm if policy else "",
+            "outcomes": {row["outcome_type"]: int(row["n"]) for row in rows},
+        }
+
+    def _run_planning(self, loop: Dict[str, Any]) -> Dict[str, Any]:
+        """Episode planning learns from experiments and booked episodes."""
+        since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        with connect_database(self.db_path) as conn:
+            running = conn.execute(
+                "SELECT COUNT(*) FROM growth_experiments WHERE status='running'"
+            ).fetchone()[0]
+            booked = conn.execute(
+                "SELECT COUNT(*) FROM recommendation_outcomes WHERE outcome_type='booked' AND created_at >= ?",
+                (since,),
+            ).fetchone()[0]
+        items = [
+            {"entity_type": "experiment", "metric": "experiments_running", "value": float(running), "source": "growth_experiments"},
+            {"entity_type": "episode", "metric": "episodes_booked_30d", "value": float(booked), "source": "recommendation_outcomes"},
+        ]
+        recorded = self._record_domain_signals(loop, items)
+        return {"status": "ok", "signals_recorded": recorded, "experiments_running": int(running), "episodes_booked": int(booked)}
+
+    def _run_reach(self, loop: Dict[str, Any]) -> Dict[str, Any]:
+        """Podcast reach learns from connector observations, audiences and clicks."""
+        since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        items: list[Dict[str, Any]] = []
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            try:
+                for row in conn.execute(
+                    """SELECT provider, metric_name, SUM(metric_value) AS total
+                       FROM growth_metric_observations
+                       WHERE COALESCE(period_end, period_start, imported_at) >= ?
+                       GROUP BY provider, metric_name LIMIT 60""",
+                    (since,),
+                ).fetchall():
+                    items.append({
+                        "entity_type": "provider_metric",
+                        "metric": f"{row['provider']}:{row['metric_name']}",
+                        "value": float(row["total"] or 0),
+                        "source": "growth_metric_observations",
+                    })
+            except sqlite3.Error:
+                pass
+            try:
+                for row in conn.execute(
+                    """SELECT platform, MAX(snapshot_date) AS day, followers
+                       FROM social_audience_snapshots
+                       WHERE snapshot_date >= date('now', '-30 day')
+                       GROUP BY platform"""
+                ).fetchall():
+                    if row["followers"] is not None:
+                        items.append({
+                            "entity_type": "audience",
+                            "metric": "followers",
+                            "value": float(row["followers"]),
+                            "arm": str(row["platform"]),
+                            "source": "social_audience_snapshots",
+                        })
+            except sqlite3.Error:
+                pass
+            try:
+                clicks = conn.execute(
+                    "SELECT platform, COUNT(*) AS n FROM amplification_clicks WHERE clicked_at >= ? GROUP BY platform",
+                    (since,),
+                ).fetchall()
+                for row in clicks:
+                    items.append({
+                        "entity_type": "click",
+                        "metric": "tracked_clicks_30d",
+                        "value": float(row["n"]),
+                        "arm": str(row["platform"] or "unknown"),
+                        "source": "amplification_clicks",
+                    })
+            except sqlite3.Error:
+                pass
+        recorded = self._record_domain_signals(loop, items)
+        return {
+            "status": "ok" if recorded else "skipped",
+            "reason": "" if recorded else "no_reach_data",
+            "signals_recorded": recorded,
+        }
+
+    def _run_amplification(self, loop: Dict[str, Any]) -> Dict[str, Any]:
+        """Amplification learns from tracked clicks per platform."""
+        since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        items: list[Dict[str, Any]] = []
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    """SELECT platform, COUNT(*) AS n FROM amplification_clicks
+                       WHERE clicked_at >= ? GROUP BY platform""",
+                    (since,),
+                ).fetchall()
+                for row in rows:
+                    items.append({
+                        "entity_type": "click",
+                        "metric": "tracked_clicks_30d",
+                        "value": float(row["n"]),
+                        "arm": str(row["platform"] or "unknown"),
+                        "source": "amplification_clicks",
+                    })
+            except sqlite3.Error:
+                pass
+        recorded = self._record_domain_signals(loop, items)
+        return {
+            "status": "ok" if recorded else "skipped",
+            "reason": "" if recorded else "no_clicks",
+            "signals_recorded": recorded,
+        }
+
+    def _alerts(self, loops: list[Dict[str, Any]], signal_counts: Dict[str, int]) -> list[Dict[str, Any]]:
+        """Surface stale loops, failing integrations and silent data sources."""
+        alerts: list[Dict[str, Any]] = []
+        now = datetime.now(timezone.utc)
+        for loop in loops:
+            name = loop["name"]
+            if loop["status"] == "paused":
+                alerts.append({"level": "info", "type": "loop_paused", "subject": name,
+                               "message": f"{loop['title']} is paused."})
+                continue
+            last_run = loop.get("last_run_at")
+            if not last_run:
+                alerts.append({"level": "warning", "type": "loop_never_ran", "subject": name,
+                               "message": f"{loop['title']} has not run yet."})
+            else:
+                try:
+                    age = now - datetime.fromisoformat(str(last_run)).replace(tzinfo=timezone.utc)
+                    if age > timedelta(hours=48):
+                        alerts.append({"level": "warning", "type": "loop_stale", "subject": name,
+                                       "message": f"{loop['title']} last ran {int(age.total_seconds() // 3600)}h ago."})
+                except ValueError:
+                    pass
+            if loop["status"] != "paused" and signal_counts.get(loop["domain"], 0) == 0:
+                alerts.append({"level": "info", "type": "no_signals", "subject": name,
+                               "message": f"{loop['title']} is waiting for measured outcomes."})
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            try:
+                for row in conn.execute(
+                    "SELECT platform, account_label, status FROM social_accounts WHERE status != 'connected'"
+                ).fetchall():
+                    alerts.append({
+                        "level": "warning", "type": "account_needs_attention",
+                        "subject": f"{row['platform']}:{row['account_label']}",
+                        "message": f"{row['platform']} connection is {row['status']}.",
+                    })
+            except sqlite3.Error:
+                pass
+            try:
+                for row in conn.execute(
+                    """SELECT provider, status, last_success_at FROM analytics_oauth_connections
+                       WHERE status IN ('connected', 'degraded')"""
+                ).fetchall():
+                    last = row["last_success_at"]
+                    if last:
+                        try:
+                            age = now - datetime.fromisoformat(str(last)).replace(tzinfo=timezone.utc)
+                            if age > timedelta(hours=72):
+                                alerts.append({
+                                    "level": "warning", "type": "connector_stale",
+                                    "subject": row["provider"],
+                                    "message": f"{row['provider']} analytics has not synced for {int(age.total_seconds() // 3600)}h.",
+                                })
+                        except ValueError:
+                            pass
+            except sqlite3.Error:
+                pass
+        return alerts[:20]
 
     # --------------------------------------------------------------- overview
     def overview(self) -> Dict[str, Any]:
@@ -356,6 +626,7 @@ class GrowthLoops:
             })
         return {
             "loops": items,
+            "alerts": self._alerts(items, signal_counts),
             "signals": signal_counts,
             "recent_decisions": [
                 {

@@ -200,7 +200,7 @@ class SocialStudio:
         ).fetchone()
         return dict(row) if row else {}
 
-    def clip_drafts(self, clip: Dict[str, Any]) -> Dict[str, str]:
+    def clip_drafts(self, clip: Dict[str, Any], *, variant: str = "") -> Dict[str, str]:
         guest = _clean(clip.get("guest_name"))
         topic = _clean(clip.get("topic")) or "A soulful conversation"
         with connect_database(self.db_path) as conn:
@@ -218,10 +218,15 @@ class SocialStudio:
         for platform in PLATFORM_LIMITS:
             platform_tags = " ".join(tags[: (4 if platform in {"instagram", "tiktok"} else 3)])
             if platform in LINK_IN_BIO_PLATFORMS:
+                cta = (
+                    "Full conversation — link in bio."
+                    if variant == "short_cta"
+                    else "🎧 Listen to the full conversation — link in bio."
+                )
                 text = (
                     f"“{topic}”\n\n"
                     f"{guest_line}\n\n"
-                    "🎧 Listen to the full conversation — link in bio.\n\n"
+                    f"{cta}\n\n"
                     f"{platform_tags}"
                 )
             elif platform == "youtube":
@@ -281,10 +286,13 @@ class SocialStudio:
             clip = dict(clip)
             if not _clean(clip.get("bundle_upload_id")) and not allow_local_media:
                 raise SocialStudioError("This clip has not been uploaded to Bundle.social yet.")
-            drafts = self.clip_drafts(clip)
             created = []
             day_key = scheduled_for.strftime("%Y%m%d")
             for platform in requested:
+                arm = (
+                    "short_cta" if (int(clip_id) + len(platform)) % 2 == 0 else "long_cta"
+                ) if platform in LINK_IN_BIO_PLATFORMS else "default"
+                drafts = self.clip_drafts(clip, variant=arm)
                 text = _clean((captions or {}).get(platform)) or drafts.get(platform, "")
                 if not text:
                     continue
@@ -299,11 +307,11 @@ class SocialStudio:
                 cursor = conn.execute(
                     """INSERT OR IGNORE INTO social_clip_posts
                        (clip_id, platform, text, scheduled_for, status, idempotency_key,
-                        trim_to_seconds)
-                       VALUES (?, ?, ?, ?, 'scheduled', ?, ?)""",
+                        trim_to_seconds, experiment_arm)
+                       VALUES (?, ?, ?, ?, 'scheduled', ?, ?, ?)""",
                     (int(clip_id), platform, text[: PLATFORM_LIMITS.get(platform, 2200)],
                      scheduled_for.isoformat(), key,
-                     trim_target(float(clip.get("duration_seconds") or 0), platform)),
+                     trim_target(float(clip.get("duration_seconds") or 0), platform), arm),
                 )
                 if cursor.rowcount:
                     created.append({"id": cursor.lastrowid, "platform": platform, "scheduled_for": scheduled_for.isoformat()})
