@@ -2729,9 +2729,15 @@ function renderEpisodes(episodes, totalCount, episodeNumberMap) {
               <small>The guest remains in To. Everyone copied here can see the email exchange.</small>
             </label>
             <label class="full-width"><span>Email Body</span><textarea data-appreciation-body rows="12">${escapeHtml(preview.body)}</textarea></label>
-            <button type="button" class="secondary-button" data-tailor-appreciation>Tailor with AI</button>
-            <small data-appreciation-tailoring-notice aria-live="polite">${escapeHtml(preview.tailoring_notice || "Starts from the approved template; review before sending.")}</small>
+            <div class="appreciation-composer-actions">
+              <button type="button" class="secondary-button" data-tailor-appreciation>Tailor with AI</button>
+              <button type="button" class="primary-button" data-appreciation-send>Send Thank You</button>
+              <small data-appreciation-tailoring-notice aria-live="polite">${escapeHtml(preview.tailoring_notice || "Starts from the approved template; review before sending.")}</small>
+            </div>
           `;
+          appreciationPreviewNode.querySelector("[data-appreciation-send]")?.addEventListener("click", (event) => {
+            sendThankYouEmail(event.currentTarget);
+          });
           appreciationPreviewNode.querySelector("[data-tailor-appreciation]")?.addEventListener("click", async (event) => {
             const button = event.currentTarget;
             const notice = appreciationPreviewNode.querySelector("[data-appreciation-tailoring-notice]");
@@ -2773,61 +2779,96 @@ function renderEpisodes(episodes, totalCount, episodeNumberMap) {
         }
       });
     }
-    if (sendAppreciationButton) {
-      sendAppreciationButton.addEventListener("click", async () => {
-        if (!episode.guest_email) {
-          setMessage(episodeMessage, "This episode does not have a guest email yet.", "error");
-          return;
-        }
-        const additionalRecipients = (appreciationPreviewNode.querySelector("[data-appreciation-additional-recipients]")?.value || "")
-          .split(",")
-          .map((email) => email.trim())
-          .filter(Boolean);
-        if (!confirmCriticalAction(`Send the thank-you email to ${episode.guest_name || episode.guest_email || "this guest"}${additionalRecipients.length ? ` with ${additionalRecipients.length} representative${additionalRecipients.length === 1 ? "" : "s"} in CC` : ""} now?`)) {
-          return;
-        }
+    const sendThankYouEmail = async (triggerButton = sendAppreciationButton) => {
+      if (!episode.guest_email) {
+        setMessage(episodeMessage, "This episode does not have a guest email yet.", "error");
+        return;
+      }
+      const additionalRecipients = (appreciationPreviewNode.querySelector("[data-appreciation-additional-recipients]")?.value || "")
+        .split(",")
+        .map((email) => email.trim())
+        .filter(Boolean);
+      if (!confirmCriticalAction(`Send the thank-you email to ${episode.guest_name || episode.guest_email || "this guest"}${additionalRecipients.length ? ` with ${additionalRecipients.length} representative${additionalRecipients.length === 1 ? "" : "s"} in CC` : ""} now?`)) {
+        return;
+      }
 
-        sendAppreciationButton.disabled = true;
-        sendAppreciationButton.textContent = "Sending...";
+      const sendButtons = [sendAppreciationButton, appreciationPreviewNode.querySelector("[data-appreciation-send]")].filter(Boolean);
+      const setSendButtons = (disabled, label) => {
+        sendButtons.forEach((button) => {
+          button.disabled = disabled;
+          button.textContent = label;
+        });
+      };
+      if (triggerButton) triggerButton.disabled = true;
+      setSendButtons(true, "Sending...");
+      activeEpisodeActionFeedback = {
+        id: episode.id,
+        text: `Sending thank-you email to ${episode.guest_name || episode.guest_email}...`,
+        tone: "pending",
+      };
+      actionFeedbackNode.innerHTML = actionFeedbackMarkup(activeEpisodeActionFeedback);
+      try {
+        await fetchJSON(`/api/episodes/${episode.id}/send-appreciation`, {
+          method: "POST",
+          body: JSON.stringify({
+            subject: appreciationPreviewNode.querySelector("[data-appreciation-subject]")?.value || "",
+            body: appreciationPreviewNode.querySelector("[data-appreciation-body]")?.value || "",
+            additional_recipients: additionalRecipients,
+          }),
+        });
+        setSendButtons(false, "Send Thank You");
+        appreciationPreviewNode.classList.remove("hidden");
+        appreciationPreviewNode.innerHTML = `<p class="composer-feedback success">Thank-you email sent to ${escapeHtml(episode.guest_name || episode.guest_email)}.</p>`;
+        releasePreviewNode.classList.add("hidden");
+        releasePreviewNode.innerHTML = "";
+        let successBanner = card.querySelector(".appreciation-success-banner");
+        if (!successBanner) {
+          successBanner = document.createElement("div");
+          successBanner.className = "appreciation-success-banner";
+          successBanner.setAttribute("role", "status");
+          card.querySelector(".card-header-row")?.insertAdjacentElement("afterend", successBanner);
+        }
+        const guestQuery = encodeURIComponent(episode.guest_name || episode.guest_email || "");
+        successBanner.innerHTML = `
+          <p class="composer-feedback success">Thank-you email sent to ${escapeHtml(episode.guest_name || episode.guest_email)}.</p>
+          <div class="composer-success-actions">
+            <button type="button" class="secondary-button" data-scroll-top>↑ Back to top</button>
+            <a class="ghost-button" href="/dashboard?q=${guestQuery}">Open Guest Dashboard</a>
+            <a class="ghost-button" href="/operations?q=${guestQuery}">Open Interview Ops</a>
+            <button type="button" class="ghost-button" data-dismiss-thanks>Dismiss</button>
+          </div>
+        `;
+        const scrollTop = () => window.scrollTo({
+          top: 0,
+          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        });
+        successBanner.querySelector("[data-scroll-top]")?.addEventListener("click", scrollTop);
+        successBanner.querySelector("[data-dismiss-thanks]")?.addEventListener("click", () => successBanner.remove());
         activeEpisodeActionFeedback = {
           id: episode.id,
-          text: `Sending thank-you email to ${episode.guest_name || episode.guest_email}...`,
-          tone: "pending",
+          text: `Thank-you email sent to ${episode.guest_name || episode.guest_email}.`,
+          tone: "success",
         };
         actionFeedbackNode.innerHTML = actionFeedbackMarkup(activeEpisodeActionFeedback);
-        try {
-          await fetchJSON(`/api/episodes/${episode.id}/send-appreciation`, {
-            method: "POST",
-            body: JSON.stringify({
-              subject: appreciationPreviewNode.querySelector("[data-appreciation-subject]")?.value || "",
-              body: appreciationPreviewNode.querySelector("[data-appreciation-body]")?.value || "",
-              additional_recipients: additionalRecipients,
-            }),
-          });
-          sendAppreciationButton.disabled = false;
-          sendAppreciationButton.textContent = "Send Thank You";
-          appreciationPreviewNode.classList.remove("hidden");
-          appreciationPreviewNode.innerHTML = `<p class="composer-feedback success">Thank-you email sent to ${escapeHtml(episode.guest_name || episode.guest_email)}.</p>`;
-          releasePreviewNode.classList.add("hidden");
-          releasePreviewNode.innerHTML = "";
-          activeEpisodeActionFeedback = {
-            id: episode.id,
-            text: `Thank-you email sent to ${episode.guest_name || episode.guest_email}.`,
-            tone: "success",
-          };
-          actionFeedbackNode.innerHTML = actionFeedbackMarkup(activeEpisodeActionFeedback);
-          setMessage(
-            episodeMessage,
-            `Thank-you email sent to ${episode.guest_name || episode.guest_email}. Next, you can keep shaping the release plan here whenever the episode is ready.`,
-            "success",
-          );
-        } catch (error) {
-          activeEpisodeActionFeedback = { id: episode.id, text: error.message, tone: "error" };
-          actionFeedbackNode.innerHTML = actionFeedbackMarkup(activeEpisodeActionFeedback);
-          setMessage(episodeMessage, error.message, "error");
-          sendAppreciationButton.disabled = false;
-          sendAppreciationButton.textContent = "Send Thank You";
-        }
+        setMessage(
+          episodeMessage,
+          `Thank-you email sent to ${episode.guest_name || episode.guest_email}. Next, you can keep shaping the release plan here whenever the episode is ready.`,
+          "success",
+        );
+        card.scrollIntoView({
+          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+          block: "start",
+        });
+      } catch (error) {
+        activeEpisodeActionFeedback = { id: episode.id, text: error.message, tone: "error" };
+        actionFeedbackNode.innerHTML = actionFeedbackMarkup(activeEpisodeActionFeedback);
+        setMessage(episodeMessage, error.message, "error");
+        setSendButtons(false, "Send Thank You");
+      }
+    };
+    if (sendAppreciationButton) {
+      sendAppreciationButton.addEventListener("click", () => {
+        sendThankYouEmail(sendAppreciationButton);
       });
     }
     if (previewReleaseButton) {

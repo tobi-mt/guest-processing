@@ -654,3 +654,64 @@ def test_planning_handoff_shows_guest_entry_and_thank_you_preview(visual_server)
         assert updated.locator("details.episode-card-disclosure").evaluate("el => el.open")
         assert browser_errors == []
         browser.close()
+
+
+def test_thank_you_send_action_is_beside_tailor_and_sent_state_guides_navigation(visual_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        browser_errors = []
+        page.on("console", lambda message: browser_errors.append(message.text) if message.type == "error" else None)
+        page.on("pageerror", lambda error: browser_errors.append(str(error)))
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.route("**/api/episodes/*/send-appreciation", lambda route: route.fulfill(
+            status=200, content_type="application/json", body='{"ok": true}'
+        ))
+        page.goto(f"{visual_server}/dashboard-login")
+        page.get_by_label("Username").fill("visual-qa")
+        page.get_by_label("Password").fill("local-only")
+        page.get_by_role("button", name="Sign In").click()
+        page.wait_for_url(f"{visual_server}/dashboard")
+        episode = page.evaluate("""async () => {
+          const csrf = decodeURIComponent((document.cookie.match(/(?:^|;\\s*)dashboard_csrf=([^;]+)/) || [])[1] || '');
+          const response = await fetch('/api/episodes', {
+            method: 'POST', credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+            body: JSON.stringify({guest_name: 'Visual Send Guest', guest_email: 'visual-send@example.test', episode_title: 'Visual Send Episode'}),
+          });
+          return response.json();
+        }""")
+        page.goto(
+            f"{visual_server}/planning?episode_id={episode['id']}&source=operations&action=thank_you&q=Visual%20Send%20Guest",
+            wait_until="domcontentloaded",
+        )
+        page.wait_for_selector("#episode-list [data-episode-appreciation-preview]:not(.hidden) [data-appreciation-send]")
+        geometry = page.evaluate("""() => {
+          const composer = document.querySelector("#episode-list [data-episode-appreciation-preview]");
+          const tailor = composer.querySelector("[data-tailor-appreciation]").getBoundingClientRect();
+          const send = composer.querySelector("[data-appreciation-send]").getBoundingClientRect();
+          const notice = composer.querySelector("[data-appreciation-tailoring-notice]").getBoundingClientRect();
+          const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+          return {
+            topDiff: Math.abs(tailor.top - send.top),
+            gap: send.left - tailor.right,
+            noticeOverlapsButtons: overlaps(notice, tailor) || overlaps(notice, send),
+          };
+        }""")
+        assert geometry["topDiff"] < 8
+        assert 0 <= geometry["gap"] < 120
+        assert geometry["noticeOverlapsButtons"] is False
+        page.locator("#episode-list [data-appreciation-send]").first.click()
+        page.wait_for_selector("#episode-list .appreciation-success-banner")
+        banner = page.locator("#episode-list .appreciation-success-banner").first
+        assert banner.is_visible()
+        assert banner.get_by_role("button", name="↑ Back to top").is_visible()
+        assert banner.get_by_role("link", name="Open Guest Dashboard").is_visible()
+        assert banner.get_by_role("link", name="Open Interview Ops").is_visible()
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        page.wait_for_timeout(300)
+        banner.get_by_role("button", name="↑ Back to top").click()
+        page.wait_for_function("() => window.scrollY < 20")
+        assert browser_errors == []
+        browser.close()

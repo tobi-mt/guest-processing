@@ -1750,6 +1750,64 @@
   padding-top: 4px;
 }
 
+.appreciation-composer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.appreciation-composer-actions > button {
+  flex: 0 0 auto;
+}
+
+.appreciation-composer-actions > small {
+  flex: 1 1 260px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.appreciation-success-banner {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid rgba(93, 205, 169, 0.34);
+  border-radius: 16px;
+  background: var(--color-success-soft);
+}
+
+.appreciation-success-banner .composer-feedback {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--color-success);
+}
+
+.composer-success-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer-success-actions > * {
+  min-height: 40px;
+}
+
+@media (max-width: 640px) {
+  .appreciation-composer-actions > button {
+    width: 100%;
+  }
+
+  .appreciation-composer-actions > small {
+    flex-basis: 100%;
+  }
+}
+
 .operations-card.episode-card-highlight {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(255, 100, 34, 0.28), var(--shadow);

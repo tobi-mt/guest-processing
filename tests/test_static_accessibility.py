@@ -412,7 +412,7 @@ def test_insight_freshness_badges_have_explicit_dark_theme_contrast() -> None:
     html = (STATIC_ROOT / "insights.html").read_text(encoding="utf-8")
     javascript = (STATIC_ROOT / "insights.js").read_text(encoding="utf-8")
 
-    assert "insights.css?v=20261213.1" in html
+    assert "insights.css?v=20261216.1" in html
     assert "insights.js?v=20261213.3" in html
     assert "Copy browser reset" in javascript
     assert "MirrorTalkAnalyticsCollector/${profileName}" in javascript
@@ -478,7 +478,7 @@ def test_scheduling_intelligence_sidebar_never_requires_horizontal_scrolling() -
     html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
     styles = (STATIC_ROOT / "operations.css").read_text(encoding="utf-8")
 
-    assert 'operations.css?v=20261215.2' in html
+    assert 'operations.css?v=20261217.1' in html
     assert "overflow-x: hidden;\n  overflow-y: auto;" in styles
     assert (
         '.operations-form-panel > .workspace-panel[data-planning-panel="scheduling_intelligence"] .guest-form {\n'
@@ -567,9 +567,9 @@ def test_authenticated_workspaces_share_search_personal_view_and_mobile_navigati
     styles = (STATIC_ROOT / "styles.css").read_text(encoding="utf-8")
     for name in ("index.html", "operations.html", "planning.html", "partners.html", "social.html", "insights.html", "availability.html"):
         html = (STATIC_ROOT / name).read_text(encoding="utf-8")
-        assert 'workspace-shell.js?v=20261120.2' in html
+        assert 'workspace-shell.js?v=20261217.1' in html
         assert 'brand-system.css?v=20261018.1' in html
-        assert 'styles.css?v=20261215.3' in html
+        assert 'styles.css?v=20261217.1' in html
         assert 'performance-utils.js?v=20261215.1' in html
     assert 'id="workspace-command-dialog"' in shell
     assert "/api/search?q=" in shell
@@ -682,8 +682,8 @@ def test_learning_console_exposes_shadow_progress_and_safe_automation() -> None:
     html = (STATIC_ROOT / "planning.html").read_text(encoding="utf-8")
     javascript = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
     assert 'id="learning-shadow-cycle"' in html
-    assert "planning.js?v=20261215.3" in html
-    assert "operations.css?v=20261215.2" in html
+    assert "planning.js?v=20261217.1" in html
+    assert "operations.css?v=20261217.1" in html
     assert '"/api/recommendation-learning/shadow-cycle"' in javascript
     assert "credible target" in javascript
 
@@ -1040,3 +1040,25 @@ def test_sensitive_account_actions_request_confirmation() -> None:
     assert "They will lose dashboard access immediately." in accounts_js
     assert "Change ${account.username} from ${roleLabel(account.role)}" in accounts_js
     assert "Sign out every browser using this account, including this one?" in settings_js
+
+
+def test_thank_you_actions_are_grouped_and_sent_state_offers_navigation() -> None:
+    planning_js = (STATIC_ROOT / "planning.js").read_text(encoding="utf-8")
+    shell_js = (STATIC_ROOT / "workspace-shell.js").read_text(encoding="utf-8")
+    styles = (STATIC_ROOT / "styles.css").read_text(encoding="utf-8")
+    operations_css = (STATIC_ROOT / "operations.css").read_text(encoding="utf-8")
+
+    composer_start = planning_js.index("appreciation-composer-actions")
+    composer_markup = planning_js[composer_start:composer_start + 700]
+    assert "data-tailor-appreciation" in composer_markup
+    assert "data-appreciation-send" in composer_markup
+    assert "data-appreciation-tailoring-notice" in composer_markup
+    assert "appreciation-success-banner" in planning_js
+    assert "data-scroll-top" in planning_js
+    assert 'href="/dashboard?q=' in planning_js
+    assert 'href="/operations?q=' in planning_js
+    assert "appreciation-composer-actions" in operations_css
+    assert "appreciation-composer-actions > small" in operations_css
+    assert "composer-success-actions" in operations_css
+    assert "data-back-to-top" in shell_js
+    assert ".back-to-top-button" in styles
