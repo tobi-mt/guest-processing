@@ -1062,3 +1062,19 @@ def test_thank_you_actions_are_grouped_and_sent_state_offers_navigation() -> Non
     assert "composer-success-actions" in operations_css
     assert "data-back-to-top" in shell_js
     assert ".back-to-top-button" in styles
+
+
+def test_growth_experiments_can_be_created_and_started_from_podcast_reach() -> None:
+    insights_html = (STATIC_ROOT / "insights.html").read_text(encoding="utf-8")
+    growth_js = (STATIC_ROOT / "growth.js").read_text(encoding="utf-8")
+    growth_css = (STATIC_ROOT / "growth.css").read_text(encoding="utf-8")
+
+    assert 'id="growth-experiments-list"' in insights_html
+    assert 'id="growth-experiment-form"' in insights_html
+    assert 'id="growth-experiment-template"' in insights_html
+    for template in ("posting_time", "clip_hook", "cta_wording", "cadence"):
+        assert f'value="{template}"' in insights_html
+    assert "loadExperiments" in growth_js
+    assert "/api/growth-intelligence/experiments" in growth_js
+    assert "data-experiment-status" in growth_js
+    assert "growth-experiment-form" in growth_css

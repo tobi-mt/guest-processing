@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/styles.css?v=20261217.1">
   <link rel="stylesheet" href="/static/operations.css?v=20261217.1">
   <link rel="stylesheet" href="/static/insights.css?v=20261216.1">
-  <link rel="stylesheet" href="/static/growth.css?v=20261215.4">
+  <link rel="stylesheet" href="/static/growth.css?v=20261220.1">
 </head>
 <body class="page-loading">
 <div class="page-loading-indicator" role="status" aria-live="polite"><span>Preparing podcast intelligence…</span></div>
@@ -51,11 +51,58 @@
     <details id="data-sources" class="panel disclosure-panel"><summary><span><span class="eyebrow">Automatic data</span><strong id="release-readiness-title">Keep every insight current</strong></span><span>Review connections</span></summary><p class="disclosure-intro">Podcast Reach refreshes connected hosting, native-platform, video, website, and public-distribution sources automatically.</p><div id="release-readiness" class="source-coverage" aria-live="polite"></div><div id="analytics-connections" class="analytics-connections" aria-live="polite">Loading connections…</div><div id="source-coverage" class="source-coverage"></div></details>
     <details class="panel disclosure-panel"><summary><span><span class="eyebrow">How it works</span><strong>Coverage, definitions and safeguards</strong></span><span>Show details</span></summary><div id="measurement-coverage" class="measurement-coverage"></div><div id="metric-definitions" class="definition-grid"></div></details>
   </main>
-    <section class="panel growth-loops-panel" aria-labelledby="growth-loops-title"><div class="section-heading"><div><p class="eyebrow">Self-learning</p><h2 id="growth-loops-title">Growth loops</h2><p class="tool-copy">What each loop is learning, how fresh its evidence is, and what it changed. Pause any loop at any time — nothing spends money or replies automatically.</p></div><button id="growth-cycle-run" class="secondary-button" type="button">Run learning cycle</button></div><div id="growth-loops-list" class="growth-loop-list" aria-live="polite">Loading growth loops…</div><div id="growth-decisions" class="growth-decisions"></div></section>
+    <section class="panel growth-loops-panel" aria-labelledby="growth-loops-title"><div class="section-heading"><div><p class="eyebrow">Self-learning</p><h2 id="growth-loops-title">Growth loops</h2><p class="tool-copy">What each loop is learning, how fresh its evidence is, and what it changed. Pause any loop at any time — nothing spends money or replies automatically.</p></div><button id="growth-cycle-run" class="secondary-button" type="button">Run learning cycle</button></div><div id="growth-loops-list" class="growth-loop-list" aria-live="polite">Loading growth loops…</div><div id="growth-decisions" class="growth-decisions"></div>
+      <div class="growth-experiments-section">
+        <div class="section-heading">
+          <div><p class="eyebrow">Controlled tests</p><h3 id="growth-experiments-title">Growth experiments</h3><p class="tool-copy">Test one change at a time for two weeks so loops learn from evidence instead of assumptions.</p></div>
+          <button id="growth-experiment-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="growth-experiment-form">New experiment</button>
+        </div>
+        <div id="growth-experiments-list" class="growth-experiment-list" aria-live="polite">Loading experiments…</div>
+        <form id="growth-experiment-form" class="growth-experiment-form" hidden>
+          <label class="full-width">Template
+            <select name="template" id="growth-experiment-template">
+              <option value="custom">Custom experiment</option>
+              <option value="posting_time">Posting time — current schedule vs evening window</option>
+              <option value="clip_hook">Clip hook — topic intro vs strongest moment</option>
+              <option value="cta_wording">CTA wording — listen only vs subscribe + episode alerts</option>
+              <option value="cadence">Cadence — all platforms vs prioritised high-return platforms</option>
+            </select>
+          </label>
+          <label class="full-width">Experiment name<input name="name" required maxlength="160" placeholder="e.g. Evening posting window test" /></label>
+          <label class="full-width">Hypothesis<textarea name="hypothesis" rows="3" required maxlength="600" placeholder="If we change one thing, which metric should improve and why?"></textarea></label>
+          <label>Primary metric
+            <select name="primary_metric" required>
+              <option value="organic_reach">Organic reach</option>
+              <option value="conversion_rate_pct">Conversion rate %</option>
+              <option value="site_to_podcast_conversion_pct">Site → podcast conversion %</option>
+              <option value="email_subscribers_gained">Email subscribers gained</option>
+              <option value="guest_shares">Guest shares</option>
+              <option value="youtube_ctr_pct">YouTube click-through rate %</option>
+              <option value="youtube_retention_30s_pct">YouTube 30-second retention %</option>
+              <option value="average_view_duration_seconds">Average view duration (seconds)</option>
+              <option value="video_views">Video views</option>
+              <option value="plays">Plays</option>
+              <option value="downloads">Downloads</option>
+              <option value="followers_gained">Followers gained</option>
+              <option value="subscribers">Subscribers</option>
+            </select>
+          </label>
+          <label>Start date<input name="starts_on" type="date" required /></label>
+          <label>End date<input name="ends_on" type="date" required /></label>
+          <label>Control (current behaviour)<input name="control_label" required maxlength="160" placeholder="e.g. Current morning schedule" /></label>
+          <label>Treatment (test behaviour)<input name="treatment_label" required maxlength="160" placeholder="e.g. Evening posting window 18:00–21:00" /></label>
+          <p id="growth-experiment-message" class="message full-width" aria-live="polite"></p>
+          <div class="form-actions full-width">
+            <button type="submit" class="primary-button">Save draft experiment</button>
+            <button type="button" class="ghost-button" data-experiment-cancel>Cancel</button>
+          </div>
+        </form>
+      </div>
+    </section>
 </div>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
   <script src="/static/insights.js?v=20261213.3" defer></script>
-  <script src="/static/growth.js?v=20261215.1" defer></script>
+  <script src="/static/growth.js?v=20261220.1" defer></script>
 </body>
 </html>

@@ -8,7 +8,7 @@ import json
 import math
 import re
 from calendar import monthrange
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from io import StringIO
 from pathlib import Path
 from typing import Any, Iterable
@@ -939,6 +939,28 @@ class GrowthIntelligence:
         }
 
     def create_experiment(self, payload: dict[str, Any], *, actor: str, correlation_id: str = "") -> dict[str, Any]:
+        if payload.get("id") not in (None, ""):
+            experiment_id = int(payload["id"])
+            status = _text(payload.get("status") or "draft").lower()
+            if status not in {"draft", "running", "paused", "completed", "cancelled"}:
+                raise GrowthIntelligenceError("Experiment status is invalid.")
+            decision = _text(payload.get("decision"))
+            with connect_database(self.db_path) as conn:
+                row = conn.execute("SELECT id FROM growth_experiments WHERE id = ?", (experiment_id,)).fetchone()
+                if not row:
+                    raise GrowthIntelligenceError("Experiment not found.")
+                conn.execute(
+                    """UPDATE growth_experiments
+                       SET status = ?, decision = CASE WHEN ? != '' THEN ? ELSE decision END,
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (status, decision, decision, experiment_id),
+                )
+                conn.commit()
+                cursor = conn.execute("SELECT * FROM growth_experiments WHERE id = ?", (experiment_id,))
+                columns = [description[0] for description in cursor.description]
+                saved = cursor.fetchone()
+            return dict(zip(columns, saved))
         required = {key: _text(payload.get(key)) for key in ("name", "hypothesis", "primary_metric", "control_label", "treatment_label")}
         if not all(required.values()):
             raise GrowthIntelligenceError("Experiment name, hypothesis, primary metric, control, and treatment are required.")
@@ -948,6 +970,10 @@ class GrowthIntelligence:
         ends_on = _iso_date(payload["ends_on"], "ends_on") if payload.get("ends_on") else None
         if starts_on and ends_on and ends_on < starts_on:
             raise GrowthIntelligenceError("Experiment ends_on cannot be before starts_on.")
+        if starts_on and ends_on:
+            runway = (date.fromisoformat(ends_on) - date.fromisoformat(starts_on)).days
+            if runway < 7:
+                raise GrowthIntelligenceError("Controlled experiments need at least a 7-day window.")
         with connect_database(self.db_path) as conn:
             cursor = conn.execute("""INSERT INTO growth_experiments
                 (name, hypothesis, primary_metric, control_label, treatment_label, status, starts_on, ends_on, actor, correlation_id)

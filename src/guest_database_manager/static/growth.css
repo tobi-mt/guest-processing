@@ -23,3 +23,20 @@
 .growth-alert strong { color: var(--cream); text-transform: capitalize; }
 .growth-alert.warning { border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.07); }
 .growth-home-panel a.secondary-button { text-decoration: none; display: inline-flex; align-items: center; min-height: 40px; }
+
+/* Controlled growth experiments */
+.growth-experiments-section { margin-top: 1.2rem; padding-top: 1.1rem; border-top: 1px solid var(--border); }
+.growth-experiments-section h3 { margin: 0.1rem 0 0.35rem; font-size: 1.15rem; }
+.growth-experiment-list { display: grid; gap: 0.6rem; margin-top: 0.9rem; }
+.growth-experiment-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.9rem; flex-wrap: wrap; padding: 0.85rem 0.95rem; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-raised); }
+.growth-experiment-copy { min-width: 0; flex: 1 1 320px; }
+.growth-experiment-heading { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.growth-experiment-copy p { margin: 0.35rem 0; color: var(--muted); font-size: 0.88rem; line-height: 1.45; }
+.growth-experiment-copy small { color: var(--muted); font-size: 0.78rem; line-height: 1.45; display: block; }
+.growth-experiment-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+.growth-experiment-empty { margin: 0; padding: 0.85rem; border: 1px dashed var(--border); border-radius: 12px; color: var(--muted); font-size: 0.88rem; }
+.growth-experiment-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; margin-top: 0.9rem; padding: 1rem; border: 1px solid var(--border); border-radius: 16px; background: var(--color-surface); }
+.growth-experiment-form[hidden] { display: none; }
+.growth-experiment-form label { display: grid; gap: 0.35rem; font-size: 0.86rem; font-weight: 700; }
+.growth-experiment-form input, .growth-experiment-form select, .growth-experiment-form textarea { width: 100%; min-width: 0; }
+@media (max-width: 640px) { .growth-experiment-form { grid-template-columns: 1fr; } }

@@ -542,3 +542,29 @@ def test_spotify_episode_rows_link_by_release_date_when_titles_differ(temp_db):
     row = preview["observations"][0]
     assert row["metric_name"] == "plays_downloads"
     assert row["episode_id"] == episode_id
+
+
+def test_growth_experiment_creation_requires_two_week_window_and_supports_status_updates(temp_db):
+    intelligence = GrowthIntelligence(temp_db.db_path)
+    payload = {
+        "name": "CTA wording test",
+        "hypothesis": "Subscribe + episode alerts CTA increases owned audience conversion.",
+        "primary_metric": "email_subscribers_gained",
+        "control_label": "Listen-only CTA",
+        "treatment_label": "Subscribe + episode alerts CTA",
+        "starts_on": "2026-12-20",
+        "ends_on": "2027-01-03",
+    }
+    with pytest.raises(GrowthIntelligenceError, match="at least a 7-day window"):
+        intelligence.create_experiment({**payload, "ends_on": "2026-12-24"}, actor="qa")
+    created = intelligence.create_experiment(payload, actor="qa")
+    assert created["status"] == "draft"
+    running = intelligence.create_experiment({"id": created["id"], "status": "running"}, actor="qa")
+    assert running["status"] == "running"
+    completed = intelligence.create_experiment({"id": created["id"], "status": "completed", "decision": "Treatment improved conversion."}, actor="qa")
+    assert completed["status"] == "completed"
+    assert completed["decision"] == "Treatment improved conversion."
+    with pytest.raises(GrowthIntelligenceError, match="Experiment not found"):
+        intelligence.create_experiment({"id": 99999, "status": "running"}, actor="qa")
+    with pytest.raises(GrowthIntelligenceError, match="status is invalid"):
+        intelligence.create_experiment({"id": created["id"], "status": "bogus"}, actor="qa")
