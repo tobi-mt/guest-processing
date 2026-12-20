@@ -31,6 +31,7 @@ from guest_database_manager.social_providers import (
     FacebookPublisher,
     InstagramPublisher,
     PublisherError,
+    ThreadsPublisher,
 )
 
 BLUESKY_PUBLIC_BASE = "https://public.api.bsky.app/xrpc"
@@ -173,14 +174,17 @@ class SocialAnalyticsCollector:
     def collect(self, *, actor: str, bundle_client: Optional[BundleSocialClient] = None) -> Dict[str, Any]:
         results = [self.collect_bluesky(actor=actor)]
         collected_meta: set[str] = set()
-        for platform in ("facebook", "instagram"):
+        for platform in ("facebook", "instagram", "threads"):
             credentials = (
                 self._first_party_credentials(platform)
                 if self._first_party_credentials else None
             )
             if not credentials:
                 continue
-            outcome = self.collect_meta(platform, credentials, actor=actor)
+            if platform == "threads":
+                outcome = self.collect_threads(credentials, actor=actor)
+            else:
+                outcome = self.collect_meta(platform, credentials, actor=actor)
             results.append(outcome)
             if outcome.get("status") == "collected":
                 collected_meta.add(platform)
@@ -223,6 +227,34 @@ class SocialAnalyticsCollector:
             actor=actor,
         )
         return {"platform": platform, "status": "collected"}
+
+    def collect_threads(
+        self, credentials: Dict[str, Any], *, actor: str,
+    ) -> Dict[str, Any]:
+        """Collect first-party Threads profile audience metrics."""
+        try:
+            info = ThreadsPublisher(credentials).account_metrics()
+        except PublisherError:
+            self._record(
+                platform="threads", account="", source="threads_graph",
+                error_code="request_failed", values={}, actor=actor,
+            )
+            return {"platform": "threads", "status": "request_failed"}
+        self._record(
+            platform="threads",
+            account=str(info.get("account") or ""),
+            source="threads_graph",
+            error_code="",
+            values={
+                "followers": _integer(info.get("followers")),
+                "views": _integer(info.get("views")),
+                "likes": _integer(info.get("likes")),
+                "comments": _integer(info.get("comments")),
+                "shares": _integer(info.get("shares")),
+            },
+            actor=actor,
+        )
+        return {"platform": "threads", "status": "collected"}
 
     def collect_bluesky(self, *, actor: str, handle: str = "") -> Dict[str, Any]:
         handle = (handle or os.environ.get(BLUESKY_HANDLE_ENV, "") or DEFAULT_BLUESKY_HANDLE).strip()

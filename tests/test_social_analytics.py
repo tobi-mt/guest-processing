@@ -155,3 +155,37 @@ def test_meta_account_snapshots_are_collected_first_party(temp_db, monkeypatch):
     assert channels["facebook"]["metrics"]["followers"] == 2100
     assert channels["instagram"]["metrics"]["followers"] == 4321
     assert channels["instagram"]["metrics"]["posts"] == 88
+
+
+def test_threads_account_snapshot_is_collected_first_party(temp_db, monkeypatch):
+    from guest_database_manager import social_providers
+    from guest_database_manager.social_analytics import SocialAnalyticsCollector
+
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append((url, params))
+        if url.endswith("/99/threads_insights"):
+            return type("R", (), {"ok": True, "status_code": 200, "json": lambda self: {"data": [
+                {"name": "followers_count", "values": [{"value": 631}]},
+                {"name": "views", "values": [{"value": 4200}]},
+                {"name": "likes", "values": [{"value": 84}]},
+                {"name": "replies", "values": [{"value": 9}]},
+                {"name": "reposts", "values": [{"value": 4}]},
+                {"name": "quotes", "values": [{"value": 2}]},
+            ]}})()
+        raise AssertionError(url)
+
+    monkeypatch.setattr(social_providers.requests, "get", fake_get)
+    collector = SocialAnalyticsCollector(temp_db.db_path)
+    result = collector.collect_threads(
+        {"access_token": "threads-token", "user_id": "99", "username": "mirrortalk.podcast"},
+        actor="test",
+    )
+    channel = next(item for item in collector.dashboard()["channels"] if item["platform"] == "threads")
+    assert result == {"platform": "threads", "status": "collected"}
+    assert channel["status"] == "current"
+    assert channel["source"] == "threads_graph"
+    assert channel["account"] == "mirrortalk.podcast"
+    assert channel["metrics"] == {"followers": 631, "views": 4200, "likes": 84, "comments": 9, "shares": 6}
+    assert calls[0][1]["metric"] == "views,likes,replies,reposts,quotes,followers_count"

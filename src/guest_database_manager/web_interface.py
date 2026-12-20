@@ -986,6 +986,7 @@ class GuestWebService:
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
             bundle_client_factory=self._bundle_social_client,
             meta_credentials=self._first_party_account_credentials,
+            threads_credentials=self._first_party_account_credentials,
         )
         self.funnel = FunnelStore(self.db_path)
         self.guest_reach = GuestReach(self.db_path)

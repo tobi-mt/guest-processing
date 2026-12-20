@@ -322,3 +322,60 @@ def test_meta_first_party_metrics_are_collected_and_feed_growth_signals(temp_db,
     assert meta["measured"] is True
     assert meta["metrics"]["impressions"] == 4000 or meta["metrics"]["impressions"] == 5000
     assert rows[0][1].split("|")[0] in {"facebook", "instagram"}
+
+
+def test_threads_first_party_metrics_are_collected_and_feed_growth_signals(temp_db, monkeypatch):
+    from guest_database_manager import social_providers
+
+    _seed_post(
+        temp_db.db_path,
+        platform="threads",
+        permalink="https://www.threads.net/@mirrortalk.podcast/post/th-post-1",
+    )
+    with sqlite3.connect(temp_db.db_path) as conn:
+        conn.execute(
+            "UPDATE amplification_posts SET provider_post_id='th-post-1', copy_arm='editorial', art_arm='framed', timing_arm='evening' WHERE platform='threads'"
+        )
+        conn.commit()
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/th-post-1/insights"):
+            return FakeResponse({"data": [
+                {"name": "views", "values": [{"value": 420}]},
+                {"name": "likes", "values": [{"value": 17}]},
+                {"name": "replies", "values": [{"value": 3}]},
+                {"name": "reposts", "values": [{"value": 2}]},
+                {"name": "quotes", "values": [{"value": 1}]},
+            ]})
+        raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr(social_providers.requests, "get", fake_get)
+    collector = SocialEngagementCollector(
+        temp_db.db_path,
+        threads_credentials=lambda platform: (
+            {"access_token": "threads-token", "user_id": "99", "username": "mirrortalk.podcast"}
+            if platform == "threads" else None
+        ),
+    )
+
+    result = collector.collect(actor="test")
+    dashboard = collector.dashboard()
+
+    assert result["collected"] == 1
+    assert result["failed"] == 0
+    post = dashboard["posts"][0]
+    assert post["platform"] == "threads"
+    assert post["source"] == "threads_graph"
+    assert post["error_code"] == ""
+    assert post["metrics"] == {"views": 420, "likes": 17, "comments": 3, "shares": 3}
+    with sqlite3.connect(temp_db.db_path) as conn:
+        rows = conn.execute(
+            """SELECT arm, meta_json FROM growth_signals
+               WHERE domain='social' AND entity_type='amplification_post' AND metric='score'"""
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0].startswith("threads|")
+    import json
+    meta = json.loads(rows[0][1])
+    assert meta["measured"] is True
+    assert meta["metrics"]["views"] == 420

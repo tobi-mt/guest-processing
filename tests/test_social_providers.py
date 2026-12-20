@@ -326,18 +326,24 @@ def test_threads_oauth_publish_carousel_video_and_metrics(monkeypatch):
 def test_linkedin_oauth_publish_and_metrics(monkeypatch):
     from guest_database_manager.social_providers import LinkedInOAuth, LinkedInPublisher
 
+    posts = []
+    uploads = []
+
     def fake_post(url, **kwargs):
         if "oauthToken" in url or url.endswith("/accessToken"):
             return FakeResponse({"access_token": "li-token", "expires_in": 3600})
-        if url.endswith("registerUpload"):
+        if url.endswith("/rest/images?action=initializeUpload"):
+            assert kwargs["headers"]["LinkedIn-Version"] == "202611"
+            assert kwargs["json"]["initializeUploadRequest"]["owner"] == "urn:li:person:abc123"
+            uploads.append(url)
+            n = len(uploads)
             return FakeResponse({"value": {
-                "asset": "urn:li:digitalmediaAsset:abc",
-                "uploadMechanism": {"com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest": {
-                    "uploadUrl": "https://upload.linkedin.example/put",
-                }},
+                "image": f"urn:li:image:{n}",
+                "uploadUrl": f"https://upload.linkedin.example/{n}",
             }})
-        if url.endswith("/ugcPosts"):
-            return FakeResponse({"id": "urn:li:share:777"}, headers={"x-restli-id": "urn:li:share:777"})
+        if url.endswith("/rest/posts"):
+            posts.append(kwargs["json"])
+            return FakeResponse({}, status=201, headers={"x-restli-id": "urn:li:share:777"})
         raise AssertionError(f"unexpected post {url}")
 
     def fake_put(url, **kwargs):
@@ -364,4 +370,16 @@ def test_linkedin_oauth_publish_and_metrics(monkeypatch):
     result = publisher.publish_images(images=[b"image-bytes"], caption="LinkedIn caption", alt_texts=["Cover"])
     assert result["provider"] == "linkedin"
     assert result["provider_post_id"] == "urn:li:share:777"
+    assert posts[-1]["content"] == {"media": {"id": "urn:li:image:1", "altText": "Cover"}}
+    assert posts[-1]["commentary"] == "LinkedIn caption"
+    multi = publisher.publish_images(
+        images=[b"image-one", b"image-two"],
+        caption="Carousel caption",
+        alt_texts=["Slide one", "Slide two"],
+    )
+    assert multi["provider_post_id"] == "urn:li:share:777"
+    assert posts[-1]["content"] == {"multiImage": {"images": [
+        {"id": "urn:li:image:2", "altText": "Slide one"},
+        {"id": "urn:li:image:3", "altText": "Slide two"},
+    ]}}
     assert publisher.metrics("urn:li:share:777") == {"likes": 14, "comments": 2}

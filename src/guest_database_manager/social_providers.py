@@ -902,11 +902,11 @@ LINKEDIN_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 LINKEDIN_API = "https://api.linkedin.com"
 LINKEDIN_SCOPES = "openid profile w_member_social"
-LINKEDIN_VERSION = "202401"
+LINKEDIN_VERSION = "202611"
 
 
 class ThreadsOAuth:
-    """Threads OAuth flow; reuses the configured Meta app credentials."""
+    """Threads OAuth flow using the dedicated Threads app credentials."""
 
     def __init__(self, app: Dict[str, str]):
         self.client_id = _text(app.get("client_id"))
@@ -1259,19 +1259,10 @@ class LinkedInPublisher:
         }
 
     def _upload_image(self, content: bytes, index: int) -> str:
-        body = {
-            "registerUploadRequest": {
-                "recipes": ["urn:li:digitalmediaRecipe:feedshare-image"],
-                "owner": self.author_urn,
-                "serviceRelationships": [{
-                    "relationshipType": "OWNER",
-                    "identifier": "urn:li:userGeneratedContent",
-                }],
-            }
-        }
+        body = {"initializeUploadRequest": {"owner": self.author_urn}}
         try:
             registered = requests.post(
-                f"{LINKEDIN_API}/v2/assets?action=registerUpload",
+                f"{LINKEDIN_API}/rest/images?action=initializeUpload",
                 headers={**self._headers(), "Content-Type": "application/json"},
                 json=body,
                 timeout=60,
@@ -1282,13 +1273,9 @@ class LinkedInPublisher:
             raise PublisherError(f"LinkedIn rejected the image upload (HTTP {registered.status_code}).")
         payload = registered.json() or {}
         value = payload.get("value") or {}
-        upload_url = _text(
-            (value.get("uploadMechanism") or {}).get(
-                "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest", {}
-            ).get("uploadUrl")
-        )
-        asset = _text(value.get("asset"))
-        if not upload_url or not asset:
+        upload_url = _text(value.get("uploadUrl"))
+        image_urn = _text(value.get("image"))
+        if not upload_url or not image_urn:
             raise PublisherError("LinkedIn did not return an upload URL.")
         try:
             uploaded = requests.put(
@@ -1304,40 +1291,48 @@ class LinkedInPublisher:
             raise PublisherError("LinkedIn could not accept the image.") from exc
         if not uploaded.ok:
             raise PublisherError(f"LinkedIn rejected image {index + 1} (HTTP {uploaded.status_code}).")
-        return asset
+        return image_urn
 
     def publish_images(
         self, *, images: list[bytes], caption: str, alt_texts: Optional[list[str]] = None,
     ) -> Dict[str, Any]:
-        media = [bytes(item) for item in (images or []) if item][:9]
+        media = [bytes(item) for item in (images or []) if item][:20]
         if not media:
             raise PublisherError("LinkedIn image posts need at least one image.")
         body = clean_post_text(caption)[:3000]
         if not body:
             raise PublisherError("A LinkedIn caption is required.")
         assets = [self._upload_image(content, index) for index, content in enumerate(media)]
-        media_payload = []
-        for index, asset in enumerate(assets):
-            alt = plain_line(alt_texts[index] if alt_texts and index < len(alt_texts) else "")
-            item: Dict[str, Any] = {"status": "READY", "media": asset}
-            if alt:
-                item["description"] = {"text": alt[:300]}
-            media_payload.append(item)
+        alts = [plain_line(alt_texts[index] if alt_texts and index < len(alt_texts) else "") for index in range(len(assets))]
+        if len(assets) == 1:
+            content: Dict[str, Any] = {"media": {"id": assets[0]}}
+            if alts[0]:
+                content["media"]["altText"] = alts[0][:4086]
+        else:
+            content = {
+                "multiImage": {
+                    "images": [
+                        {"id": asset, **({"altText": alt[:4086]} if alt else {})}
+                        for asset, alt in zip(assets, alts)
+                    ]
+                }
+            }
         payload = {
             "author": self.author_urn,
-            "lifecycleState": "PUBLISHED",
-            "specificContent": {
-                "com.linkedin.ugc.ShareContent": {
-                    "shareCommentary": {"text": body},
-                    "shareMediaCategory": "IMAGE",
-                    "media": media_payload,
-                }
+            "commentary": body,
+            "visibility": "PUBLIC",
+            "distribution": {
+                "feedDistribution": "MAIN_FEED",
+                "targetEntities": [],
+                "thirdPartyDistributionChannels": [],
             },
-            "visibility": {"com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"},
+            "lifecycleState": "PUBLISHED",
+            "isReshareDisabledByAuthor": False,
+            "content": content,
         }
         try:
             response = requests.post(
-                f"{LINKEDIN_API}/v2/ugcPosts",
+                f"{LINKEDIN_API}/rest/posts",
                 headers={**self._headers(), "Content-Type": "application/json"},
                 json=payload,
                 timeout=60,
@@ -1345,7 +1340,13 @@ class LinkedInPublisher:
         except requests.RequestException as exc:
             raise PublisherError("LinkedIn could not publish the post.") from exc
         if not response.ok:
-            raise PublisherError(f"LinkedIn rejected the post (HTTP {response.status_code}).")
+            detail = ""
+            try:
+                detail = _text((response.json() or {}).get("message"))
+            except ValueError:
+                detail = ""
+            suffix = f": {detail[:200]}" if detail else ""
+            raise PublisherError(f"LinkedIn rejected the post (HTTP {response.status_code}){suffix}.")
         post_urn = _text(response.headers.get("x-restli-id")) or _text((response.json() or {}).get("id"))
         permalink = f"https://www.linkedin.com/feed/update/{post_urn}" if post_urn else ""
         return {

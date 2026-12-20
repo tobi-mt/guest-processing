@@ -21,6 +21,7 @@ from guest_database_manager.social_providers import (
     FacebookPublisher,
     InstagramPublisher,
     PublisherError,
+    ThreadsPublisher,
 )
 
 BLUESKY_PUBLIC_BASE = "https://public.api.bsky.app/xrpc"
@@ -31,6 +32,7 @@ PLATFORM_SUPPORT = {
     "youtube": "youtube_data_api",
     "facebook": "meta_graph",
     "instagram": "meta_graph",
+    "threads": "threads_graph",
 }
 MAX_WINDOW_DAYS = 90
 
@@ -75,12 +77,14 @@ class SocialEngagementCollector:
         youtube_tokens: Optional[Callable[[], Iterable[Dict[str, Any]]]] = None,
         bundle_client_factory: Optional[Callable[[], Optional[BundleSocialClient]]] = None,
         meta_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        threads_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ):
         self.db_path = str(db_path)
         self._http_get = http_get
         self._youtube_tokens = youtube_tokens
         self._bundle_client_factory = bundle_client_factory
         self._meta_credentials = meta_credentials
+        self._threads_credentials = threads_credentials
 
     # ------------------------------------------------------------------ status
     def due(self) -> bool:
@@ -181,11 +185,13 @@ class SocialEngagementCollector:
         direct_failed_ids: set[int] = set()
         direct_attempted: set[int] = set()
         meta_creds: Dict[str, Optional[Dict[str, Any]]] = {}
+        threads_creds: Optional[Dict[str, Any]] = None
         for platform, collector in (
             ("bluesky", self._collect_bluesky),
             ("youtube", self._collect_youtube),
             ("facebook", self._collect_meta),
             ("instagram", self._collect_meta),
+            ("threads", self._collect_threads),
         ):
             platform_posts = [post for post in posts if post["platform"] == platform]
             if not platform_posts:
@@ -197,6 +203,13 @@ class SocialEngagementCollector:
                 meta_creds[platform] = credentials
                 direct_attempted.update(int(post["amplification_post_id"]) for post in platform_posts)
                 outcome = collector(platform_posts, platform=platform, credentials=credentials)
+            elif platform == "threads":
+                credentials = self._threads_credentials(platform) if self._threads_credentials else None
+                if not credentials:
+                    continue
+                threads_creds = credentials
+                direct_attempted.update(int(post["amplification_post_id"]) for post in platform_posts)
+                outcome = collector(platform_posts, credentials=credentials)
             else:
                 direct_attempted.update(int(post["amplification_post_id"]) for post in platform_posts)
                 outcome = collector(platform_posts)
@@ -211,6 +224,9 @@ class SocialEngagementCollector:
                 # Meta posts with connected credentials should report their own
                 # measurement state; Bundle returns plan_required for this team.
                 if platform not in meta_creds:
+                    fallback_posts.append(post)
+            elif platform == "threads":
+                if not threads_creds:
                     fallback_posts.append(post)
             elif post_id not in direct_attempted or post_id in direct_failed_ids:
                 fallback_posts.append(post)
@@ -406,6 +422,60 @@ class SocialEngagementCollector:
                 continue
             self._record(
                 post, platform_post_id=post_id, metrics=metrics, source="meta_graph",
+                error_code="",
+            )
+            collected += 1
+        return {"collected": collected, "failed": failed, "failed_ids": failed_ids}
+
+    def _collect_threads(
+        self, posts: list[Dict[str, Any]], *, credentials: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Collect first-party Threads insights for published pack or clip posts."""
+        collected = 0
+        failed = 0
+        failed_ids: list[int] = []
+        try:
+            publisher = ThreadsPublisher(credentials)
+        except PublisherError:
+            for post in posts:
+                self._record(
+                    post, platform_post_id=str(post.get("provider_post_id") or ""),
+                    metrics={}, source="threads_graph", error_code="credentials_invalid",
+                )
+            return {
+                "collected": 0, "failed": len(posts),
+                "failed_ids": [int(post["amplification_post_id"]) for post in posts],
+            }
+        for post in posts:
+            post_id = str(post.get("provider_post_id") or "").strip()
+            if not post_id:
+                self._record(
+                    post, platform_post_id="", metrics={}, source="threads_graph",
+                    error_code="missing_post_id",
+                )
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            try:
+                metrics = publisher.metrics(post_id)
+            except PublisherError:
+                self._record(
+                    post, platform_post_id=post_id, metrics={}, source="threads_graph",
+                    error_code="request_failed",
+                )
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            if not any(value is not None for value in (metrics or {}).values()):
+                self._record(
+                    post, platform_post_id=post_id, metrics={}, source="threads_graph",
+                    error_code="no_metrics",
+                )
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            self._record(
+                post, platform_post_id=post_id, metrics=metrics, source="threads_graph",
                 error_code="",
             )
             collected += 1
