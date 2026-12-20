@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.social_text import clean_post_text, plain_line
 
 PUBLIC_BASE = (
     os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
@@ -201,12 +202,12 @@ class SocialStudio:
         return dict(row) if row else {}
 
     def clip_drafts(self, clip: Dict[str, Any], *, variant: str = "") -> Dict[str, str]:
-        guest = _clean(clip.get("guest_name"))
-        topic = _clean(clip.get("topic")) or "A soulful conversation"
+        guest = plain_line(clip.get("guest_name"))
+        topic = plain_line(clip.get("topic")) or "A soulful conversation"
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
             episode = self._episode_context(conn, clip)
-        category = _clean(episode.get("category"))
+        category = plain_line(episode.get("category"))
         episode_id = int(clip.get("episode_id") or 0)
         tags = ["#MirrorTalk", "#SoulfulConversations"]
         if category:
@@ -250,8 +251,8 @@ class SocialStudio:
                     f"Listen: {link.format(platform=platform)}\n\n"
                     f"{platform_tags}"
                 )
-            drafts[platform] = text[: PLATFORM_LIMITS[platform]].strip()
-        drafts["youtube_title"] = f"{topic} | {guest} | Mirror Talk"[:100]
+            drafts[platform] = clean_post_text(text)[: PLATFORM_LIMITS[platform]].strip()
+        drafts["youtube_title"] = plain_line(f"{topic} | {guest} | Mirror Talk")[:100]
         return drafts
 
     # -------------------------------------------------------------- scheduling
@@ -293,7 +294,7 @@ class SocialStudio:
                     "short_cta" if (int(clip_id) + len(platform)) % 2 == 0 else "long_cta"
                 ) if platform in LINK_IN_BIO_PLATFORMS else "default"
                 drafts = self.clip_drafts(clip, variant=arm)
-                text = _clean((captions or {}).get(platform)) or drafts.get(platform, "")
+                text = clean_post_text((captions or {}).get(platform)) or drafts.get(platform, "")
                 if not text:
                     continue
                 key = f"clip:{clip_id}:{platform}:{day_key}"
@@ -452,7 +453,7 @@ class SocialStudio:
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
             rows = conn.execute(
-                """SELECT p.id, p.platform, p.provider_post_id, p.sent_at,
+                """SELECT p.id, p.platform, p.provider_post_id, p.sent_at, p.experiment_arm,
                           p.metric_score, c.guest_name, c.topic
                    FROM social_clip_posts p
                    JOIN social_clips c ON c.id = p.clip_id
@@ -488,14 +489,21 @@ class SocialStudio:
             ).fetchone()
         return bool(row and row[0])
 
-    def mark_posted(self, post_id: int, *, provider_post_id: str = "", provider_permalink: str = "") -> None:
+    def mark_posted(
+        self, post_id: int, *, provider_post_id: str = "",
+        provider_permalink: str = "", provider: str = "",
+    ) -> None:
         with connect_database(self.db_path) as conn:
             conn.execute(
                 """UPDATE social_clip_posts
                    SET status='posted', sent_at=CURRENT_TIMESTAMP, last_error='',
-                       provider_post_id=?, provider_permalink=?
+                       provider_post_id=?, provider_permalink=?, provider=CASE
+                         WHEN ? != '' THEN ? ELSE provider END
                    WHERE id=?""",
-                (_clean(provider_post_id)[:200], _clean(provider_permalink)[:1000], int(post_id)),
+                (
+                    _clean(provider_post_id)[:200], _clean(provider_permalink)[:1000],
+                    _clean(provider)[:80], _clean(provider)[:80], int(post_id),
+                ),
             )
             conn.commit()
 

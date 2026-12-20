@@ -1,0 +1,400 @@
+"""First-party amplification funnel: bot-filtered clicks, landing views and signups."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from html import escape as html_escape
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Dict, Optional
+from urllib.parse import urlencode
+
+from guest_database_manager.db_connection import connect_database
+from guest_database_manager.social_text import clean_post_text, plain_line
+
+BOT_UA_PATTERN = re.compile(
+    r"(bot|crawler|spider|slurp|preview|fetch|monitor|uptime|pingdom|headless|"
+    r"facebookexternalhit|meta-externalagent|twitterbot|linkedinbot|slackbot|"
+    r"discordbot|telegrambot|whatsapp|skype|googlebot|bingbot|duckduckbot|"
+    r"baiduspider|yandex|python-requests|curl/|wget/|axios|go-http-client|"
+    r"okhttp|postman|insomnia|libwww|scrapy|phantomjs|playwright|puppeteer)",
+    re.IGNORECASE,
+)
+
+EVENT_TYPES = (
+    "click", "landing_view", "listen_click", "follow_click",
+    "subscribe_click", "email_signup",
+)
+
+PLATFORM_FALLBACKS = {
+    "spotify": "https://open.spotify.com/show/0trwqguYCic32smqh3Ny60",
+    "apple_podcasts": "https://podcasts.apple.com/podcast/mirror-talk/id1518394292",
+    "youtube": "https://www.youtube.com/@mirrortalkpodcast",
+    "rss": "https://anchor.fm/s/261b1464/podcast/rss",
+}
+
+EMAIL_PATTERN = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[A-Za-z]{2,}$")
+
+
+def is_bot_user_agent(user_agent: Optional[str]) -> bool:
+    value = str(user_agent or "").strip()
+    if not value or len(value) < 8:
+        return True
+    return bool(BOT_UA_PATTERN.search(value))
+
+
+def normalized_visitor_hash(
+    *, cookie_value: str, ip: str, user_agent: str, salt: str = ""
+) -> str:
+    """Hash a visitor identifier; never store raw IP addresses or user agents."""
+    secret = (
+        salt
+        or os.environ.get("MIRROR_TALK_SOCIAL_TOKEN_KEY", "").strip()
+        or os.environ.get("MIRROR_TALK_DASHBOARD_SESSION_SECRET", "").strip()
+        or "mirror-talk-funnel-v1"
+    )
+    material = (
+        f"cookie:{cookie_value.strip()}" if cookie_value.strip()
+        else f"ipua:{str(ip or '').strip()}|{str(user_agent or '').strip()}"
+    )
+    return hashlib.sha256(f"{secret}|{material}".encode("utf-8")).hexdigest()[:32]
+
+
+def normalize_email(email: Any) -> str:
+    return str(email or "").strip().casefold()
+
+
+def is_valid_subscriber_email(email: Any) -> bool:
+    value = str(email or "").strip()
+    return bool(value and len(value) <= 254 and EMAIL_PATTERN.match(value))
+
+
+class FunnelStore:
+    """Persist and summarize first-party landing, follow and subscriber events."""
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = str(db_path)
+
+    def platform_links(self) -> Dict[str, str]:
+        links = dict(PLATFORM_FALLBACKS)
+        try:
+            with connect_database(self.db_path) as conn:
+                for key in ("spotify", "apple_podcasts", "youtube", "rss"):
+                    row = conn.execute(
+                        "SELECT listing_url FROM podcast_platform_registry WHERE platform_key = ?",
+                        (key,),
+                    ).fetchone()
+                    url = str(row[0] or "").strip() if row else ""
+                    if url.startswith("https://"):
+                        links[key] = url
+        except Exception:
+            pass
+        return links
+
+    def record_landing_view(
+        self, *, episode_id: int, platform: str = "", campaign: str = "",
+        visitor_hash: str = "", is_bot: bool = False,
+    ) -> bool:
+        return self._record_simple(
+            event_type="landing_view", episode_id=episode_id, platform=platform,
+            campaign=campaign, target="", visitor_hash=visitor_hash,
+            is_bot=is_bot, unique_per_day=True,
+        )
+
+    def record_action(
+        self, *, event_type: str, episode_id: int, platform: str = "",
+        campaign: str = "", target: str = "", visitor_hash: str = "",
+        is_bot: bool = False, metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        if event_type not in EVENT_TYPES or event_type in {"click", "email_signup"}:
+            return False
+        return self._record_simple(
+            event_type=event_type, episode_id=episode_id, platform=platform,
+            campaign=campaign, target=target, visitor_hash=visitor_hash,
+            is_bot=is_bot, metadata=metadata, unique_per_day=True,
+        )
+
+    def _record_simple(
+        self, *, event_type: str, episode_id: int, platform: str, campaign: str,
+        target: str, visitor_hash: str, is_bot: bool,
+        metadata: Optional[Dict[str, Any]] = None, unique_per_day: bool = True,
+    ) -> bool:
+        unique = not is_bot
+        today = date.today().isoformat()
+        with connect_database(self.db_path) as conn:
+            if unique and visitor_hash:
+                if unique_per_day:
+                    duplicate = conn.execute(
+                        """SELECT 1 FROM funnel_events
+                           WHERE event_type = ? AND visitor_hash = ?
+                             AND COALESCE(episode_id, 0) = ? AND platform = ? AND target = ?
+                             AND DATE(created_at) = ? AND is_bot = 0 AND is_unique = 1 LIMIT 1""",
+                        (event_type, visitor_hash, int(episode_id or 0), platform, target, today),
+                    ).fetchone()
+                else:
+                    duplicate = conn.execute(
+                        """SELECT 1 FROM funnel_events
+                           WHERE event_type = ? AND visitor_hash = ?
+                             AND COALESCE(episode_id, 0) = ? AND platform = ? AND target = ?
+                             AND is_bot = 0 AND is_unique = 1 LIMIT 1""",
+                        (event_type, visitor_hash, int(episode_id or 0), platform, target),
+                    ).fetchone()
+                unique = duplicate is None
+            conn.execute(
+                """INSERT INTO funnel_events
+                   (event_type, episode_id, platform, campaign, target, visitor_hash,
+                    is_bot, is_unique, metadata_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    event_type, int(episode_id) if episode_id else None,
+                    plain_line(platform)[:40], plain_line(campaign)[:120],
+                    plain_line(target)[:200], plain_line(visitor_hash)[:64],
+                    1 if is_bot else 0, 1 if unique else 0,
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                ),
+            )
+            conn.commit()
+        return unique
+
+    def subscribe(
+        self, *, email: Any, name: Any = "", episode_id: int = 0,
+        source: str = "listen-page", visitor_hash: str = "", is_bot: bool = False,
+    ) -> Dict[str, Any]:
+        if is_bot:
+            return {"status": "ignored"}
+        address = str(email or "").strip()
+        if not is_valid_subscriber_email(address):
+            raise ValueError("Enter a valid email address.")
+        normalized = normalize_email(address)
+        subscriber_name = plain_line(name)[:160]
+        created = False
+        with connect_database(self.db_path) as conn:
+            existing = conn.execute(
+                "SELECT id, status FROM newsletter_subscribers WHERE normalized_email = ?",
+                (normalized,),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """UPDATE newsletter_subscribers
+                       SET email = ?, name = CASE WHEN ? != '' THEN ? ELSE name END,
+                           source = ?, status = 'subscribed', updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (address[:254], subscriber_name, subscriber_name, plain_line(source)[:80], int(existing[0])),
+                )
+                created = str(existing[1]) != "subscribed"
+            else:
+                conn.execute(
+                    """INSERT INTO newsletter_subscribers
+                       (email, normalized_email, name, source, status, consent_basis, visitor_hash)
+                       VALUES (?, ?, ?, ?, 'subscribed', 'explicit_opt_in', ?)""",
+                    (
+                        address[:254], normalized, subscriber_name,
+                        plain_line(source)[:80] or "listen-page", plain_line(visitor_hash)[:64],
+                    ),
+                )
+                created = True
+            conn.execute(
+                """INSERT INTO funnel_events
+                   (event_type, episode_id, platform, campaign, target, visitor_hash,
+                    is_bot, is_unique, metadata_json)
+                   VALUES ('email_signup', ?, 'email', 'newsletter', 'listen-page', ?, 0, ?, ?)""",
+                (
+                    int(episode_id) if episode_id else None,
+                    plain_line(visitor_hash)[:64], 1 if created else 0,
+                    json.dumps({
+                        "source": plain_line(source)[:80],
+                        "subscriber_new": created,
+                        "email_domain": normalized.split("@", 1)[-1],
+                    }, ensure_ascii=False),
+                ),
+            )
+            count = int(conn.execute(
+                "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'subscribed'"
+            ).fetchone()[0])
+            conn.commit()
+        return {"status": "subscribed", "new": created, "subscriber_count": count}
+
+    def summary(self) -> Dict[str, Any]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            click_rows = [dict(row) for row in conn.execute(
+                """SELECT platform,
+                          SUM(CASE WHEN is_bot = 0 AND is_unique = 1 THEN 1 ELSE 0 END) AS unique_valid,
+                          SUM(CASE WHEN is_bot = 1 THEN 1 ELSE 0 END) AS bots,
+                          SUM(CASE WHEN is_bot = 0 AND is_unique = 0 THEN 1 ELSE 0 END) AS duplicates,
+                          COUNT(*) AS raw
+                   FROM amplification_clicks GROUP BY platform"""
+            ).fetchall()]
+            event_rows = [dict(row) for row in conn.execute(
+                """SELECT event_type, platform,
+                          SUM(CASE WHEN is_bot = 0 AND is_unique = 1 THEN 1 ELSE 0 END) AS unique_valid,
+                          SUM(CASE WHEN is_bot = 1 THEN 1 ELSE 0 END) AS bots,
+                          SUM(CASE WHEN is_bot = 0 AND is_unique = 0 THEN 1 ELSE 0 END) AS duplicates,
+                          COUNT(*) AS raw
+                   FROM funnel_events GROUP BY event_type, platform"""
+            ).fetchall()]
+            subscribers = int(conn.execute(
+                "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'subscribed'"
+            ).fetchone()[0])
+            latest_subscriber = conn.execute(
+                "SELECT MAX(created_at) FROM newsletter_subscribers"
+            ).fetchone()[0]
+        totals = {name: {"unique_valid": 0, "bots": 0, "duplicates": 0, "raw": 0}
+                  for name in EVENT_TYPES}
+        by_platform: Dict[str, Dict[str, int]] = {}
+        for row in click_rows:
+            platform = str(row["platform"] or "unknown")
+            bucket = totals["click"]
+            for key in ("unique_valid", "bots", "duplicates", "raw"):
+                bucket[key] += int(row[key] or 0)
+            by_platform.setdefault(platform, {})["click"] = int(row["unique_valid"] or 0)
+        for row in event_rows:
+            event = str(row["event_type"])
+            if event not in totals or event == "click":
+                continue
+            platform = str(row["platform"] or "unknown")
+            bucket = totals[event]
+            for key in ("unique_valid", "bots", "duplicates", "raw"):
+                bucket[key] += int(row[key] or 0)
+            by_platform.setdefault(platform, {})[event] = int(row["unique_valid"] or 0)
+        clicks = totals["click"]["unique_valid"]
+        views = totals["landing_view"]["unique_valid"]
+        listens = totals["listen_click"]["unique_valid"]
+        follows = totals["follow_click"]["unique_valid"]
+        signups = totals["email_signup"]["unique_valid"]
+
+        def rate(numerator: int, denominator: int) -> Optional[float]:
+            if denominator <= 0:
+                return None
+            return round(numerator * 100.0 / denominator, 1)
+
+        return {
+            "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "events": totals,
+            "by_platform": dict(sorted(by_platform.items())),
+            "newsletter_subscribers": subscribers,
+            "latest_subscriber_at": latest_subscriber,
+            "conversion_rates_pct": {
+                "click_to_landing_view": rate(views, clicks),
+                "landing_to_listen_click": rate(listens, views),
+                "landing_to_follow_click": rate(follows, views),
+                "landing_to_email_signup": rate(signups, views),
+            },
+            "note": (
+                "Unique, bot-filtered first-party events only. Email addresses are never "
+                "returned by this summary and raw IP addresses are never stored."
+            ),
+        }
+
+
+def render_listen_page(
+    record: Dict[str, Any], *, platform_links: Dict[str, str], subscribed: bool = False,
+) -> str:
+    """Render the lightweight owned-audience listen/landing page."""
+    episode_id = int(record.get("id") or 0)
+    title = plain_line(
+        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+    ) or "Mirror Talk"
+    guest = plain_line(record.get("guest_name"))
+    category = plain_line(record.get("category"))
+    description = clean_post_text(record.get("published_description") or "", keep_paragraphs=False)
+    if len(description) > 360:
+        description = description[:357].rsplit(" ", 1)[0] + "…"
+    artwork = plain_line(record.get("rss_artwork_url"))
+    if not (artwork.startswith("https://") or artwork.startswith("http://")):
+        artwork = ""
+    primary = f"/go?{urlencode({'event': 'listen_click', 'episode': episode_id, 'platform': 'landing', 'target': 'primary'})}"
+
+    def follow(label: str, key: str) -> str:
+        url = platform_links.get(key, "")
+        if not url:
+            return ""
+        href = "/go?" + urlencode({
+            "event": "follow_click", "episode": episode_id, "platform": key,
+            "target": f"{key}_follow",
+        })
+        return f'<a class="button secondary" href="{html_escape(href, quote=True)}">{html_escape(label)}</a>'
+
+    buttons = "".join(
+        item for item in (
+            follow("Follow on Spotify", "spotify"),
+            follow("Apple Podcasts", "apple_podcasts"),
+            follow("Subscribe on YouTube", "youtube"),
+            follow("RSS", "rss"),
+        ) if item
+    )
+    image_html = (
+        f'<img class="cover" src="{html_escape(artwork, quote=True)}" alt="{html_escape(title, quote=True)} episode artwork" loading="eager">'
+        if artwork else '<div class="cover placeholder" aria-hidden="true">MIRROR TALK</div>'
+    )
+    notice = (
+        '<p class="notice" role="status">You are subscribed. Look out for the next Mirror Talk episode.</p>'
+        if subscribed else ""
+    )
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,follow">
+<title>{html_escape(title)} | Mirror Talk</title>
+<style>
+:root {{ color-scheme: dark; --ink:#100c14; --card:#1b1421; --cream:#fff6ec; --soft:#e4d4c8; --accent:#ff7846; --gold:#efc27a; }}
+* {{ box-sizing:border-box; }}
+body {{ margin:0; background:radial-gradient(circle at 20% 0%,#3a1b31 0,#100c14 46%); color:var(--cream); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; line-height:1.55; }}
+main {{ max-width:920px; margin:0 auto; padding:40px 20px 64px; }}
+.brand {{ letter-spacing:.2em; font-size:12px; text-transform:uppercase; color:var(--gold); font-weight:700; }}
+.hero {{ display:grid; gap:28px; grid-template-columns:minmax(0,1fr); align-items:center; }}
+@media (min-width:720px) {{ .hero {{ grid-template-columns:260px minmax(0,1fr); }} }}
+.cover {{ width:100%; max-width:280px; aspect-ratio:1/1; object-fit:cover; border-radius:16px; border:1px solid rgba(255,246,236,.16); box-shadow:0 22px 60px rgba(0,0,0,.45); }}
+.cover.placeholder {{ display:flex; align-items:center; justify-content:center; background:linear-gradient(145deg,#4a2539,#1c1322); color:var(--gold); font-weight:800; letter-spacing:.16em; }}
+h1 {{ font-family:Georgia,"Times New Roman",serif; font-size:clamp(30px,5vw,46px); line-height:1.08; margin:10px 0 12px; }}
+.meta {{ color:var(--accent); font-weight:700; font-size:14px; letter-spacing:.08em; text-transform:uppercase; }}
+.desc {{ color:var(--soft); font-size:17px; margin:15px 0 24px; }}
+.actions {{ display:flex; flex-wrap:wrap; gap:10px; margin:0 0 26px; }}
+.button {{ display:inline-flex; min-height:46px; align-items:center; justify-content:center; padding:0 20px; border-radius:999px; background:var(--accent); color:#1a0d12; font-weight:800; text-decoration:none; }}
+.button.secondary {{ background:transparent; color:var(--cream); border:1px solid rgba(255,246,236,.26); }}
+.panel {{ margin-top:34px; padding:24px; background:rgba(27,20,33,.82); border:1px solid rgba(255,246,236,.12); border-radius:18px; }}
+.panel h2 {{ margin:0 0 8px; font-family:Georgia,serif; font-size:26px; }}
+.panel p {{ color:var(--soft); margin:0 0 16px; }}
+form {{ display:grid; gap:10px; }}
+input {{ width:100%; min-height:48px; border-radius:10px; border:1px solid rgba(255,246,236,.22); background:#120d17; color:var(--cream); padding:0 14px; font-size:16px; }}
+.notice {{ background:rgba(255,120,70,.15); border:1px solid rgba(255,120,70,.42); padding:12px 14px; border-radius:10px; margin-bottom:18px; }}
+footer {{ margin-top:32px; color:#b9a9a0; font-size:13px; }}
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">Mirror Talk · Soulful Conversations</div>
+  <section class="hero">
+    <div>{image_html}</div>
+    <div>
+      <div class="meta">{html_escape(category or "New episode")}</div>
+      <h1>{html_escape(title)}</h1>
+      {f'<div class="meta" style="color:#e4d4c8">with {html_escape(guest)}</div>' if guest else ''}
+      {f'<p class="desc">{html_escape(description)}</p>' if description else ''}
+      <div class="actions">
+        <a class="button" href="{html_escape(primary, quote=True)}">Listen to this episode</a>
+        {buttons}
+      </div>
+    </div>
+  </section>
+  <section class="panel" aria-labelledby="subscribe-title">
+    {notice}
+    <h2 id="subscribe-title">Never miss a conversation</h2>
+    <p>Get new Mirror Talk episodes and thoughtful notes by email. No spam; unsubscribe any time.</p>
+    <form method="post" action="/api/newsletter/subscribe">
+      <input type="hidden" name="episode_id" value="{episode_id}">
+      <input type="hidden" name="source" value="listen-page">
+      <input type="text" name="name" placeholder="First name (optional)" autocomplete="given-name" maxlength="160">
+      <input type="email" name="email" placeholder="Your email address" autocomplete="email" required maxlength="254">
+      <button class="button" type="submit">Subscribe by email</button>
+    </form>
+  </section>
+  <footer>Mirror Talk: Soulful Conversations · mirrortalkpodcast.com</footer>
+</main>
+</body>
+</html>"""

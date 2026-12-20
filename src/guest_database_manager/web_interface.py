@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 from dotenv import load_dotenv
 from openpyxl import Workbook
+from PIL import Image
 
 # Load environment variables from .env file
 load_dotenv()
@@ -82,6 +83,7 @@ from guest_database_manager.partner_discovery import curated_signals
 from guest_database_manager.partner_pitch_templates import list_pitch_templates
 from guest_database_manager.podcast_insights import PodcastInsights
 from guest_database_manager.content_amplification import ContentAmplification
+from guest_database_manager.social_text import clean_post_text, plain_line
 from guest_database_manager.bundle_social import BundleSocialClient, BundleSocialError
 from guest_database_manager.public_ratings import PublicRatingsCollector
 from guest_database_manager.podcast_advisory import PodcastAdvisory
@@ -89,7 +91,7 @@ from guest_database_manager.growth_decision_intelligence import GrowthDecisionIn
 from guest_database_manager.podcast_analytics_connectors import AnalyticsConnectorError, PodcastAnalyticsConnectors
 from guest_database_manager.podcast_source_monitor import PodcastSourceMonitor
 from guest_database_manager.social_analytics import SocialAnalyticsCollector
-from guest_database_manager.social_engagement import SocialEngagementCollector
+from guest_database_manager.social_engagement import SocialEngagementCollector, social_engagement_score
 from guest_database_manager.guest_reach import GuestReach
 from guest_database_manager.youtube_attribution import YouTubeAttributionCollector
 from guest_database_manager.social_studio import (
@@ -111,13 +113,24 @@ from guest_database_manager.social_providers import (
     FacebookPublisher,
     GoogleOAuth,
     InstagramPublisher,
+    LinkedInOAuth,
+    LinkedInPublisher,
     MetaOAuth,
     ProviderAppStore,
+    ThreadsOAuth,
+    ThreadsPublisher,
     YouTubePublisher,
     signed_state,
     verify_state,
 )
+from guest_database_manager.social_funnel import (
+    FunnelStore,
+    is_bot_user_agent,
+    normalized_visitor_hash,
+    render_listen_page,
+)
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
+from guest_database_manager.podcast_catalog import MetadataHygiene, PodcastCatalogManager
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
 from guest_database_manager.production_governance import POLICY_VERSION, classify_focus
 from guest_database_manager.recommendation_learning import (
@@ -940,6 +953,8 @@ class GuestWebService:
     _amplification_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
     _social_studio_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
     _social_studio_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
+    _worker_health: Dict[str, Dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
+    _worker_health_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.database = GuestDatabase(self.db_path)
@@ -961,14 +976,18 @@ class GuestWebService:
         self.growth_decision_intelligence = GrowthDecisionIntelligence(self.db_path)
         self.podcast_source_monitor = PodcastSourceMonitor(self.db_path)
         self.social_analytics = SocialAnalyticsCollector(
-            self.db_path, bundle_factory=self._bundle_social_client
+            self.db_path,
+            bundle_factory=self._bundle_social_client,
+            first_party_credentials=self._first_party_account_credentials,
         )
         self.podcast_analytics_connectors = PodcastAnalyticsConnectors(self.db_path)
         self.social_engagement = SocialEngagementCollector(
             self.db_path,
             youtube_tokens=self.podcast_analytics_connectors.google_youtube_access_tokens,
             bundle_client_factory=self._bundle_social_client,
+            meta_credentials=self._first_party_account_credentials,
         )
+        self.funnel = FunnelStore(self.db_path)
         self.guest_reach = GuestReach(self.db_path)
         self.social_studio = SocialStudio(self.db_path)
         self.social_accounts = SocialAccountStore(self.db_path)
@@ -982,9 +1001,135 @@ class GuestWebService:
         )
         self.public_ratings = PublicRatingsCollector(self.db_path)
         self.podcast_release_readiness = PodcastReachReleaseReadiness(self.db_path)
+        self.catalog_manager = PodcastCatalogManager(self.db_path)
+        self.metadata_hygiene = MetadataHygiene(self.db_path)
+
+    @staticmethod
+    def _utc_stamp() -> str:
+        return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    def _record_worker_cycle(
+        self, name: str, *, started_at: str, ok: bool, error: str = ""
+    ) -> None:
+        """Keep a bounded in-memory health record for one background worker cycle."""
+        with self._worker_health_lock:
+            state = self._worker_health.setdefault(name, {"cycles": 0, "consecutive_failures": 0})
+            state["cycles"] = int(state.get("cycles") or 0) + 1
+            finished = self._utc_stamp()
+            state["last_started_at"] = started_at
+            state["last_finished_at"] = finished
+            if ok:
+                state["last_success_at"] = finished
+                state["consecutive_failures"] = 0
+                state["last_error"] = ""
+            else:
+                state["consecutive_failures"] = int(state.get("consecutive_failures") or 0) + 1
+                state["last_error"] = str(error or "worker cycle failed")[:300]
+
+    def pipeline_health(self) -> Dict[str, Any]:
+        """Return worker liveness, last-cycle health and publishing queue state."""
+        watched = {
+            "email_outbox": self._outbox_thread,
+            "learning": self._learning_thread,
+            "transcript_sync": self._transcript_thread,
+            "partner_engine": self._partner_engine_worker_thread,
+            "amplification_publisher": self._amplification_worker_thread,
+            "social_studio_publisher": self._social_studio_worker_thread,
+        }
+        with self._worker_health_lock:
+            recorded = {name: dict(value) for name, value in self._worker_health.items()}
+        workers: Dict[str, Any] = {}
+        for name, thread in watched.items():
+            item = recorded.get(name, {})
+            item["alive"] = bool(thread and thread.is_alive())
+            item["started"] = thread is not None
+            workers[name] = item
+        clip_counts: Dict[str, int] = {}
+        try:
+            with connect_database(self.db_path) as conn:
+                for status, count in conn.execute(
+                    "SELECT status, COUNT(*) FROM social_clip_posts GROUP BY status"
+                ).fetchall():
+                    clip_counts[str(status)] = int(count)
+        except Exception:
+            clip_counts = {}
+        return {
+            "generated_at": self._utc_stamp(),
+            "workers": workers,
+            "amplification": {
+                "settings": self.content_amplification.autopublish_settings(),
+                "queue": self.content_amplification.publish_status(),
+            },
+            "social_studio": {"post_status_counts": clip_counts},
+            "bundle_social_configured": self._bundle_social_client() is not None,
+        }
 
     def get_growth_intelligence(self) -> Dict[str, Any]:
         return self.growth_intelligence.dashboard()
+
+    def ensure_growth_experiments(self, *, actor: str = "growth-automation") -> Dict[str, Any]:
+        """Ensure the live social experiments are recorded as governed hypotheses."""
+        today = datetime.now(timezone.utc).date()
+        ends = today + timedelta(days=14)
+        specs = (
+            {
+                "name": "Carousel copy style: editorial vs curiosity",
+                "hypothesis": "Curiosity-led cover hooks produce more unique landing clicks and engagement per reach than editorial hooks.",
+                "primary_metric": "conversion_rate_pct",
+                "control_label": "editorial",
+                "treatment_label": "curiosity",
+                "actor": actor,
+                "correlation_id": "social-pack-copy-v1",
+            },
+            {
+                "name": "Carousel cover art: framed vs immersive",
+                "hypothesis": "Immersive full-bleed cover art produces more unique landing clicks and engagement per reach than framed hero covers.",
+                "primary_metric": "conversion_rate_pct",
+                "control_label": "framed",
+                "treatment_label": "immersive",
+                "actor": actor,
+                "correlation_id": "social-pack-art-v1",
+            },
+            {
+                "name": "Publishing window: evening vs morning",
+                "hypothesis": "Evening US publishing (about 00:05 UTC) produces more unique landing clicks and engagement than morning US publishing (about 13:00 UTC).",
+                "primary_metric": "conversion_rate_pct",
+                "control_label": "evening",
+                "treatment_label": "morning",
+                "actor": actor,
+                "correlation_id": "social-pack-timing-v1",
+            },
+        )
+        created = 0
+        saved: list[dict[str, Any]] = []
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            for spec in specs:
+                existing = conn.execute(
+                    "SELECT * FROM growth_experiments WHERE name = ? ORDER BY id DESC LIMIT 1",
+                    (spec["name"],),
+                ).fetchone()
+                if existing:
+                    saved.append(dict(existing))
+                    continue
+                cursor = conn.execute(
+                    """INSERT INTO growth_experiments
+                       (name, hypothesis, primary_metric, control_label, treatment_label,
+                        status, starts_on, ends_on, actor, correlation_id)
+                       VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)""",
+                    (
+                        spec["name"], spec["hypothesis"], spec["primary_metric"],
+                        spec["control_label"], spec["treatment_label"],
+                        today.isoformat(), ends.isoformat(), spec["actor"], spec["correlation_id"],
+                    ),
+                )
+                created += 1
+                row = conn.execute(
+                    "SELECT * FROM growth_experiments WHERE id = ?", (int(cursor.lastrowid),)
+                ).fetchone()
+                saved.append(dict(row))
+            conn.commit()
+        return {"created": created, "experiments": saved, "actor": actor}
 
     def list_amplification_opportunities(self, *, limit: int = 8, public_base_url: str = "") -> Dict[str, Any]:
         """Return human-reviewable amplification opportunities from verified reach evidence."""
@@ -1020,38 +1165,179 @@ class GuestWebService:
             return None
         return BundleSocialClient(key, team_id)
 
+    def _amplification_webhook_slides(
+        self, episode_id: int, platform: str, base_url: str, *, ttl_seconds: int = 24 * 60 * 60
+    ) -> list[Dict[str, Any]]:
+        """Slide metadata with signed public image URLs when a media key exists."""
+        manifest = self.content_amplification.carousel_manifest(int(episode_id), str(platform))
+        slides: list[Dict[str, Any]] = []
+        for slide in manifest["slides"]:
+            item = dict(slide)
+            try:
+                path = self.social_media.signed_carousel_path(
+                    int(episode_id), str(platform), int(slide["index"]), ttl_seconds=ttl_seconds
+                )
+                item["image_url"] = f"{base_url}{path}"
+            except PublisherError:
+                pass
+            slides.append(item)
+        return slides
+
+    def _first_party_account_credentials(self, platform: str) -> Optional[Dict[str, Any]]:
+        """Return decrypted first-party credentials for a connected platform."""
+        accounts = [
+            account for account in self.social_accounts.list()
+            if account["platform"] == platform and account["status"] == "connected"
+        ]
+        if not accounts:
+            return None
+
+        def brand_rank(account: Dict[str, Any]) -> tuple:
+            text = f"{account.get('account_label', '')} {account.get('username', '')}".casefold().replace(" ", "")
+            return (0 if "mirrortalk" in text else 1, str(account.get("account_label") or ""))
+
+        accounts.sort(key=brand_rank)
+        try:
+            return self.social_accounts.credentials(int(accounts[0]["id"]))
+        except Exception:
+            return None
+
+    def _first_party_bluesky_credentials(self) -> Optional[Dict[str, Any]]:
+        """Return decrypted first-party Bluesky credentials when connected."""
+        return self._first_party_account_credentials("bluesky")
+
+    def _direct_social_publish(
+        self,
+        episode_id: int,
+        platform: str,
+        body: str,
+        credentials: Dict[str, Any],
+        *,
+        actor: str,
+        experiment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Publish images through a connected first-party platform, free of Bundle quotas."""
+        slides = self.content_amplification.publish_slides(
+            episode_id, platform, experiment=experiment
+        )
+        alt_texts = [slide["alt_text"] for slide in slides]
+        if platform == "bluesky":
+            result = BlueskyPublisher(credentials).publish_images(
+                text=body, images=[slide["png"] for slide in slides], alt_texts=alt_texts
+            )
+        elif platform == "facebook":
+            result = FacebookPublisher(credentials).publish_images(
+                images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
+            )
+        elif platform == "instagram":
+            urls = [
+                f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
+                for slide in slides
+            ]
+            result = InstagramPublisher(credentials).publish_images(
+                image_urls=urls, caption=body, alt_texts=alt_texts
+            )
+        elif platform == "threads":
+            urls = [
+                f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
+                for slide in slides
+            ]
+            result = ThreadsPublisher(credentials).publish_images(
+                image_urls=urls, caption=body, alt_texts=alt_texts
+            )
+        elif platform == "linkedin":
+            result = LinkedInPublisher(credentials).publish_images(
+                images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
+            )
+        else:
+            raise PublisherError("This platform has no direct image publisher.")
+        return {
+            "provider": platform,
+            "provider_post_id": str(result.get("provider_post_id") or ""),
+            "provider_permalink": str(result.get("provider_permalink") or ""),
+        }
+
     def publish_amplification_draft(
-        self, episode_id: int, platform: str, text: str, *, actor: str
+        self, episode_id: int, platform: str, text: str, *, actor: str, variant: str = ""
     ) -> Dict[str, Any]:
         """Publish one human-approved draft through Bundle.social or the configured webhook."""
         record = self.content_amplification.episode_record(episode_id)
         if not record:
             raise WebInterfaceError("Episode not found.")
         normalized = _normalize_text(platform).lower()
-        if normalized not in {"linkedin", "x", "instagram", "facebook", "threads", "bluesky"}:
+        if normalized not in {"linkedin", "x", "instagram", "facebook", "threads", "bluesky", "tiktok"}:
             raise WebInterfaceError("This channel is not enabled for auto-publishing.")
-        body = _normalize_text(text)
+        body = clean_post_text(text)
         if not body or len(body) > 6000:
             raise WebInterfaceError("A complete draft is required before publishing.")
-        title = (
-            _normalize_text(record.get("published_title"))
-            or _normalize_text(record.get("episode_title"))
+        title = plain_line(
+            record.get("published_title")
+            or record.get("episode_title")
             or "Mirror Talk"
-        )
+        ) or "Mirror Talk"
         reference_key = f"manual-amplify:{episode_id}:{normalized}:{date.today().isoformat()}"
+        safe_variant = re.sub(r"[^a-zA-Z0-9_-]+", "-", plain_line(variant)).strip("-")[:24]
+        if safe_variant:
+            reference_key = f"{reference_key}:{safe_variant}"
+        if normalized in {"bluesky", "facebook", "instagram", "threads", "linkedin"}:
+            credentials = self._first_party_account_credentials(normalized)
+            if credentials:
+                try:
+                    result = self._direct_social_publish(
+                        episode_id, normalized, body, credentials, actor=actor
+                    )
+                except (PublisherError, ValueError) as exc:
+                    raise WebInterfaceError(str(exc)) from exc
+                try:
+                    self.content_amplification.record_external_post(
+                        episode_id=episode_id,
+                        platform=normalized,
+                        text=body,
+                        idempotency_key=reference_key,
+                        provider=normalized,
+                        provider_status="POSTED",
+                        provider_post_id=result["provider_post_id"],
+                        provider_permalink=result["provider_permalink"],
+                    )
+                except Exception:
+                    logger.warning("Published %s post could not be added to engagement tracking", normalized)
+                return {
+                    "status": "posted",
+                    "provider": normalized,
+                    "platform": normalized,
+                    "post": {
+                        "id": result["provider_post_id"],
+                        "status": "POSTED",
+                        "externalData": {normalized.upper(): {
+                            "id": result["provider_post_id"],
+                            "permalink": result["provider_permalink"],
+                        }},
+                    },
+                }
         client = self._bundle_social_client()
         if client:
-            image = self.content_amplification.quote_card_png(episode_id, normalized)
+            allowed, reason = self.content_amplification.bundle_platform_allowed(normalized)
+            if not allowed:
+                raise WebInterfaceError(reason)
             try:
+                slides = self.content_amplification.publish_slides(episode_id, normalized)
+                images = [slide["png"] for slide in slides]
+                alt_texts = [slide["alt_text"] for slide in slides]
                 result = client.create_post(
                     normalized,
                     body,
                     reference_key=reference_key,
                     title=title,
-                    image_bytes=image,
+                    images=images,
+                    alt_texts=alt_texts,
                 )
             except BundleSocialError as exc:
+                if self.content_amplification.is_bundle_quota_error(exc):
+                    self.content_amplification.record_bundle_exhausted(str(exc))
                 raise WebInterfaceError(str(exc)) from exc
+            except ValueError as exc:
+                raise WebInterfaceError(str(exc)) from exc
+            self.content_amplification.record_bundle_usage()
             provider_post = result.get("post") or {}
             try:
                 self.content_amplification.record_external_post(
@@ -1083,22 +1369,31 @@ class GuestWebService:
             headers["Authorization"] = f"Bearer {token}"
         tracked_link = (
             f"{self._public_base_url()}/r/amplify?"
-            + urlencode({"episode": episode_id, "platform": normalized, "campaign": f"amplify_episode_{episode_id}"})
+            + urlencode({
+                "episode": episode_id, "platform": normalized,
+                "campaign": f"amplify_episode_{episode_id}", "landing": "1",
+            })
         )
         try:
+            slide_payloads = self._amplification_webhook_slides(
+                episode_id, normalized, self._public_base_url()
+            )
             response = requests.post(
                 webhook_url,
                 headers=headers,
                 json={
                     "episode_id": episode_id,
                     "title": title,
-                    "guest_name": _normalize_text(record.get("guest_name")),
+                    "guest_name": plain_line(record.get("guest_name")),
                     "platform": normalized,
                     "campaign": f"amplify_episode_{episode_id}",
                     "text": body,
                     "tracked_link": tracked_link,
                     "idempotency_key": reference_key,
                     "requires_human_approval": True,
+                    "slide_count": len(slide_payloads),
+                    "image_urls": [slide["image_url"] for slide in slide_payloads if slide.get("image_url")],
+                    "slides": slide_payloads,
                 },
                 timeout=15,
             )
@@ -1139,41 +1434,94 @@ class GuestWebService:
         def run() -> None:
             assert self._amplification_worker_stop is not None
             while not self._amplification_worker_stop.is_set():
+                cycle_started = self._utc_stamp()
+                cycle_error = ""
                 try:
                     current = self.content_amplification.autopublish_settings()
                     if current.get("enabled") and current.get("publishing_configured"):
                         opportunities = self.content_amplification.opportunities(
-                            limit=8, public_base_url=public_base_url
+                            limit=200, public_base_url=public_base_url
                         )
+                        publish_platforms: list[str] = []
+                        for platform in current.get("allowed_platforms") or []:
+                            if self._first_party_account_credentials(platform):
+                                publish_platforms.append(platform)
+                            elif bundle_client:
+                                allowed, _reason = self.content_amplification.bundle_platform_allowed(platform)
+                                if allowed:
+                                    publish_platforms.append(platform)
+                            elif webhook_url:
+                                publish_platforms.append(platform)
                         self.content_amplification.queue_auto_publish(
                             opportunities.get("opportunities") or [],
-                            allowed_platforms=current.get("allowed_platforms") or [],
+                            allowed_platforms=publish_platforms,
                             min_score=int(current.get("min_score") or 85),
-                            daily_limit=int(current.get("daily_limit") or 2),
+                            daily_limit=int(current.get("daily_limit") or 1),
+                            pack_mode=bool(current.get("pack_mode", True)),
+                            cooldown_days=int(current.get("cooldown_days") or 30),
                         )
-                        for post in self.content_amplification.claim_due_posts(limit=5):
+                        for post in self.content_amplification.claim_due_posts(limit=10):
                             attempts = int(post.get("attempts") or 0) + 1
                             provider = ""
                             provider_status = ""
                             provider_post_id = ""
                             provider_permalink = ""
+                            experiment = {
+                                "copy_arm": str(post.get("copy_arm") or ""),
+                                "art_arm": str(post.get("art_arm") or ""),
+                                "timing_arm": str(post.get("timing_arm") or ""),
+                            }
                             try:
-                                if bundle_client:
+                                platform = str(post["platform"])
+                                direct_credentials = (
+                                    self._first_party_account_credentials(platform)
+                                    if platform in {"bluesky", "facebook", "instagram", "threads", "linkedin"}
+                                    else None
+                                )
+                                if direct_credentials:
+                                    result = self._direct_social_publish(
+                                        int(post["episode_id"]),
+                                        platform,
+                                        clean_post_text(str(post["text"])),
+                                        direct_credentials,
+                                        actor="amplification-autopublish",
+                                        experiment=experiment,
+                                    )
+                                    provider = platform
+                                    provider_status = "POSTED"
+                                    provider_post_id = str(result.get("provider_post_id") or "")
+                                    provider_permalink = str(result.get("provider_permalink") or "")
+                                elif bundle_client:
+                                    allowed, reason = self.content_amplification.bundle_platform_allowed(platform)
+                                    if not allowed:
+                                        self.content_amplification.mark_post_failed(
+                                            int(post["id"]),
+                                            error=reason,
+                                            attempts=attempts,
+                                            next_attempt_at=None,
+                                            terminal=True,
+                                            provider_status="QUOTA",
+                                        )
+                                        continue
                                     record = self.content_amplification.episode_record(int(post["episode_id"])) or {}
-                                    title = (
-                                        _normalize_text(record.get("published_title"))
-                                        or _normalize_text(record.get("episode_title"))
+                                    title = plain_line(
+                                        record.get("published_title")
+                                        or record.get("episode_title")
                                         or "Mirror Talk"
+                                    ) or "Mirror Talk"
+                                    platform = str(post["platform"])
+                                    slides = self.content_amplification.publish_slides(
+                                        int(post["episode_id"]), platform, experiment=experiment
                                     )
-                                    image = self.content_amplification.quote_card_png(
-                                        int(post["episode_id"]), str(post["platform"])
-                                    )
+                                    images = [slide["png"] for slide in slides]
+                                    alt_texts = [slide["alt_text"] for slide in slides]
                                     result = bundle_client.create_post(
-                                        str(post["platform"]),
-                                        str(post["text"]),
+                                        platform,
+                                        clean_post_text(str(post["text"])),
                                         reference_key=str(post["idempotency_key"]),
                                         title=title,
-                                        image_bytes=image,
+                                        images=images,
+                                        alt_texts=alt_texts,
                                     )
                                     provider = "bundle.social"
                                     provider_post = result.get("post") or {}
@@ -1186,6 +1534,9 @@ class GuestWebService:
                                     headers = {"Content-Type": "application/json"}
                                     if webhook_token:
                                         headers["Authorization"] = f"Bearer {webhook_token}"
+                                    slide_payloads = self._amplification_webhook_slides(
+                                        int(post["episode_id"]), str(post["platform"]), public_base_url
+                                    )
                                     response = requests.post(
                                         webhook_url,
                                         headers=headers,
@@ -1193,27 +1544,40 @@ class GuestWebService:
                                             "episode_id": int(post["episode_id"]),
                                             "platform": post["platform"],
                                             "campaign": post["campaign"],
-                                            "text": post["text"],
+                                            "text": clean_post_text(str(post["text"])),
                                             "tracked_link": post.get("tracked_link") or "",
                                             "idempotency_key": post["idempotency_key"],
                                             "requires_human_approval": False,
+                                            "slide_count": len(slide_payloads),
+                                            "image_urls": [slide["image_url"] for slide in slide_payloads if slide.get("image_url")],
+                                            "slides": slide_payloads,
                                         },
                                         timeout=15,
                                     )
                                     response.raise_for_status()
                                     provider = "webhook"
                                     provider_status = "accepted"
-                            except (BundleSocialError, requests.RequestException) as exc:
-                                next_attempt = (
-                                    datetime.now(timezone.utc) + timedelta(minutes=15 * attempts)
-                                ).replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+                            except (BundleSocialError, PublisherError, requests.RequestException, ValueError) as exc:
+                                quota_blocked = (
+                                    isinstance(exc, BundleSocialError)
+                                    and self.content_amplification.is_bundle_quota_error(exc)
+                                )
+                                if quota_blocked:
+                                    self.content_amplification.record_bundle_exhausted(str(exc))
+                                    next_attempt = None
+                                else:
+                                    next_attempt = (
+                                        datetime.now(timezone.utc) + timedelta(minutes=15 * attempts)
+                                    ).replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
                                 self.content_amplification.mark_post_failed(
                                     int(post["id"]),
                                     error=str(exc)[:500],
                                     attempts=attempts,
                                     next_attempt_at=next_attempt,
-                                    terminal=attempts >= 3,
-                                    provider_status="ERROR" if bundle_client else "",
+                                    terminal=quota_blocked or attempts >= 3,
+                                    provider_status=(
+                                        "QUOTA" if quota_blocked else ("ERROR" if bundle_client else "")
+                                    ),
                                 )
                             else:
                                 self.content_amplification.mark_post_sent(
@@ -1223,6 +1587,8 @@ class GuestWebService:
                                     provider_post_id=provider_post_id,
                                     provider_permalink=provider_permalink,
                                 )
+                                if provider == "bundle.social":
+                                    self.content_amplification.record_bundle_usage()
                         if bundle_client:
                             for row in self.content_amplification.recent_posts_for_reconciliation(limit=5):
                                 try:
@@ -1250,9 +1616,19 @@ class GuestWebService:
                                     self.content_amplification.update_post_provider(
                                         int(row["id"]), provider_status=provider_status
                                     )
-                except Exception:
+                except Exception as exc:
+                    cycle_error = str(exc)
                     logger.exception("Amplification auto-publish cycle failed")
-                self._amplification_worker_stop.wait(max(60.0, float(interval_seconds)))
+                self._record_worker_cycle(
+                    "amplification_publisher",
+                    started_at=cycle_started,
+                    ok=not cycle_error,
+                    error=cycle_error,
+                )
+                wait_seconds = max(60.0, float(interval_seconds))
+                if "locked" in cycle_error.lower():
+                    wait_seconds = min(wait_seconds, 15.0)
+                self._amplification_worker_stop.wait(wait_seconds)
 
         self._amplification_worker_thread = Thread(
             target=run, name="amplification-publisher", daemon=True
@@ -1280,9 +1656,12 @@ class GuestWebService:
         def run() -> None:
             assert self._social_studio_worker_stop is not None
             while not self._social_studio_worker_stop.is_set():
+                cycle_started = self._utc_stamp()
+                cycle_error = ""
                 try:
                     self.social_ingest.backfill(actor="autopilot")
-                except Exception:
+                except Exception as exc:
+                    cycle_error = str(exc)
                     logger.exception("Social Studio auto-schedule pass failed")
                 try:
                     for post in self.social_studio.claim_due_posts(limit=10):
@@ -1302,6 +1681,12 @@ class GuestWebService:
                             )
                             continue
                         try:
+                            allowed, reason = self.content_amplification.bundle_platform_allowed(platform)
+                            if not allowed:
+                                self.social_studio.mark_failed(
+                                    int(post["id"]), error=reason, terminal=True, attempts=attempts
+                                )
+                                continue
                             result = client.create_video_post(
                                 platform,
                                 str(post.get("text") or ""),
@@ -1314,21 +1699,28 @@ class GuestWebService:
                                 int(post["id"]),
                                 provider_post_id=str(provider_post.get("id") or ""),
                                 provider_permalink=client.permalink_for(provider_post, platform),
+                                provider="bundle.social",
                             )
+                            self.content_amplification.record_bundle_usage()
                         except BundleSocialError as exc:
+                            quota_blocked = self.content_amplification.is_bundle_quota_error(exc)
+                            if quota_blocked:
+                                self.content_amplification.record_bundle_exhausted(str(exc))
                             self.social_studio.mark_failed(
                                 int(post["id"]),
                                 error=str(exc),
-                                terminal=attempts >= 3,
+                                terminal=quota_blocked or attempts >= 3,
                                 attempts=attempts,
                             )
                     try:
                         self._refresh_social_metrics()
-                    except Exception:
+                    except Exception as exc:
+                        cycle_error = cycle_error or str(exc)
                         logger.exception("Social Studio metrics refresh failed")
                     try:
                         self.growth_loops.run_if_due(every_hours=6.0)
-                    except Exception:
+                    except Exception as exc:
+                        cycle_error = cycle_error or str(exc)
                         logger.exception("Growth loop cycle failed")
                     for row in (self.social_studio.recent_posted(limit=10) if client else []):
                         try:
@@ -1352,9 +1744,19 @@ class GuestWebService:
                                     provider_post, str(row["platform"])
                                 ),
                             )
-                except Exception:
+                except Exception as exc:
+                    cycle_error = cycle_error or str(exc)
                     logger.exception("Social Studio publishing cycle failed")
-                self._social_studio_worker_stop.wait(max(30.0, float(interval_seconds)))
+                self._record_worker_cycle(
+                    "social_studio_publisher",
+                    started_at=cycle_started,
+                    ok=not cycle_error,
+                    error=cycle_error,
+                )
+                wait_seconds = max(30.0, float(interval_seconds))
+                if "locked" in cycle_error.lower():
+                    wait_seconds = 10.0
+                self._social_studio_worker_stop.wait(wait_seconds)
 
         self._social_studio_worker_thread = Thread(
             target=run, name="social-studio-publisher", daemon=True
@@ -1396,13 +1798,13 @@ class GuestWebService:
             "platform": platform,
             "clip_id": clip_id,
             "scheduled_for": str(post.get("scheduled_for") or ""),
-            "caption": str(post.get("text") or ""),
+            "caption": clean_post_text(str(post.get("text") or "")),
             "media_url": f"{base}{media_path}",
             "filename": f"mirror-talk-{post_id}.mp4",
             "duration_seconds": post.get("duration_seconds"),
             "trim_to_seconds": post.get("trim_to_seconds"),
-            "guest_name": post.get("guest_name"),
-            "topic": post.get("topic"),
+            "guest_name": plain_line(post.get("guest_name")),
+            "topic": plain_line(post.get("topic")),
         }
         headers = {
             "Content-Type": "application/json",
@@ -1431,11 +1833,13 @@ class GuestWebService:
         return True
 
     def _refresh_social_metrics(self) -> int:
-        """Measure posted clips and feed the best-time model."""
+        """Measure posted clips across connected first-party channels and feed the loop."""
         measured = 0
         accounts = {
             account["platform"]: account for account in self.social_accounts.list()
-            if account["platform"] in {"bluesky", "youtube"} and account["status"] == "connected"
+            if account["platform"] in {
+                "bluesky", "youtube", "facebook", "instagram", "threads",
+            } and account["status"] == "connected"
         }
         if not accounts:
             return 0
@@ -1450,24 +1854,55 @@ class GuestWebService:
                 youtube = YouTubePublisher(
                     self.social_accounts.credentials(int(accounts["youtube"]["id"])), app=app
                 )
+        facebook = (
+            FacebookPublisher(self.social_accounts.credentials(int(accounts["facebook"]["id"])))
+            if "facebook" in accounts else None
+        )
+        instagram = (
+            InstagramPublisher(self.social_accounts.credentials(int(accounts["instagram"]["id"])))
+            if "instagram" in accounts else None
+        )
+        threads = (
+            ThreadsPublisher(self.social_accounts.credentials(int(accounts["threads"]["id"])))
+            if "threads" in accounts else None
+        )
         for post in self.social_studio.posts_needing_metrics(limit=10):
             platform = str(post.get("platform") or "").lower()
             provider_id = str(post.get("provider_post_id") or "")
+            signal_meta: Dict[str, Any] = {}
             try:
                 if platform == "bluesky" and bluesky:
                     counts = bluesky.metrics(provider_id)
                     interactions = counts["likes"] * 3 + counts["reposts"] * 5 + counts["replies"] * 2
-                    extra = {}
+                    extra = {
+                        "likes": counts["likes"], "comments": counts["replies"],
+                        "shares": counts["reposts"] + counts.get("quotes", 0),
+                    }
+                    score = min(2.0, 0.2 + interactions / 25.0)
                 elif platform == "youtube" and youtube:
                     raw = youtube.metrics(provider_id)
                     counts = {"likes": raw["likes"], "reposts": 0, "replies": raw["comments"]}
                     interactions = raw["likes"] * 3 + raw["comments"] * 2 + raw["views"] / 50.0
-                    extra = {"views": raw["views"]}
+                    extra = {"views": raw["views"], "likes": raw["likes"], "comments": raw["comments"]}
+                    score = min(2.0, 0.2 + interactions / 25.0)
+                elif platform in {"facebook", "instagram", "threads"}:
+                    publisher = {"facebook": facebook, "instagram": instagram, "threads": threads}.get(platform)
+                    if not publisher:
+                        continue
+                    raw = publisher.metrics(provider_id)
+                    metrics_map = {k: int(v) for k, v in raw.items() if v is not None}
+                    counts = {
+                        "likes": int(metrics_map.get("likes") or 0),
+                        "reposts": int(metrics_map.get("shares") or 0),
+                        "replies": int(metrics_map.get("comments") or 0),
+                    }
+                    extra = metrics_map
+                    score = social_engagement_score(metrics_map)
                 else:
                     continue
             except PublisherError:
                 continue
-            score = min(2.0, 0.2 + interactions / 25.0)
+            signal_meta = {"measured": True, **extra}
             sent_at = str(post.get("sent_at") or "")
             try:
                 posted_at = datetime.fromisoformat(sent_at).replace(tzinfo=timezone.utc)
@@ -1492,7 +1927,11 @@ class GuestWebService:
                 value=score,
                 arm=f"{post['platform']}|{local.weekday()}|{local.hour}",
                 source=str(post["platform"]),
-                meta={"style": str(post.get("experiment_arm") or "default"), **extra},
+                meta={
+                    "style": str(post.get("experiment_arm") or "default"),
+                    "experiment_arm": str(post.get("experiment_arm") or ""),
+                    **signal_meta,
+                },
             )
             measured += 1
         return measured
@@ -1500,15 +1939,17 @@ class GuestWebService:
     def _publish_first_party_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
         """Publish a due clip through a connected first-party account, when supported."""
         platform = str(post.get("platform") or "").lower()
-        if platform in {"facebook", "instagram"}:
-            return self._hand_off_to_make(post, attempts=attempts)
-        if platform not in {"bluesky", "youtube"}:
+        if platform not in {"bluesky", "youtube", "facebook", "instagram", "threads"}:
+            if platform in {"facebook", "instagram"}:
+                return self._hand_off_to_make(post, attempts=attempts)
             return False
         accounts = [
             account for account in self.social_accounts.list()
             if account["platform"] == platform and account["status"] == "connected"
         ]
         if not accounts:
+            if platform in {"facebook", "instagram"}:
+                return self._hand_off_to_make(post, attempts=attempts)
             return False
         clip_id = int(post["clip_id"])
         post_id = int(post["id"])
@@ -1526,22 +1967,29 @@ class GuestWebService:
             return True
         try:
             credentials = self.social_accounts.credentials(int(accounts[0]["id"]))
+            caption = clean_post_text(str(post.get("text") or ""))
             if platform == "facebook":
                 publisher = FacebookPublisher(credentials)
                 result = publisher.publish_video(
-                    video=media_path.read_bytes(), caption=str(post.get("text") or "")
+                    video=media_path.read_bytes(), caption=caption
                 )
-            elif platform == "instagram":
+            elif platform in {"instagram", "threads"}:
                 signed = (
                     self.social_media.signed_post_path(post_id)
                     if self.social_media.post_exists(post_id)
                     else self.social_media.signed_path(clip_id)
                 )
                 public_base = self._service_public_url()
-                publisher = InstagramPublisher(credentials)
-                result = publisher.publish_reel(
-                    video_url=f"{public_base}{signed}", caption=str(post.get("text") or "")
-                )
+                if platform == "instagram":
+                    publisher = InstagramPublisher(credentials)
+                    result = publisher.publish_reel(
+                        video_url=f"{public_base}{signed}", caption=caption
+                    )
+                else:
+                    publisher = ThreadsPublisher(credentials)
+                    result = publisher.publish_video(
+                        video_url=f"{public_base}{signed}", caption=caption
+                    )
             elif platform == "youtube":
                 app = self.provider_apps.get("youtube")
                 if not app:
@@ -1549,16 +1997,16 @@ class GuestWebService:
                 publisher = YouTubePublisher(credentials, app=app)
                 result = publisher.upload(
                     video=media_path.read_bytes(),
-                    title=f"{post.get('topic') or 'Mirror Talk clip'} | {post.get('guest_name') or 'Mirror Talk'}",
-                    description=str(post.get("text") or ""),
-                    tags=["Mirror Talk", "Soulful Conversations", str(post.get("guest_name") or "Podcast")],
+                    title=plain_line(f"{post.get('topic') or 'Mirror Talk clip'} | {post.get('guest_name') or 'Mirror Talk'}"),
+                    description=caption,
+                    tags=["Mirror Talk", "Soulful Conversations", plain_line(post.get("guest_name")) or "Podcast"],
                 )
             else:
                 publisher = BlueskyPublisher(credentials)
                 result = publisher.publish_video(
-                    text=str(post.get("text") or ""),
+                    text=caption,
                     video=media_path.read_bytes(),
-                    alt=f"{post.get('topic') or 'Mirror Talk clip'} with {post.get('guest_name') or 'a guest'}",
+                    alt=plain_line(f"{post.get('topic') or 'Mirror Talk clip'} with {post.get('guest_name') or 'a guest'}"),
                 )
         except PublisherError as exc:
             self.social_studio.mark_failed(
@@ -1569,6 +2017,7 @@ class GuestWebService:
             int(post["id"]),
             provider_post_id=str(result.get("provider_post_id") or ""),
             provider_permalink=str(result.get("provider_permalink") or ""),
+            provider=platform,
         )
         self.social_media.delete_post(post_id)
         if not self.social_studio.clip_has_pending_posts(clip_id):
@@ -1602,6 +2051,9 @@ class GuestWebService:
         dashboard["source_coverage"] = coverage
         dashboard["social_media"] = self.social_analytics.dashboard()
         dashboard["social_engagement"] = self.social_engagement.dashboard()
+        dashboard["funnel"] = self.funnel.summary()
+        dashboard["catalog_reconciliation"] = self.catalog_manager.report()
+        dashboard["metadata_hygiene"] = self.metadata_hygiene.report()
         dashboard["guest_reach"] = self.guest_reach.dashboard(
             dashboard.get("episode_performance") or []
         )
@@ -2084,6 +2536,67 @@ class GuestWebService:
             idempotency_key=_normalize_text(payload.get("idempotency_key")),
         )
 
+    def outreach_readiness(self) -> Dict[str, Any]:
+        """Summarize guest and partner outreach queues without changing decisions."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            application_counts = {
+                str(row["status"]): int(row["n"])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM guest_applications GROUP BY status"
+                ).fetchall()
+            }
+            pending_applications = [dict(row) for row in conn.execute(
+                """SELECT a.id, a.guest_id, a.status, a.submitted_at, g.full_name AS guest_name,
+                          g.passion_topic, g.message_takeaway
+                   FROM guest_applications a JOIN guests g ON g.id = a.guest_id
+                   WHERE a.status IN ('submitted', 'triage', 'needs_information')
+                   ORDER BY CASE a.status WHEN 'needs_information' THEN 0 ELSE 1 END,
+                            a.submitted_at, a.id
+                   LIMIT 25"""
+            ).fetchall()]
+            partner_counts = {
+                str(row["status"]): int(row["n"])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM partner_prospects GROUP BY status"
+                ).fetchall()
+            }
+            draft_counts = {
+                str(row["status"]): int(row["n"])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM partner_pitch_drafts GROUP BY status"
+                ).fetchall()
+            }
+            pitches_ready = [dict(row) for row in conn.execute(
+                """SELECT p.id, p.organisation_name, p.contact_name, p.fit_score,
+                          (SELECT COUNT(*) FROM partner_pitch_drafts d WHERE d.prospect_id = p.id) AS drafts
+                   FROM partner_prospects p
+                   WHERE p.status = 'research' AND p.fit_score >= 50
+                   ORDER BY p.fit_score DESC, p.id LIMIT 25"""
+            ).fetchall()]
+            kit_counts = {
+                str(row["status"]): int(row["n"])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM guest_share_kits GROUP BY status"
+                ).fetchall()
+            }
+        return {
+            "guest_applications": {
+                "counts": application_counts,
+                "pending_submitted": int(application_counts.get("submitted", 0)),
+                "needs_information": int(application_counts.get("needs_information", 0)),
+                "queue": pending_applications,
+                "note": "Guest decisions change people's lives and require an operator decision; nothing is auto-accepted or declined.",
+            },
+            "partner_pipeline": {
+                "prospect_counts": partner_counts,
+                "pitch_draft_counts": draft_counts,
+                "likelihood_ready": pitches_ready,
+                "note": "Partner pitches remain human-approved; the engine only researches and drafts.",
+            },
+            "guest_share_kits": {"counts": kit_counts},
+        }
+
     def get_partner_reach_proof(self) -> Dict[str, Any]:
         """Return a sponsor-safe, source-backed audience snapshot for pitches."""
         try:
@@ -2304,8 +2817,15 @@ class GuestWebService:
                 if not prospect_id:
                     continue
                 try:
-                    if _normalize_text(prospect.get("website")):
+                    existing_domains = {
+                        urlsplit(str(item.get("source_url") or "")).netloc.casefold()
+                        for item in (prospect.get("evidence") or [])
+                        if item.get("source_url")
+                    }
+                    if _normalize_text(prospect.get("website")) and len(existing_domains) < 2:
                         self.partner_intelligence.enrich_from_free_sources(prospect_id, actor=actor)
+                        summary["enriched"] += 1
+                    else:
                         summary["enriched"] += 1
                     current = self.partner_intelligence.get_prospect(prospect_id) or {}
                     before_candidates = len(current.get("contact_candidates") or [])
@@ -2390,7 +2910,13 @@ class GuestWebService:
 
     def _run_partner_engine_cycle_background(self, *, actor: str) -> None:
         try:
-            self.run_partner_engine_cycle(actor=actor)
+            try:
+                max_prospects = int(os.environ.get("MIRROR_TALK_PARTNER_ENGINE_MAX_PROSPECTS", "3"))
+            except (TypeError, ValueError):
+                max_prospects = 3
+            self.run_partner_engine_cycle(
+                actor=actor, max_prospects=max(1, min(10, max_prospects))
+            )
         except Exception:
             logger.exception("Partner engine cycle failed")
         finally:
@@ -2450,24 +2976,60 @@ class GuestWebService:
         def run() -> None:
             assert self._partner_engine_worker_stop is not None
             while not self._partner_engine_worker_stop.is_set():
-                latest = self.database.latest_automation_run("partner_engine")
-                due = True
-                if latest and latest.get("started_at"):
-                    started = self._parse_datetime_static(latest["started_at"])
-                    if started:
-                        if started.tzinfo is None:
-                            started = started.replace(tzinfo=timezone.utc)
-                        due = (
-                            datetime.now(timezone.utc) - started.astimezone(timezone.utc)
-                        ).total_seconds() >= interval
-                if due:
-                    with self._partner_engine_lock:
-                        should_run = not self._partner_engine_running
+                cycle_started = self._utc_stamp()
+                cycle_error = ""
+                try:
+                    latest = self.database.latest_automation_run("partner_engine")
+                    due = True
+                    stale_seconds = 1800.0
+                    try:
+                        stale_seconds = max(300.0, float(os.environ.get(
+                            "MIRROR_TALK_PARTNER_ENGINE_STALE_SECONDS", "1800"
+                        )))
+                    except (TypeError, ValueError):
+                        stale_seconds = 1800.0
+                    if latest and latest.get("started_at"):
+                        started = self._parse_datetime_static(latest["started_at"])
+                        if started:
+                            if started.tzinfo is None:
+                                started = started.replace(tzinfo=timezone.utc)
+                            age = (
+                                datetime.now(timezone.utc) - started.astimezone(timezone.utc)
+                            ).total_seconds()
+                            if latest.get("status") == "running":
+                                if age < stale_seconds:
+                                    due = False
+                                else:
+                                    try:
+                                        self.database.finish_automation_run(
+                                            int(latest["id"]), status="failed",
+                                            details={"error": "Interrupted run marked stale by scheduler."},
+                                        )
+                                    except Exception:
+                                        pass
+                                    due = True
+                            else:
+                                due = age >= interval
+                    if due:
+                        with self._partner_engine_lock:
+                            should_run = not self._partner_engine_running
+                            if should_run:
+                                self._partner_engine_running = True
                         if should_run:
-                            self._partner_engine_running = True
-                    if should_run:
-                        self._run_partner_engine_cycle_background(actor="partner-engine-automation")
-                self._partner_engine_worker_stop.wait(max(300.0, interval))
+                            self._run_partner_engine_cycle_background(actor="partner-engine-automation")
+                except Exception as exc:
+                    cycle_error = str(exc)
+                    logger.exception("Partner engine scheduler cycle failed")
+                self._record_worker_cycle(
+                    "partner_engine",
+                    started_at=cycle_started,
+                    ok=not cycle_error,
+                    error=cycle_error,
+                )
+                wait_seconds = max(300.0, interval)
+                if "locked" in cycle_error.lower():
+                    wait_seconds = min(wait_seconds, 30.0)
+                self._partner_engine_worker_stop.wait(wait_seconds)
 
         self._partner_engine_worker_thread = Thread(
             target=run, name="partner-engine-scheduler", daemon=True
@@ -2490,13 +3052,24 @@ class GuestWebService:
         def run() -> None:
             assert self._outbox_stop is not None
             while not self._outbox_stop.is_set():
+                cycle_started = self._utc_stamp()
+                cycle_error = ""
                 try:
                     self.process_pending_email_outbox(limit=10, worker_id=worker_id)
-                except Exception:
+                except Exception as exc:
                     # Attempt details remain in the outbox; the worker must survive
                     # transient provider and database failures.
-                    pass
-                self._outbox_stop.wait(max(1.0, float(interval_seconds)))
+                    cycle_error = str(exc)
+                self._record_worker_cycle(
+                    "email_outbox",
+                    started_at=cycle_started,
+                    ok=not cycle_error,
+                    error=cycle_error,
+                )
+                wait_seconds = max(1.0, float(interval_seconds))
+                if "locked" in cycle_error.lower():
+                    wait_seconds = max(wait_seconds, 10.0)
+                self._outbox_stop.wait(wait_seconds)
 
         self._outbox_thread = Thread(target=run, name="guest-email-outbox", daemon=True)
         self._outbox_thread.start()
@@ -2522,6 +3095,13 @@ class GuestWebService:
         def run() -> None:
             assert self._learning_stop is not None
             while not self._learning_stop.is_set():
+                cycle_started = self._utc_stamp()
+                cycle_errors: list[str] = []
+
+                def record_error(exc: Exception, message: str) -> None:
+                    cycle_errors.append(str(exc))
+                    logger.exception(message)
+
                 try:
                     auto_release = os.environ.get(
                         RSS_AUTO_RELEASE_ENABLED_ENV_VAR, "true"
@@ -2529,8 +3109,8 @@ class GuestWebService:
                     self.reconcile_rss_releases(
                         actor="rss-release-automation", apply_lifecycle=auto_release
                     )
-                except Exception:
-                    logger.exception("RSS release reconciliation cycle failed")
+                except Exception as exc:
+                    record_error(exc, "RSS release reconciliation cycle failed")
                 analytics_leader = self._try_acquire_analytics_job_lease(
                     owner_id=analytics_worker_id,
                     lease_seconds=max(300.0, float(interval)),
@@ -2538,14 +3118,14 @@ class GuestWebService:
                 if analytics_leader:
                     try:
                         self.podcast_source_monitor.run(actor="podcast-source-automation")
-                    except Exception:
-                        logger.exception("Podcast source monitoring cycle failed")
+                    except Exception as exc:
+                        record_error(exc, "Podcast source monitoring cycle failed")
                     try:
                         self.sync_google_analytics(actor="podcast-analytics-automation")
                     except AnalyticsConnectorError:
                         logger.warning("Private podcast analytics synchronization needs attention")
-                    except Exception:
-                        logger.exception("Private podcast analytics synchronization failed")
+                    except Exception as exc:
+                        record_error(exc, "Private podcast analytics synchronization failed")
                     try:
                         if self.podcast_analytics_connectors.openpodcast_auto_sync_due():
                             self.sync_openpodcast_analytics(actor="podcast-analytics-automation")
@@ -2555,8 +3135,8 @@ class GuestWebService:
                             "OpenPodcast analytics synchronization needs attention (%s)",
                             safe_status.get("last_error_code") or "sync_failed",
                         )
-                    except Exception:
-                        logger.exception("OpenPodcast analytics synchronization failed")
+                    except Exception as exc:
+                        record_error(exc, "OpenPodcast analytics synchronization failed")
                     try:
                         if self.podcast_analytics_connectors.website_player_sync_due():
                             self.sync_website_player_analytics(actor="podcast-analytics-automation")
@@ -2565,38 +3145,50 @@ class GuestWebService:
                             "Website player analytics synchronization needs attention (%s)",
                             getattr(exc, "code", "") or "sync_failed",
                         )
-                    except Exception:
-                        logger.exception("Website player analytics synchronization failed")
+                    except Exception as exc:
+                        record_error(exc, "Website player analytics synchronization failed")
                     try:
                         if self.social_analytics.due():
                             self.social_analytics.collect(actor="podcast-analytics-automation")
-                    except Exception:
-                        logger.exception("Social analytics collection failed")
+                    except Exception as exc:
+                        record_error(exc, "Social analytics collection failed")
                     try:
                         if self.social_engagement.due():
                             self.social_engagement.collect(actor="podcast-analytics-automation")
-                    except Exception:
-                        logger.exception("Social post engagement collection failed")
+                    except Exception as exc:
+                        record_error(exc, "Social post engagement collection failed")
                     try:
                         if self.youtube_attribution.due():
                             self.youtube_attribution.collect(actor="podcast-analytics-automation")
-                    except Exception:
-                        logger.exception("YouTube episode attribution failed")
+                    except Exception as exc:
+                        record_error(exc, "YouTube episode attribution failed")
                 try:
                     self._schedule_public_ratings(actor="podcast-analytics-automation")
-                except Exception:
+                except Exception as exc:
+                    cycle_errors.append(str(exc))
                     logger.error("Could not schedule public ratings collection")
                 try:
                     self.run_shadow_learning_cycle(actor="shadow-learning-automation")
                     self.run_recommendation_learning_cycle(actor="learning-automation")
                 except sqlite3.OperationalError as exc:
                     if "locked" in str(exc).lower():
+                        cycle_errors.append(str(exc))
                         logger.warning("Learning cycle deferred because the database was busy; it will retry next cycle")
                     else:
-                        logger.exception("Shadow learning observation cycle failed")
-                except Exception:
-                    logger.exception("Shadow learning observation cycle failed")
-                self._learning_stop.wait(max(60.0, float(interval)))
+                        record_error(exc, "Shadow learning observation cycle failed")
+                except Exception as exc:
+                    record_error(exc, "Shadow learning observation cycle failed")
+                cycle_error = "; ".join(cycle_errors)
+                self._record_worker_cycle(
+                    "learning",
+                    started_at=cycle_started,
+                    ok=not cycle_errors,
+                    error=cycle_error,
+                )
+                wait_seconds = max(60.0, float(interval))
+                if "locked" in cycle_error.lower():
+                    wait_seconds = min(wait_seconds, 30.0)
+                self._learning_stop.wait(wait_seconds)
 
         self._learning_thread = Thread(target=run, name="recommendation-shadow-learning", daemon=True)
         self._learning_thread.start()
@@ -2667,15 +3259,27 @@ class GuestWebService:
         def run() -> None:
             assert self._transcript_stop is not None
             while not self._transcript_stop.is_set():
+                cycle_started = self._utc_stamp()
+                cycle_error = ""
                 try:
                     self.sync_ask_mirror_talk_transcripts(
                         overwrite_existing=False,
                         approved_sources_only=True,
                         actor="transcript-sync-automation",
                     )
-                except Exception:
+                except Exception as exc:
+                    cycle_error = str(exc)
                     logger.exception("Approved transcript synchronization cycle failed")
-                self._transcript_stop.wait(max(60.0, float(interval)))
+                self._record_worker_cycle(
+                    "transcript_sync",
+                    started_at=cycle_started,
+                    ok=not cycle_error,
+                    error=cycle_error,
+                )
+                wait_seconds = max(60.0, float(interval))
+                if "locked" in cycle_error.lower():
+                    wait_seconds = min(wait_seconds, 15.0)
+                self._transcript_stop.wait(wait_seconds)
 
         self._transcript_thread = Thread(
             target=run, name="approved-transcript-sync", daemon=True
@@ -8656,6 +9260,82 @@ class GuestWebService:
             raise WebInterfaceError("Episode not found after release email send.")
         return self._normalize_episode_record(refreshed)
 
+    def create_guest_share_kits(
+        self, episode_ids: Sequence[int], *, actor: str = "operator"
+    ) -> Dict[str, Any]:
+        ids: list[int] = []
+        for value in episode_ids or []:
+            try:
+                episode_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if episode_id > 0:
+                ids.append(episode_id)
+        if not ids:
+            raise WebInterfaceError("Choose at least one episode.")
+        return self.content_amplification.create_guest_share_kit_drafts(
+            ids, actor=actor, public_base_url=self._public_base_url()
+        )
+
+    def send_guest_share_kit(
+        self, episode_id: int, *, actor: str = "operator",
+        subject: str = "", body: str = "",
+        additional_recipients: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Send a human-approved guest share kit through the approved email outbox."""
+        episode = self.database.get_episode_by_id(int(episode_id))
+        if not episode:
+            raise WebInterfaceError("Episode not found.")
+        guest_email = _normalize_text(episode.get("guest_email"))
+        if not guest_email:
+            raise WebInterfaceError("This episode does not have a guest email.")
+        email_manager = self._build_email_manager()
+        if not email_manager.is_configured():
+            raise WebInterfaceError("Dashboard email is not configured on the server.")
+        kit = self.content_amplification.guest_share_kit(
+            int(episode_id), public_base_url=self._public_base_url()
+        )
+        self.content_amplification.create_guest_share_kit_drafts(
+            [int(episode_id)], actor=actor, public_base_url=self._public_base_url()
+        )
+        resolved_subject = subject.strip() or kit["email_subject"]
+        resolved_body = body.strip() or kit["email_body"]
+        cc_recipients = self._resolve_email_recipients(
+            guest_email,
+            [*self._representative_cc_for_record(episode, email_type="guest_share_kit"),
+             *(additional_recipients or [])],
+        )[1:]
+        outbox_id = self._queue_approved_email(
+            email_type="guest_share_kit", sent_to=guest_email,
+            subject=resolved_subject, body=resolved_body,
+            idempotency_key=f"guest_share_kit:{int(episode_id)}:{_normalize_text(episode.get('release_date'))}",
+            correlation_id=f"episode:{int(episode_id)}",
+            interview_id=int(episode["interview_id"]) if episode.get("interview_id") else None,
+            cc_recipients=cc_recipients,
+        )
+        delivery = self.database.get_email_outbox_by_id(outbox_id) or {}
+        sent = str(delivery.get("status") or "") == "sent"
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE guest_share_kits
+                   SET status=?, approved_by=?, approved_at=CURRENT_TIMESTAMP,
+                       sent_at=CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE sent_at END,
+                       outbox_id=?, updated_at=CURRENT_TIMESTAMP
+                   WHERE episode_id=?""",
+                ("sent" if sent else "approved", actor[:80], 1 if sent else 0,
+                 outbox_id, int(episode_id)),
+            )
+            conn.commit()
+        return {
+            "episode_id": int(episode_id),
+            "guest_share_kit": {
+                "episode_id": int(episode_id), "guest_name": kit["guest_name"],
+                "listen_url": kit["listen_url"], "email_subject": resolved_subject,
+            },
+            "outbox_id": outbox_id,
+            "status": str(delivery.get("status") or "queued"),
+        }
+
     def sync_google_calendar_interviews(
         self,
         *,
@@ -9936,10 +10616,93 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                             "episode": episode_id,
                             "platform": platform,
                             "campaign": f"amplify_episode_{episode_id}",
+                            "landing": "1",
                         })
                     )
                     return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Invalid amplification link"})
+            return
+
+        if request_path.startswith("/listen/"):
+            episode_text = request_path[len("/listen/"):].strip("/")
+            if not episode_text.isdigit():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found"})
+                return
+            episode_id = int(episode_text)
+            record = self.service.content_amplification.episode_record(episode_id)
+            if not record:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found"})
+                return
+            query = self._query_params(self.path)
+            visitor_hash, new_cookie, is_bot = self._visitor_context()
+            try:
+                self.service.funnel.record_landing_view(
+                    episode_id=episode_id,
+                    platform=_normalize_text(query.get("utm_source"))[:40] or "direct",
+                    campaign=_normalize_text(query.get("utm_campaign"))[:120],
+                    visitor_hash=visitor_hash,
+                    is_bot=is_bot,
+                )
+            except Exception:
+                logger.exception("Landing view could not be recorded")
+            html_payload = render_listen_page(
+                record,
+                platform_links=self.service.funnel.platform_links(),
+                subscribed=_normalize_text(query.get("subscribed")) == "1",
+            )
+            self._send_html(HTTPStatus.OK, html_payload, visitor_cookie=new_cookie)
+            return
+
+        if request_path == "/go":
+            query = self._query_params(self.path)
+            event = _normalize_text(query.get("event")).lower()
+            try:
+                episode_id = int(query.get("episode", "0"))
+            except (TypeError, ValueError):
+                episode_id = 0
+            if event not in {"listen_click", "follow_click", "subscribe_click"} or episode_id <= 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid funnel link"})
+                return
+            record = self.service.content_amplification.episode_record(episode_id)
+            if not record:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found"})
+                return
+            platform = _normalize_text(query.get("platform")).lower()[:40] or "landing"
+            target = _normalize_text(query.get("target")).lower()[:80]
+            campaign = _normalize_text(query.get("campaign"))[:120] or f"amplify_episode_{episode_id}"
+            visitor_hash, new_cookie, is_bot = self._visitor_context()
+            try:
+                self.service.funnel.record_action(
+                    event_type=event, episode_id=episode_id, platform=platform,
+                    campaign=campaign, target=target, visitor_hash=visitor_hash,
+                    is_bot=is_bot,
+                )
+            except Exception:
+                logger.exception("Funnel action could not be recorded")
+            destination = ""
+            if event == "listen_click":
+                destination = self.service.content_amplification.episode_destination(record)
+            elif event == "follow_click":
+                links = self.service.funnel.platform_links()
+                key = target.removesuffix("_follow")
+                if key in links:
+                    destination = links[key]
+            if not destination:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Funnel destination not found"})
+                return
+            try:
+                parts = urlsplit(destination)
+                destination_query = dict(parse_qsl(parts.query, keep_blank_values=True))
+                destination_query.update({
+                    "utm_source": platform,
+                    "utm_medium": "social" if event == "listen_click" else "follow",
+                    "utm_campaign": campaign,
+                    "utm_content": "owned_funnel",
+                })
+                destination = parts._replace(query=urlencode(destination_query)).geturl()
+            except Exception:
+                pass
+            self._redirect(destination, visitor_cookie=new_cookie)
             return
 
         if request_path == "/r/amplify":
@@ -9960,30 +10723,45 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             if not record:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found"})
                 return
+            visitor_hash, new_cookie, is_bot = self._visitor_context()
             destination = self.service.content_amplification.episode_destination(record)
             if not destination:
                 self._redirect("/insights?amplification=missing-link")
                 return
+            resolved_campaign = campaign or f"amplify_episode_{episode_id}"
             try:
                 parts = urlsplit(destination)
                 destination_query = dict(parse_qsl(parts.query, keep_blank_values=True))
                 destination_query.update({
                     "utm_source": platform,
                     "utm_medium": "social",
-                    "utm_campaign": campaign or f"amplify_episode_{episode_id}",
+                    "utm_campaign": resolved_campaign,
                     "utm_content": "reach_engine",
                 })
                 destination = parts._replace(query=urlencode(destination_query)).geturl()
                 self.service.content_amplification.record_click(
                     episode_id=episode_id,
                     platform=platform,
-                    campaign=campaign or f"amplify_episode_{episode_id}",
+                    campaign=resolved_campaign,
                     destination=destination,
                     referrer=_normalize_text(self.headers.get("Referer")),
+                    visitor_hash=visitor_hash,
+                    is_bot=is_bot,
                 )
             except Exception:
                 logger.exception("Amplification click could not be recorded")
-            self._redirect(destination)
+            if _normalize_text(query.get("landing")).lower() in {"1", "true", "yes"}:
+                self._redirect(
+                    "/listen/" + str(episode_id) + "?" + urlencode({
+                        "utm_source": platform,
+                        "utm_medium": "social",
+                        "utm_campaign": resolved_campaign,
+                        "utm_content": "reach_engine",
+                    }),
+                    visitor_cookie=new_cookie,
+                )
+                return
+            self._redirect(destination, visitor_cookie=new_cookie)
             return
 
         if request_path in {"/", "/intake", "/intake/", "/intake.html"}:
@@ -10289,14 +11067,20 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
                 return
+            supported = ["bluesky", "wordpress"]
+            if self.service.provider_apps.configured("youtube"):
+                supported.append("youtube")
+            if self.service.provider_apps.configured("meta"):
+                supported.extend(("facebook", "instagram"))
+            if self.service.provider_apps.configured("threads"):
+                supported.append("threads")
+            if self.service.provider_apps.configured("linkedin"):
+                supported.append("linkedin")
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "accounts": self.service.social_accounts.list(),
-                    "supported": [
-                        name for name in ("bluesky", "wordpress", "youtube", "facebook", "instagram")
-                        if name in {"bluesky", "wordpress"} or self.service.provider_apps.configured(name)
-                    ],
+                    "supported": supported,
                 },
             )
             return
@@ -10306,26 +11090,42 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._redirect(f"/dashboard-login?{urlencode({'next': request_path})}")
                 return
             platform = request_path.rsplit("/", 1)[-1].lower()
-            provider = "meta" if platform in {"facebook", "instagram", "threads"} else platform
-            app = self.service.provider_apps.get(provider)
-            if not app:
-                self._redirect(f"/social?connect={platform}&state=not_configured")
-                return
-            redirect_uri = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
-            if platform in {"facebook", "instagram", "threads"}:
+            if platform in {"facebook", "instagram"}:
                 meta_app = self.service.provider_apps.get("meta")
                 if not meta_app:
                     self._redirect("/social?connect=meta&state=not_configured")
                     return
-                if platform == "threads":
-                    self._redirect("/social?connect=threads&state=not_implemented")
-                    return
                 callback = f"{self._current_service_origin()}/api/social/oauth/meta/callback"
                 self._redirect(MetaOAuth(meta_app).authorize_url(callback, signed_state("meta")))
+                return
+            if platform == "threads":
+                threads_app = self.service.provider_apps.get("threads")
+                if not threads_app:
+                    self._redirect("/social?connect=threads&state=not_configured")
+                    return
+                callback = f"{self._current_service_origin()}/api/social/oauth/threads/callback"
+                self._redirect(
+                    ThreadsOAuth(threads_app).authorize_url(callback, signed_state("threads"))
+                )
+                return
+            if platform == "linkedin":
+                linkedin_app = self.service.provider_apps.get("linkedin")
+                if not linkedin_app:
+                    self._redirect("/social?connect=linkedin&state=not_configured")
+                    return
+                redirect_uri = f"{self._current_service_origin()}/api/social/oauth/linkedin/callback"
+                self._redirect(
+                    LinkedInOAuth(linkedin_app).authorize_url(redirect_uri, signed_state("linkedin"))
+                )
                 return
             if platform != "youtube":
                 self._redirect(f"/social?connect={platform}&state=not_implemented")
                 return
+            app = self.service.provider_apps.get("youtube")
+            if not app:
+                self._redirect(f"/social?connect={platform}&state=not_configured")
+                return
+            redirect_uri = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
             url = GoogleOAuth(app).authorize_url(redirect_uri, signed_state(platform))
             self._redirect(url)
             return
@@ -10346,7 +11146,19 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 pages = MetaOAuth(app).pages(user_token)
                 if not pages:
                     raise PublisherError("No Facebook Page is available for this account.")
+                brand_pages = []
                 for page in pages:
+                    page_name = str(page.get("name") or "")
+                    page_id = str(page.get("id") or "")
+                    ig = page.get("instagram_business_account") or {}
+                    ig_username = str(ig.get("username") or "")
+                    brand_key = f"{page_name} {ig_username}".casefold().replace(" ", "")
+                    if "mirrortalk" not in brand_key and page_id != "361357070638383":
+                        continue
+                    brand_pages.append(page)
+                if not brand_pages:
+                    raise PublisherError("No Mirror Talk Facebook Page is available for this account.")
+                for page in brand_pages:
                     page_id = str(page.get("id") or "")
                     page_token = str(page.get("access_token") or "")
                     if not page_id or not page_token:
@@ -10374,6 +11186,83 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 target = "/social?connect=meta&state=error"
             else:
                 target = "/social?connect=meta&state=connected"
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
+            else:
+                self._redirect(target)
+            return
+
+        if request_path == "/api/social/oauth/threads/callback":
+            query = self._query_params(self.path)
+            if query.get("error"):
+                self._redirect("/social?connect=threads&state=denied")
+                return
+            try:
+                if not verify_state(query.get("state", ""), "threads"):
+                    raise PublisherError("This connection link expired; start again from Social Studio.")
+                app = self.service.provider_apps.get("threads")
+                if not app:
+                    raise PublisherError("Threads app credentials are not configured.")
+                callback = f"{self._current_service_origin()}/api/social/oauth/threads/callback"
+                oauth = ThreadsOAuth(app)
+                tokens = oauth.exchange(query.get("code", ""), callback)
+                access_token = oauth.long_lived_token(str(tokens.get("access_token") or ""))
+                profile = ThreadsPublisher({
+                    "access_token": access_token,
+                    "user_id": str(tokens.get("user_id") or ""),
+                    "username": "",
+                }).verify()
+                self.service.social_accounts.save(
+                    platform="threads",
+                    account_label="@" + str(profile.get("username") or profile.get("id"))[:110],
+                    username=str(profile.get("id") or "")[:200],
+                    credentials={
+                        "access_token": access_token,
+                        "user_id": str(profile.get("id") or tokens.get("user_id") or ""),
+                        "username": str(profile.get("username") or ""),
+                    },
+                )
+            except PublisherError as exc:
+                logger.warning("Threads connection failed: %s", exc)
+                target = "/social?connect=threads&state=error"
+            else:
+                target = "/social?connect=threads&state=connected"
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
+            else:
+                self._redirect(target)
+            return
+
+        if request_path == "/api/social/oauth/linkedin/callback":
+            query = self._query_params(self.path)
+            if query.get("error"):
+                self._redirect("/social?connect=linkedin&state=denied")
+                return
+            try:
+                if not verify_state(query.get("state", ""), "linkedin"):
+                    raise PublisherError("This connection link expired; start again from Social Studio.")
+                app = self.service.provider_apps.get("linkedin")
+                if not app:
+                    raise PublisherError("LinkedIn app credentials are not configured.")
+                redirect_uri = f"{self._current_service_origin()}/api/social/oauth/linkedin/callback"
+                tokens = LinkedInOAuth(app).exchange(query.get("code", ""), redirect_uri)
+                access_token = str(tokens.get("access_token") or "")
+                profile = LinkedInPublisher({"access_token": access_token}).verify()
+                self.service.social_accounts.save(
+                    platform="linkedin",
+                    account_label=str(profile.get("name") or profile.get("username") or "LinkedIn")[:120],
+                    username=str(profile.get("username") or profile.get("id") or "")[:200],
+                    credentials={
+                        "access_token": access_token,
+                        "author_urn": str(profile.get("author_urn") or ""),
+                        "name": str(profile.get("name") or ""),
+                    },
+                )
+            except PublisherError as exc:
+                logger.warning("LinkedIn connection failed: %s", exc)
+                target = "/social?connect=linkedin&state=error"
+            else:
+                target = "/social?connect=linkedin&state=connected"
             if not self._is_authorized_dashboard_request():
                 self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
             else:
@@ -10500,6 +11389,97 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
                 return
             self._send_json(HTTPStatus.OK, self.service.amplification_publish_status())
+            return
+
+        if request_path == "/api/funnel/summary":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, {
+                "funnel": self.service.funnel.summary(),
+                "amplification": self.service.content_amplification.performance(),
+            })
+            return
+
+        if request_path == "/api/outreach/share-kits":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, {
+                "kits": self.service.content_amplification.list_guest_share_kits(),
+            })
+            return
+
+        if request_path == "/api/outreach/readiness":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.outreach_readiness())
+            return
+
+        if request_path == "/api/system/catalog/reconciliation":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.catalog_manager.report())
+            return
+
+        if request_path == "/api/system/metadata-hygiene":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.metadata_hygiene.report())
+            return
+
+        if request_path == "/api/system/pipelines/health":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.pipeline_health())
+            return
+
+        if request_path.startswith("/api/amplification/") and request_path.endswith("/carousel"):
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            episode_text = request_path[len("/api/amplification/"):-len("/carousel")].strip("/")
+            if not episode_text.isdigit():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid episode id"})
+                return
+            platform = _normalize_text(self._query_params(self.path).get("platform")).lower() or "instagram"
+            try:
+                manifest = self.service.content_amplification.carousel_manifest(int(episode_text), platform)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, manifest)
+            return
+
+        if request_path.startswith("/api/amplification/") and "/carousel/" in request_path and request_path.endswith(".png"):
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            rest = request_path[len("/api/amplification/"):]
+            parts = rest.split("/")
+            if len(parts) != 3 or not parts[0].isdigit() or parts[1] != "carousel" or not parts[2][:-4].isdigit():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid carousel slide request"})
+                return
+            episode_id = int(parts[0])
+            slide_index = int(parts[2][:-4])
+            platform = _normalize_text(self._query_params(self.path).get("platform")).lower() or "instagram"
+            try:
+                slides = self.service.content_amplification.carousel_pngs(episode_id, platform)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            if slide_index < 0 or slide_index >= len(slides):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Carousel slide not found"})
+                return
+            slide = slides[slide_index]
+            self._send_inline_png(
+                slide["png"],
+                filename=f"mirror-talk-{platform}-carousel-{episode_id}-{slide_index + 1}.png",
+            )
             return
 
         if request_path.startswith("/api/amplification/") and request_path.endswith("/quote-card.png"):
@@ -10983,6 +11963,54 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
             return
 
+        if urlsplit(self.path).path == "/api/newsletter/subscribe":
+            visitor_hash, new_cookie, is_bot = self._visitor_context()
+            content_type = str(self.headers.get("Content-Type") or "").lower()
+            is_form = "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type
+            episode_id = 0
+            try:
+                if "multipart/form-data" in content_type:
+                    fields, _files = self._read_multipart_form_data()
+                    payload = fields
+                elif "application/x-www-form-urlencoded" in content_type:
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                    except (TypeError, ValueError):
+                        length = 0
+                    if length <= 0 or length > 10_000:
+                        raise WebInterfaceError("Invalid signup request.")
+                    parsed = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+                    payload = {key: values[0] if values else "" for key, values in parsed.items()}
+                else:
+                    payload = self._read_json_payload(max_bytes=10_000)
+                try:
+                    episode_id = int(str(payload.get("episode_id") or "0"))
+                except ValueError:
+                    episode_id = 0
+                result = self.service.funnel.subscribe(
+                    email=payload.get("email", ""),
+                    name=payload.get("name", ""),
+                    episode_id=episode_id,
+                    source=_normalize_text(payload.get("source")) or "listen-page",
+                    visitor_hash=visitor_hash,
+                    is_bot=is_bot,
+                )
+            except (ValueError, WebInterfaceError, UnicodeDecodeError):
+                if is_form and episode_id > 0:
+                    self._redirect(
+                        f"/listen/{episode_id}?subscribed=error", visitor_cookie=new_cookie
+                    )
+                else:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Enter a valid email address."})
+                return
+            if is_form and episode_id > 0:
+                self._redirect(
+                    f"/listen/{episode_id}?subscribed=1", visitor_cookie=new_cookie
+                )
+            else:
+                self._send_json(HTTPStatus.CREATED, result)
+            return
+
         if self.path == "/api/account-recovery":
             client = self._client_identity()
             if not self.__class__._recovery_limiter.is_allowed(client):
@@ -11313,9 +12341,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             platform = _normalize_text(payload.get("platform")).lower()
             text = _normalize_text(payload.get("text"))
             actor = str((self._session_claims() or {}).get("sub") or "operator")
+            variant = _normalize_text(payload.get("variant"))[:24]
             try:
                 result = self.service.publish_amplification_draft(
-                    episode_id, platform, text, actor=actor
+                    episode_id, platform, text, actor=actor, variant=variant
                 )
             except WebInterfaceError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -11565,6 +12594,66 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             except (SocialStudioError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path == "/api/outreach/share-kits":
+            payload = self._read_json_payload()
+            episode_ids = payload.get("episode_ids") or []
+            if not isinstance(episode_ids, list) or len(episode_ids) > 100:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Provide up to 100 episode ids."})
+                return
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            try:
+                result = self.service.create_guest_share_kits(episode_ids, actor=actor)
+            except WebInterfaceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.CREATED, result)
+            return
+
+        share_kit_send = re.fullmatch(r"/api/outreach/share-kits/(\d+)/send", urlsplit(self.path).path)
+        if share_kit_send:
+            payload = self._read_json_payload()
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            try:
+                result = self.service.send_guest_share_kit(
+                    int(share_kit_send.group(1)),
+                    actor=actor,
+                    subject=str(payload.get("subject") or ""),
+                    body=str(payload.get("body") or ""),
+                    additional_recipients=payload.get("additional_recipients") or [],
+                )
+            except WebInterfaceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path == "/api/growth/experiments/ensure":
+            actor = str((self._session_claims() or {}).get("sub") or "admin")
+            self._send_json(HTTPStatus.OK, self.service.ensure_growth_experiments(actor=actor))
+            return
+
+        if self.path == "/api/system/catalog/reconcile":
+            actor = str((self._session_claims() or {}).get("sub") or "admin")
+            try:
+                result = self.service.catalog_manager.reconcile(actor=actor)
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.service._invalidate_payload_cache("operations", "planning")
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path == "/api/system/metadata-hygiene/apply":
+            actor = str((self._session_claims() or {}).get("sub") or "admin")
+            try:
+                result = self.service.metadata_hygiene.apply_safe_fixes(actor=actor)
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.service._invalidate_payload_cache("operations", "planning")
             self._send_json(HTTPStatus.OK, result)
             return
 
@@ -12825,6 +13914,30 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
     def _serve_social_media(self, request_path: str) -> None:
         """Serve a staged clip to a platform through a signed, expiring link."""
         parts = request_path.strip("/").split("/")
+        if len(parts) == 8 and parts[1] == "carousel":
+            _, _, episode_id, platform, index, expires, token, filename = parts
+            store = self.service.social_media
+            if not store.verify_carousel(episode_id, platform, index, expires, token, filename):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "This media link is invalid or expired"})
+                return
+            try:
+                slides = self.service.content_amplification.carousel_pngs(int(episode_id), platform)
+                slide = slides[int(index)]
+            except (ValueError, IndexError):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Media not found"})
+                return
+            if filename.lower().endswith((".jpg", ".jpeg")):
+                try:
+                    image = Image.open(BytesIO(slide["png"])).convert("RGB")
+                    output = BytesIO()
+                    image.save(output, format="JPEG", quality=92, optimize=True)
+                except Exception:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Media could not be encoded"})
+                    return
+                self._send_inline_png(output.getvalue(), filename=filename, content_type="image/jpeg")
+                return
+            self._send_inline_png(slide["png"], filename=filename)
+            return
         if len(parts) == 6 and parts[1] == "post":
             _, _, post_id, expires, token, filename = parts
             store = self.service.social_media
@@ -12901,10 +14014,16 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(safe_path.read_bytes())
 
-    def _redirect(self, location: str) -> None:
+    def _redirect(self, location: str, *, visitor_cookie: str = "") -> None:
         self.send_response(HTTPStatus.FOUND)
         self.send_header("Location", location)
         self.send_header("Cache-Control", "no-store")
+        if visitor_cookie:
+            self.send_header(
+                "Set-Cookie",
+                f"mt_vid={visitor_cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
+                + ("; Secure" if _is_production() or self._request_is_secure() else ""),
+            )
         self.end_headers()
 
     def _send_dashboard_session_cookies(
@@ -12942,6 +14061,52 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         if forwarded:
             return forwarded
         return str(self.client_address[0]) if self.client_address else "unknown"
+
+    def _visitor_context(self) -> tuple[str, str, bool]:
+        """Return (visitor_hash, new_cookie_to_set, is_bot) without storing raw identity."""
+        cookie = self._cookies().get("mt_vid")
+        existing = cookie.value.strip() if cookie else ""
+        if not re.fullmatch(r"[0-9a-f]{24,64}", existing):
+            existing = ""
+        new_cookie = ""
+        if existing:
+            visitor_hash = existing
+        else:
+            visitor_hash = normalized_visitor_hash(
+                cookie_value="",
+                ip=self._client_identity(),
+                user_agent=self.headers.get("User-Agent", ""),
+            )
+            new_cookie = visitor_hash
+        is_bot = is_bot_user_agent(self.headers.get("User-Agent", ""))
+        return visitor_hash, new_cookie, is_bot
+
+    def _send_html(
+        self, status: HTTPStatus, payload: str, *, visitor_cookie: str = "",
+    ) -> None:
+        response = payload.encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers(None)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; "
+            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        )
+        if visitor_cookie:
+            self.send_header(
+                "Set-Cookie",
+                f"mt_vid={visitor_cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
+                + ("; Secure" if _is_production() or self._request_is_secure() else ""),
+            )
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        try:
+            self.wfile.write(response)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _cookies(self) -> SimpleCookie:
         cookies = SimpleCookie()
@@ -12981,7 +14146,9 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
             "/api/social/posts/cancel", "/api/social/accounts", "/api/social/ingest",
-            "/api/growth/cycle"}:
+            "/api/growth/cycle", "/api/growth/experiments/ensure",
+            "/api/system/catalog/reconcile",
+            "/api/system/metadata-hygiene/apply"}:
             return "admin"
         if path.startswith("/api/growth/loops/"):
             return "admin"
@@ -13062,6 +14229,19 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _send_inline_png(self, payload: bytes, *, filename: str, content_type: str = "image/png") -> None:
+        self.send_response(HTTPStatus.OK)
+        self._send_cors_headers(self.headers.get("Origin"))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'inline; filename="{filename}"')
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "private, max-age=300")
         self.end_headers()
         try:
             self.wfile.write(payload)

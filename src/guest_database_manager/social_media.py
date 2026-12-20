@@ -170,6 +170,54 @@ class SocialMediaStore:
         ).hexdigest()[:40]
         return hmac.compare_digest(expected, str(token))
 
+    # ------------------------------------------------------- signed carousel art
+    @staticmethod
+    def _carousel_platform(platform: str) -> str:
+        key = "".join(ch for ch in str(platform or "instagram").lower() if ch.isalnum())
+        return key or "instagram"
+
+    def signed_carousel_path(
+        self,
+        episode_id: int,
+        platform: str,
+        index: int,
+        *,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        jpeg: bool = False,
+    ) -> str:
+        """Signed public URL for one generated carousel slide (no stored file)."""
+        episode = str(int(episode_id))
+        slide = str(int(index))
+        platform_key = self._carousel_platform(platform)
+        extension = "jpg" if jpeg else "png"
+        filename = f"mirror-talk-{platform_key}-{episode}-{int(index) + 1}.{extension}"
+        expires = int(time.time()) + max(60, int(ttl_seconds))
+        token = hmac.new(
+            _secret().encode(),
+            f"carousel:{episode}:{platform_key}:{slide}:{expires}:{filename}".encode(),
+            hashlib.sha256,
+        ).hexdigest()[:40]
+        return f"/media/carousel/{episode}/{platform_key}/{slide}/{expires}/{token}/{filename}"
+
+    def verify_carousel(
+        self, episode_id: str, platform: str, index: str, expires: str, token: str, filename: str
+    ) -> bool:
+        try:
+            expires_at = int(expires)
+            slide = str(int(index))
+            episode = str(int(episode_id))
+        except (TypeError, ValueError):
+            return False
+        if expires_at < int(time.time()):
+            return False
+        platform_key = self._carousel_platform(platform)
+        expected = hmac.new(
+            _secret().encode(),
+            f"carousel:{episode}:{platform_key}:{slide}:{expires_at}:{filename}".encode(),
+            hashlib.sha256,
+        ).hexdigest()[:40]
+        return hmac.compare_digest(expected, str(token))
+
     def cleanup(self, *, older_than_hours: int = 48) -> int:
         """Remove staged clips that were never published."""
         if not self.root.is_dir():

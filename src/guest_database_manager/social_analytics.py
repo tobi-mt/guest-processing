@@ -27,6 +27,11 @@ from guest_database_manager.bundle_social import (
     BundleSocialError,
 )
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.social_providers import (
+    FacebookPublisher,
+    InstagramPublisher,
+    PublisherError,
+)
 
 BLUESKY_PUBLIC_BASE = "https://public.api.bsky.app/xrpc"
 BLUESKY_HANDLE_ENV = "MIRROR_TALK_BLUESKY_HANDLE"
@@ -82,10 +87,12 @@ class SocialAnalyticsCollector:
         *,
         bundle_factory: Optional[Callable[[], Optional[BundleSocialClient]]] = None,
         http_get: Callable[..., Any] = requests.get,
+        first_party_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ):
         self.db_path = str(db_path)
         self._bundle_factory = bundle_factory
         self._http_get = http_get
+        self._first_party_credentials = first_party_credentials
 
     # ------------------------------------------------------------------ status
     def due(self) -> bool:
@@ -165,10 +172,57 @@ class SocialAnalyticsCollector:
     # ---------------------------------------------------------------- collect
     def collect(self, *, actor: str, bundle_client: Optional[BundleSocialClient] = None) -> Dict[str, Any]:
         results = [self.collect_bluesky(actor=actor)]
+        collected_meta: set[str] = set()
+        for platform in ("facebook", "instagram"):
+            credentials = (
+                self._first_party_credentials(platform)
+                if self._first_party_credentials else None
+            )
+            if not credentials:
+                continue
+            outcome = self.collect_meta(platform, credentials, actor=actor)
+            results.append(outcome)
+            if outcome.get("status") == "collected":
+                collected_meta.add(platform)
         client = bundle_client or (self._bundle_factory() if self._bundle_factory else None)
         if client:
-            results.extend(self.collect_bundle(client, actor=actor))
+            results.extend(self.collect_bundle(client, actor=actor, skip_platforms=collected_meta))
         return {"status": "completed", "results": results}
+
+    def collect_meta(
+        self, platform: str, credentials: Dict[str, Any], *, actor: str,
+    ) -> Dict[str, Any]:
+        """Collect first-party Facebook Page or Instagram account audience snapshots."""
+        try:
+            if platform == "facebook":
+                info = FacebookPublisher(credentials).account_metrics()
+            elif platform == "instagram":
+                info = InstagramPublisher(credentials).account_metrics()
+            else:
+                raise PublisherError("Unsupported Meta platform.")
+        except PublisherError:
+            self._record(
+                platform=platform, account="", source="meta_graph",
+                error_code="request_failed", values={}, actor=actor,
+            )
+            return {"platform": platform, "status": "request_failed"}
+        self._record(
+            platform=platform,
+            account=str(info.get("account") or ""),
+            source="meta_graph",
+            error_code="",
+            values={
+                "followers": _integer(info.get("followers")),
+                "following": _integer(info.get("following")),
+                "posts": _integer(info.get("posts")),
+                "views": _integer(info.get("views")),
+                "likes": _integer(info.get("likes")),
+                "comments": _integer(info.get("comments")),
+                "shares": _integer(info.get("shares")),
+            },
+            actor=actor,
+        )
+        return {"platform": platform, "status": "collected"}
 
     def collect_bluesky(self, *, actor: str, handle: str = "") -> Dict[str, Any]:
         handle = (handle or os.environ.get(BLUESKY_HANDLE_ENV, "") or DEFAULT_BLUESKY_HANDLE).strip()
@@ -201,11 +255,18 @@ class SocialAnalyticsCollector:
         )
         return {"platform": "bluesky", "status": "collected"}
 
-    def collect_bundle(self, client: BundleSocialClient, *, actor: str) -> list[Dict[str, Any]]:
+    def collect_bundle(
+        self, client: BundleSocialClient, *, actor: str,
+        skip_platforms: Optional[set[str]] = None,
+    ) -> list[Dict[str, Any]]:
         """Collect every Bundle-connected channel; stop early when the plan blocks analytics."""
         results: list[Dict[str, Any]] = []
         blocked = False
+        skipped = skip_platforms or set()
         for platform in BUNDLE_PLATFORMS:
+            if platform in skipped:
+                results.append({"platform": platform, "status": "collected_first_party"})
+                continue
             if blocked:
                 self._record(
                     platform=platform, account="", source="bundle_social",

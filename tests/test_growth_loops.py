@@ -31,6 +31,7 @@ def test_social_timing_loop_learns_a_slot_after_enough_samples(temp_db):
         loops.record_signal(
             domain="social", entity_type="post", entity_id=index, metric="score",
             value=1.6, arm="bluesky|1|10", source="bluesky",
+            meta={"measured": True},
         )
 
     result = loops.run_cycle()
@@ -58,6 +59,7 @@ def test_loop_needs_minimum_samples_before_changing_a_slot(temp_db):
     loops.record_signal(
         domain="social", entity_type="post", entity_id=1, metric="score",
         value=1.9, arm="bluesky|2|11", source="bluesky",
+        meta={"measured": True},
     )
 
     result = loops.run_cycle()
@@ -169,3 +171,47 @@ def test_overview_reports_alerts_for_loops_without_signals(temp_db):
     overview = loops.overview()
     types = {alert["type"] for alert in overview["alerts"]}
     assert "no_signals" in types
+
+
+def test_social_timing_ignores_signals_without_measured_engagement(temp_db):
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    for index in range(4):
+        loops.record_signal(
+            domain="social", entity_type="post", entity_id=index, metric="score",
+            value=1.6, arm="bluesky|1|10", source="bluesky",
+        )
+
+    result = loops.run_cycle()
+
+    social = next(item for item in result["results"] if item["loop"] == "social_timing")
+    assert social["slots_updated"] == 0
+    assert social["decisions"] == 0
+
+
+def test_social_timing_logs_arm_preference_after_minimum_measured_samples(temp_db):
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    for index in range(3):
+        loops.record_signal(
+            domain="social", entity_type="amplification_post", entity_id=index, metric="score",
+            value=0.4, arm="bluesky|1|10", source="meta_graph",
+            meta={"measured": True, "copy_arm": "editorial"},
+        )
+        loops.record_signal(
+            domain="social", entity_type="amplification_post", entity_id=index + 10, metric="score",
+            value=0.8, arm="bluesky|1|10", source="meta_graph",
+            meta={"measured": True, "copy_arm": "curiosity"},
+        )
+
+    result = loops.run_cycle()
+
+    social = next(item for item in result["results"] if item["loop"] == "social_timing")
+    assert social["preferred_arms"]["copy_arm"] == "curiosity"
+    overview = loops.overview()
+    decision = next(
+        item for item in overview["recent_decisions"]
+        if item["action"] == "experiment_arm_preference"
+    )
+    assert decision["loop"] == "social_timing"
+    assert decision["after"]["preferred"] == "curiosity"

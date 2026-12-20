@@ -9,10 +9,14 @@ from guest_database_manager.social_engagement import (
 
 
 class FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, status=200):
         self._payload = payload
+        self.status_code = status
+        self.ok = 200 <= status < 300
 
     def raise_for_status(self):
+        if not self.ok:
+            raise __import__("requests").HTTPError(f"HTTP {self.status_code}")
         return None
 
     def json(self):
@@ -232,3 +236,89 @@ def test_youtube_without_connection_marks_post_as_not_collected(temp_db):
     assert result["collected"] == 0
     post = collector.dashboard()["posts"][0]
     assert post["error_code"] == "youtube_not_connected"
+
+
+def test_meta_first_party_metrics_are_collected_and_feed_growth_signals(temp_db, monkeypatch):
+    from guest_database_manager import social_providers
+
+    episode_id = _seed_post(
+        temp_db.db_path,
+        platform="facebook",
+        permalink="https://www.facebook.com/361357070638383_123",
+        title="Facebook Episode",
+    )
+    _seed_post(
+        temp_db.db_path,
+        platform="instagram",
+        permalink="https://www.instagram.com/p/ABC123/",
+        title="Instagram Episode",
+        episode_id=episode_id,
+    )
+    with sqlite3.connect(temp_db.db_path) as conn:
+        conn.execute(
+            "UPDATE amplification_posts SET provider_post_id='361357_123', copy_arm='curiosity', art_arm='immersive', timing_arm='morning' WHERE platform='facebook'"
+        )
+        conn.execute(
+            "UPDATE amplification_posts SET provider_post_id='ig-media-1' WHERE platform='instagram'"
+        )
+        conn.commit()
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/361357_123"):
+            return FakeResponse({
+                "likes": {"summary": {"total_count": 12}},
+                "comments": {"summary": {"total_count": 3}},
+                "shares": {"count": 4},
+            })
+        if url.endswith("/361357_123/insights"):
+            return FakeResponse({"data": [
+                {"name": "post_media_view", "values": [{"value": 5000}]},
+                {"name": "post_total_media_view_unique", "values": [{"value": 3200}]},
+                {"name": "post_video_views", "values": [{"value": 1200}]},
+            ]})
+        if url.endswith("/ig-media-1"):
+            return FakeResponse({"like_count": 42, "comments_count": 8, "media_type": "IMAGE"})
+        if url.endswith("/ig-media-1/insights"):
+            return FakeResponse({"data": [
+                {"name": "impressions", "values": [{"value": 4000}]},
+                {"name": "reach", "values": [{"value": 2800}]},
+                {"name": "views", "values": [{"value": 1500}]},
+                {"name": "saved", "values": [{"value": 11}]},
+                {"name": "shares", "values": [{"value": 6}]},
+                {"name": "likes", "values": [{"value": 42}]},
+                {"name": "comments", "values": [{"value": 8}]},
+            ]})
+        raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr(social_providers.requests, "get", fake_get)
+    collect_credentials = lambda platform: (
+        {"page_id": "361357070638383", "page_token": "page-token"}
+        if platform == "facebook"
+        else {"ig_user_id": "178414", "page_token": "page-token"}
+    )
+    collector = SocialEngagementCollector(
+        temp_db.db_path, meta_credentials=collect_credentials
+    )
+
+    result = collector.collect(actor="test")
+    dashboard = collector.dashboard()
+
+    assert result["collected"] == 2
+    by_platform = {post["platform"]: post for post in dashboard["posts"]}
+    assert by_platform["facebook"]["source"] == "meta_graph"
+    assert by_platform["facebook"]["metrics"]["impressions"] == 5000
+    assert by_platform["facebook"]["metrics"]["impressions_unique"] == 3200
+    assert by_platform["facebook"]["metrics"]["views"] == 1200
+    assert by_platform["instagram"]["metrics"]["saves"] == 11
+    assert by_platform["instagram"]["metrics"]["impressions_unique"] == 2800
+    with sqlite3.connect(temp_db.db_path) as conn:
+        rows = conn.execute(
+            """SELECT entity_id, arm, meta_json FROM growth_signals
+               WHERE domain='social' AND entity_type='amplification_post' AND metric='score'"""
+        ).fetchall()
+    assert len(rows) == 2
+    import json
+    meta = json.loads(rows[0][2])
+    assert meta["measured"] is True
+    assert meta["metrics"]["impressions"] == 4000 or meta["metrics"]["impressions"] == 5000
+    assert rows[0][1].split("|")[0] in {"facebook", "instagram"}

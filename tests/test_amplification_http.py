@@ -99,3 +99,118 @@ def test_amplification_link_falls_back_to_the_listen_page_when_episode_has_no_ur
         )
     assert response.status_code == 302
     assert response.headers["Location"].startswith("https://mirrortalkpodcast.com/listen/")
+
+
+def test_amplification_carousel_endpoints_and_signed_media_links(monkeypatch, temp_db):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from guest_database_manager.web_interface import (
+        DASHBOARD_PASSWORD_ENV_VAR,
+        DASHBOARD_ROLE_ENV_VAR,
+        DASHBOARD_SESSION_SECRET_ENV_VAR,
+        DASHBOARD_USERNAME_ENV_VAR,
+        GuestWebService,
+    )
+
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "carousel-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "carousel-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "carousel-signing-secret")
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {
+            "guest_name": "Carousel Guest",
+            "episode_title": "A Carousel Episode",
+            "category": "Healing",
+            "show_notes_url": "https://example.com/episodes/carousel",
+            "release_status": "released",
+            "production_status": "released",
+        }
+    )
+    with running_server(temp_db.db_path) as base_url:
+        session = requests.Session()
+        login = session.post(
+            f"{base_url}/api/dashboard/login",
+            json={"username": "carousel-tester", "password": "local-password"},
+            timeout=10,
+        )
+        assert login.status_code == 200
+        manifest = session.get(
+            f"{base_url}/api/amplification/{episode['id']}/carousel?platform=instagram",
+            timeout=10,
+        )
+        assert manifest.status_code == 200
+        payload = manifest.json()
+        assert payload["slide_count"] == 5
+        assert payload["slides"][0]["kind"] == "cover"
+        assert payload["slides"][0]["image_path"].endswith("/carousel/0.png?platform=instagram")
+
+        slide_response = session.get(f"{base_url}{payload['slides'][2]['image_path']}", timeout=30)
+        assert slide_response.status_code == 200
+        assert slide_response.headers["Content-Type"].startswith("image/png")
+        assert Image.open(BytesIO(slide_response.content)).size == (1080, 1350)
+
+        missing = session.get(
+            f"{base_url}/api/amplification/{episode['id']}/carousel/9.png?platform=instagram",
+            timeout=10,
+        )
+        assert missing.status_code == 404
+
+        signed = service.social_media.signed_carousel_path(episode["id"], "linkedin", 1)
+        public = requests.get(f"{base_url}{signed}", timeout=30)
+        assert public.status_code == 200
+        assert public.headers["Content-Type"].startswith("image/png")
+        assert Image.open(BytesIO(public.content)).size == (1200, 627)
+
+        tampered = signed.replace("/1/", "/2/", 1)
+        rejected = requests.get(f"{base_url}{tampered}", timeout=10)
+        assert rejected.status_code == 403
+
+        signed_jpeg = service.social_media.signed_carousel_path(episode["id"], "instagram", 0, jpeg=True)
+        assert signed_jpeg.endswith(".jpg")
+        jpeg_response = requests.get(f"{base_url}{signed_jpeg}", timeout=30)
+        assert jpeg_response.status_code == 200
+        assert jpeg_response.headers["Content-Type"].startswith("image/jpeg")
+        assert jpeg_response.content[:2] == b"\xff\xd8"
+        assert Image.open(BytesIO(jpeg_response.content)).size == (1080, 1350)
+
+        anonymous = requests.get(
+            f"{base_url}/api/amplification/{episode['id']}/carousel?platform=instagram",
+            timeout=10,
+        )
+        assert anonymous.status_code == 401
+
+
+def test_pipeline_health_endpoint_reports_workers_and_publish_queue(monkeypatch, temp_db):
+    from guest_database_manager.web_interface import (
+        DASHBOARD_PASSWORD_ENV_VAR,
+        DASHBOARD_ROLE_ENV_VAR,
+        DASHBOARD_SESSION_SECRET_ENV_VAR,
+        DASHBOARD_USERNAME_ENV_VAR,
+    )
+
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "health-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "health-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    with running_server(temp_db.db_path) as base_url:
+        session = requests.Session()
+        assert session.post(
+            f"{base_url}/api/dashboard/login",
+            json={"username": "health-tester", "password": "local-password"},
+            timeout=10,
+        ).status_code == 200
+        response = session.get(f"{base_url}/api/system/pipelines/health", timeout=10)
+        assert response.status_code == 200
+        payload = response.json()
+        assert "workers" in payload
+        assert "amplification_publisher" in payload["workers"]
+        assert "social_studio_publisher" in payload["workers"]
+        assert "settings" in payload["amplification"]
+        assert "today" in payload["amplification"]["queue"]
+        anonymous = requests.get(f"{base_url}/api/system/pipelines/health", timeout=10)
+        assert anonymous.status_code == 401

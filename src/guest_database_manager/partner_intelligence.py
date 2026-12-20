@@ -705,6 +705,41 @@ class PartnerIntelligence:
         prospect = self.get_prospect(prospect_id)
         if not prospect or not _text(prospect.get("contact_name")):
             raise PartnerIntelligenceError("Set the intended contact before researching them.")
+        target_email = _text(prospect.get("contact_email")).casefold()
+        target_name = _text(prospect.get("contact_name")).casefold()
+        candidates = [
+            candidate for candidate in (prospect.get("contact_candidates") or [])
+            if _safe_url(candidate.get("source_url"))
+            and (
+                (target_email and _text(candidate.get("contact_email")).casefold() == target_email)
+                or _text(candidate.get("contact_name")).casefold() == target_name
+            )
+        ]
+        if candidates:
+            candidate = sorted(
+                candidates,
+                key=lambda item: (
+                    0 if _text(item.get("provider")) == "apollo_export" else 1,
+                    -({"high": 3, "medium": 2}.get(_text(item.get("confidence")).lower(), 1)),
+                ),
+            )[0]
+            role = _text(candidate.get("role_title")) or "a named contact"
+            evidence_text = _text(candidate.get("evidence_text"))
+            fact = (
+                f"Public contact record lists {_text(prospect.get('contact_name'))} as {role} "
+                f"at {_text(prospect.get('organisation_name'))}."
+                + (f" {evidence_text}" if evidence_text else "")
+            )
+            return self.add_contact_research(
+                prospect_id,
+                {
+                    "contact_name": prospect["contact_name"],
+                    "source_url": _text(candidate.get("source_url")),
+                    "source_title": _text(candidate.get("source_url")),
+                    "fact_text": fact,
+                },
+                actor=actor,
+            )
         try:
             research = research_guest_from_google_search({"full_name": prospect["contact_name"], "website": prospect.get("website", "")})
         except ValueError as exc:

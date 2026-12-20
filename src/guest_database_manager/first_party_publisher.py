@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -16,11 +17,15 @@ import requests
 from cryptography.fernet import Fernet, InvalidToken
 
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.social_text import clean_post_text, plain_line
 
 SOCIAL_TOKEN_KEY_ENV = "MIRROR_TALK_SOCIAL_TOKEN_KEY"
 ANALYTICS_TOKEN_KEY_ENV = "MIRROR_TALK_ANALYTICS_TOKEN_ENCRYPTION_KEY"
 BLUESKY_BASE = "https://bsky.social/xrpc"
-SUPPORTED_PLATFORMS = ("bluesky", "wordpress", "youtube", "tumblr")
+SUPPORTED_PLATFORMS = (
+    "bluesky", "wordpress", "youtube", "tumblr", "facebook", "instagram",
+    "threads", "linkedin",
+)
 
 
 class PublisherError(RuntimeError):
@@ -182,7 +187,7 @@ class BlueskyPublisher:
         return {"username": _text(session.get("handle")), "did": _text(session.get("did"))}
 
     def publish(self, *, text: str, title: str = "", link_url: str = "") -> Dict[str, Any]:
-        body = " ".join(text.split())
+        body = plain_line(text)
         if not body:
             raise PublisherError("A caption is required.")
         session = self._session()
@@ -225,7 +230,7 @@ class BlueskyPublisher:
 
     def publish_video(self, *, text: str, video: bytes, alt: str = "") -> Dict[str, Any]:
         """Publish a short clip with the Bluesky video embed."""
-        body = " ".join(str(text or "").split())
+        body = plain_line(text)
         if not body:
             raise PublisherError("A caption is required.")
         if not video:
@@ -277,6 +282,83 @@ class BlueskyPublisher:
             "provider_permalink": f"https://bsky.app/profile/{self.identifier}/post/{rkey}" if rkey else "",
         }
 
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: list[bytes],
+        alt_texts: Optional[list[str]] = None,
+    ) -> Dict[str, Any]:
+        """Publish a free, direct Bluesky post with up to four images (no Bundle needed)."""
+        body = plain_line(text)
+        if not body:
+            raise PublisherError("A caption is required.")
+        media = [bytes(item) for item in (images or []) if item][:4]
+        if not media:
+            raise PublisherError("Bluesky image publishing requires at least one image.")
+        session = self._session()
+        token = _text(session.get("accessJwt"))
+        did = _text(session.get("did"))
+        embedded: list[Dict[str, Any]] = []
+        for index, payload in enumerate(media):
+            content = payload
+            content_type = "image/png"
+            if len(content) > 950_000:
+                try:
+                    from PIL import Image
+
+                    image = Image.open(BytesIO(content)).convert("RGB")
+                    output = BytesIO()
+                    image.save(output, format="JPEG", quality=90, optimize=True)
+                    content = output.getvalue()
+                    content_type = "image/jpeg"
+                except Exception as exc:
+                    raise PublisherError("A Bluesky image could not be prepared.") from exc
+            try:
+                upload = requests.post(
+                    f"{BLUESKY_BASE}/com.atproto.repo.uploadBlob",
+                    headers={"Authorization": f"Bearer {token}", "Content-Type": content_type},
+                    data=content,
+                    timeout=120,
+                )
+            except requests.RequestException as exc:
+                raise PublisherError("Bluesky could not accept the image.") from exc
+            if not upload.ok:
+                raise PublisherError(f"Bluesky rejected image {index + 1} (HTTP {upload.status_code}).")
+            try:
+                blob = (upload.json() or {}).get("blob")
+            except ValueError:
+                blob = None
+            if not blob:
+                raise PublisherError("Bluesky did not return an image reference.")
+            alt = plain_line(alt_texts[index] if alt_texts and index < len(alt_texts) else "")[:1000]
+            embedded.append({"alt": alt, "image": blob})
+        record: Dict[str, Any] = {
+            "$type": "app.bsky.feed.post",
+            "text": body[:300],
+            "createdAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "embed": {"$type": "app.bsky.embed.images", "images": embedded},
+        }
+        try:
+            response = requests.post(
+                f"{BLUESKY_BASE}/com.atproto.repo.createRecord",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"repo": did, "collection": "app.bsky.feed.post", "record": record},
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Bluesky could not publish the image post.") from exc
+        if not response.ok:
+            raise PublisherError(f"Bluesky rejected the post (HTTP {response.status_code}).")
+        payload = response.json()
+        uri = _text(payload.get("uri"))
+        rkey = uri.rsplit("/", 1)[-1] if uri else ""
+        return {
+            "provider": "bluesky",
+            "provider_post_id": uri,
+            "provider_permalink": f"https://bsky.app/profile/{self.identifier}/post/{rkey}" if rkey else "",
+        }
 
     def metrics(self, uri: str) -> Dict[str, Any]:
         """Read public engagement counts for a post."""
@@ -334,11 +416,11 @@ class WordPressPublisher:
         return {"username": _text(payload.get("slug") or payload.get("name")), "id": payload.get("id")}
 
     def publish(self, *, text: str, title: str = "", link_url: str = "") -> Dict[str, Any]:
-        content = _text(text)
+        content = clean_post_text(text)
         if not content:
             raise PublisherError("A caption is required.")
         if link_url:
-            content += f'<p><a href="{link_url}">Listen to the episode</a></p>'
+            content += f'\n\n<p><a href="{link_url}">Listen to the episode</a></p>'
         try:
             response = requests.post(
                 f"{self.base_url}/wp-json/wp/v2/posts",

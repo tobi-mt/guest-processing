@@ -7,12 +7,13 @@ schedules, contacts a guest, or buys reach on its own.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
 from html import escape as html_escape
-from io import BytesIO
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 from statistics import median
 import textwrap
@@ -20,11 +21,30 @@ import time
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import ImageDraw
 
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.episode_planner import build_episode_copy_assist
 from guest_database_manager.podcast_insights import PodcastInsights
+from guest_database_manager.social_artwork import (
+    PLATFORM_SIZES,
+    THEMES,
+    carousel_specs,
+    reflection_question,
+    render_card_png,
+    render_carousel_pngs,
+    select_theme,
+)
+from guest_database_manager.social_ai import (
+    apply_ai_copy,
+    copy_source_hash,
+    generate_social_copy_with_ai,
+    generated_artwork_path,
+    get_cached_ai_copy,
+    save_cached_ai_copy,
+    social_copy_ai_enabled,
+)
+from guest_database_manager.social_text import clean_post_text, plain_line
 
 
 def _text(value: Any) -> str:
@@ -42,6 +62,255 @@ def _retry_locked(operation: Callable[[], Any], *, attempts: int = 4) -> Any:
             time.sleep(0.4 * (attempt + 1))
     return None
 
+
+
+
+
+_BOILERPLATE_BLOCK_RE = re.compile(
+    r"^(?:in this episode\s*:?|connect with\b|chapters\b|thank you for joining\b|"
+    r"confessions\b.*available|let us stay connected\b|more inspiring episodes\b|"
+    r"subscribe\b|follow\b|links?\s*:?|website\b|sponsor\b|watch next\b|timestamps\b)",
+    re.IGNORECASE,
+)
+_BOILERPLATE_SENTENCE_RE = re.compile(
+    r"(?:https?://|www\.|linktr\.ee|subscribe on any platform|leave a review|"
+    r"in this episode of|tune in to|connect with\b|chapters\b|thank you for joining|"
+    r"confessions is now available|let us stay connected|more inspiring episodes|"
+    r"follow (?:us|mirror talk)|not medical advice|instagram:|facebook:|twitter:|linkedin:|youtube:|tiktok:|spotify:|apple podcasts)",
+    re.IGNORECASE,
+)
+_LI_ITEM_RE = re.compile(r"<li[^>]*>(.*?)</li>", re.IGNORECASE | re.DOTALL)
+_TIMESTAMP_RE = re.compile(r"^\s*\d{1,2}:\d{2}")
+
+FALLBACK_KEY_POINTS = (
+    "Every conversation is an invitation to see yourself—and your story—a little more clearly.",
+    "Small, honest steps can open the door to meaningful change.",
+    "You are not alone in what you are carrying; support can be a turning point.",
+    "Curiosity and kindness can turn a difficult season into a place to begin again.",
+    "Progress matters far more than perfection—keep moving at your own pace.",
+)
+
+
+def _clean_episode_title(title: str, guest_raw: str) -> str:
+    """Remove guest suffixes, "Guest:" prefixes and show branding from a title."""
+    value = plain_line(title) or "Mirror Talk"
+    if guest_raw:
+        escaped = re.escape(guest_raw)
+        value = re.sub(rf"\s*[\(\[]\s*(?:with\s+)?{escaped}\s*[\)\]]\s*$", "", value, flags=re.I)
+        value = re.sub(rf"\s*[-–—:|]?\s*with\s+{escaped}\s*$", "", value, flags=re.I)
+        value = re.sub(rf"^{escaped}\s*[:\-–—]\s*", "", value, flags=re.I)
+    value = re.sub(r"\s*[|·–—]\s*Mirror Talk.*$", "", value, flags=re.I)
+    value = re.sub(r"\s+", " ", value).strip(" -–—:|,")
+    return value or plain_line(title) or "Mirror Talk"
+
+
+def _split_cover_title(title: str) -> tuple[str, str]:
+    """Split a long title into a punchy cover hook and a short subtitle."""
+    value = plain_line(title)
+    for sep in (":", "? ", " — ", " – ", " - "):
+        index = value.find(sep)
+        if index < 0:
+            continue
+        if sep == "? ":
+            left, right = value[: index + 1].strip(), value[index + 2 :].strip()
+        elif sep == ":":
+            left, right = value[:index].strip(), value[index + 1 :].strip()
+        else:
+            left, right = value[:index].strip(), value[index + len(sep) :].strip()
+        if len(left) >= 8 and len(right) >= 10:
+            return left, right
+    return value, ""
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split plain text into complete, readable sentences."""
+    sentences: list[str] = []
+    pattern = r"""(?<=[.!?])\s+(?=[A-Z0-9'‘“"£$])"""
+    for raw in re.split(pattern, plain_line(text)):
+        sentence = re.sub(r"\s+", " ", raw).strip()
+        if len(sentence) < 24 or len(sentence) > 380:
+            continue
+        if not re.search(r"[A-Za-z]{3}", sentence):
+            continue
+        if sentence.endswith(":"):
+            continue
+        if _BOILERPLATE_SENTENCE_RE.search(sentence):
+            continue
+        sentences.append(sentence)
+    return sentences
+
+
+def _editorial_sentences(raw_description: Any) -> list[str]:
+    """Extract editorial sentences from show notes, dropping boilerplate sections."""
+    cleaned = clean_post_text(raw_description, keep_paragraphs=True)
+    if not cleaned:
+        return []
+    blocks = [block.strip() for block in re.split(r"\n\s*\n+", cleaned) if block.strip()]
+    sentences: list[str] = []
+    for block in blocks:
+        if _BOILERPLATE_BLOCK_RE.match(block):
+            break
+        for sentence in _split_sentences(block.replace("\n", " ")):
+            if sentence not in sentences:
+                sentences.append(sentence)
+    return sentences
+
+
+def _trim_story_chars(sentences: list[str], max_chars: int = 310) -> str:
+    chosen: list[str] = []
+    total = 0
+    for sentence in sentences:
+        if not chosen:
+            if len(sentence) <= max_chars:
+                chosen.append(sentence)
+                total = len(sentence)
+            else:
+                cut = sentence[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
+                chosen.append(cut)
+                break
+        elif total + 1 + len(sentence) <= max_chars:
+            chosen.append(sentence)
+            total += 1 + len(sentence)
+        else:
+            break
+    return " ".join(chosen).strip()
+
+
+def _polish_sentence(sentence: str) -> str:
+    value = re.sub(r"\s+", " ", sentence).strip()
+    value = value.replace(" — ", "—").replace(" - ", "—")
+    return value
+
+
+def _polish_key_point(sentence: str) -> str:
+    value = _polish_sentence(sentence)
+    value = re.sub(
+        r"^(?:In this conversation,\s*|In this episode,\s*|During this conversation,\s*)",
+        "", value, flags=re.I,
+    )
+    value = re.sub(r"^We also discuss\s+", "We also explore ", value, flags=re.I)
+    value = re.sub(r"^But\s+(?=[A-Za-z])", "", value)
+    if value[:1].islower():
+        value = value[0].upper() + value[1:]
+    if not re.search(r"""[.!?][”"']?$""", value):
+        value += "."
+    if len(value) > 235:
+        cut = value[:232]
+        for sep in ("; ", "—", ", and why ", ", and "):
+            pos = cut.rfind(sep)
+            if pos >= 80:
+                cut = cut[:pos]
+                break
+        else:
+            cut = cut.rsplit(" ", 1)[0]
+        value = cut.rstrip(" ,;:-–—") + "."
+    return value
+
+
+def _polish_bullet(text: str) -> str:
+    value = plain_line(text)
+    match = re.match(r"^(how|why|what|when|where)\s+(?:to\s+)?(.+)$", value, re.IGNORECASE)
+    if match:
+        lead, rest = match.group(1).lower(), match.group(2).strip()
+        if lead == "what" and rest.casefold().startswith("it "):
+            value = "Discover what " + rest
+        else:
+            value = rest
+    elif re.match(r"^understanding\s+", value, re.IGNORECASE):
+        value = re.sub(r"^understanding\s+", "Understand ", value, flags=re.IGNORECASE)
+    elif re.match(r"^finding\s+", value, re.IGNORECASE):
+        value = re.sub(r"^finding\s+", "Find ", value, flags=re.IGNORECASE)
+    if value[:1].islower():
+        value = value[0].upper() + value[1:]
+    if not re.search(r"[.!?]$", value):
+        value += "."
+    return value
+
+
+def _bullet_points(raw_description: Any) -> list[str]:
+    items: list[str] = []
+    for raw in _LI_ITEM_RE.findall(str(raw_description or "")):
+        text = plain_line(raw)
+        if len(text) < 18 or len(text) > 190:
+            continue
+        if _TIMESTAMP_RE.match(text) or text.endswith(":"):
+            continue
+        if _BOILERPLATE_SENTENCE_RE.search(text) or re.search(r"https?://|www\.", text):
+            continue
+        items.append(text)
+    return items
+
+
+def _insight_score(sentence: str) -> int:
+    key = sentence.casefold()
+    score = 0
+    for word in (
+        "why ", "because", "cannot", "can ", "matters", "important", "reminds", "invites",
+        "purpose", "meaning", "confidence", "success", "heal", "hope", "love", "learn",
+        "progress", "perfection", "journey", "freedom", "peace", "faith", "truth", "worth",
+        "support", "family", "morning", "routine", "reflects", "helped", "help", "practical",
+        "next step", "begin again", "curiosity", "fitness", "strength", "courage", "kindness",
+        "connection", "change", "growth", "step", "share", "explore", "explores", "finding",
+    ):
+        if word in key:
+            score += 2
+    if sentence.endswith("?"):
+        score += 1
+    if re.search(r"(?i)\bnot medical advice\b|coaching views|disclaimer|sponsored", sentence):
+        score -= 8
+    if re.match(r"^[A-Z][a-z]+ [A-Z][a-z]+,\s+(?:known as|host of|author of|founder)", sentence):
+        score -= 2
+    if key.startswith(("together, we explore",)):
+        score += 1
+    return score
+
+
+def _key_points(
+    editorial: list[str],
+    raw_description: Any,
+    copy_assist: Dict[str, Any],
+    *,
+    title: str,
+    guest_raw: str,
+    needed: int = 3,
+) -> list[str]:
+    """Return up to ``needed`` distinct, complete key ideas for carousel slides."""
+    candidates: list[tuple[int, int, str]] = []
+
+    def add(value: str, order: int) -> None:
+        text = _polish_key_point(value)
+        if len(text) < 26 or len(text) > 245:
+            return
+        key = text.casefold()
+        if key == title.casefold() or key in title.casefold() and len(key) > len(title) * 0.8:
+            return
+        if any(existing[2].casefold() == key for existing in candidates):
+            return
+        candidates.append((_insight_score(text), order, text))
+
+    for index, sentence in enumerate(editorial):
+        add(sentence, index)
+    next_order = len(editorial)
+    for bullet in _bullet_points(raw_description):
+        add(_polish_bullet(bullet), next_order)
+        next_order += 1
+    if len(candidates) < needed:
+        for field in ("summary", "social_caption"):
+            for sentence in _split_sentences(plain_line(copy_assist.get(field))):
+                cleaned = re.sub(r"^new on mirror talk:\s*", "", sentence, flags=re.IGNORECASE)
+                cleaned = re.sub(rf"^{re.escape(guest_raw)}\s+joins us\s+(to\s+)?", "", cleaned, flags=re.IGNORECASE)
+                cleaned = re.sub(r"^This week on Mirror Talk,\s*", "", cleaned, flags=re.IGNORECASE)
+                add(cleaned, next_order)
+                next_order += 1
+    ranked = sorted(candidates, key=lambda item: (-item[0], item[1]))
+    chosen = sorted(ranked[:needed], key=lambda item: item[1])
+    points = [item[2] for item in chosen]
+    for fallback in FALLBACK_KEY_POINTS:
+        if len(points) >= needed:
+            break
+        if fallback.casefold() not in {point.casefold() for point in points}:
+            points.append(fallback)
+    return points[:needed]
 
 def _tracked_link(url: str, *, platform: str, episode_id: int) -> str:
     """Add first-party UTM parameters without changing the destination."""
@@ -73,8 +342,17 @@ def _redirect_link(base_url: str, *, episode_id: int, platform: str) -> str:
         "episode": episode_id,
         "platform": platform,
         "campaign": f"amplify_episode_{episode_id}",
+        "landing": "1",
     })
     return f"{base}/r/amplify?{query}"
+
+
+EXPERIMENT_COPY_ARMS = ("editorial", "curiosity")
+EXPERIMENT_ART_ARMS = ("framed", "immersive")
+EXPERIMENT_TIMING_ARMS = ("evening", "morning")
+BUNDLE_QUOTA_ENV = "MIRROR_TALK_BUNDLE_MONTHLY_LIMIT"
+BUNDLE_RESERVED_ENV = "MIRROR_TALK_BUNDLE_RESERVED_PLATFORMS"
+TIMING_EXPERIMENT_ENV = "MIRROR_TALK_SOCIAL_TIMING_EXPERIMENT_ENABLED"
 
 
 class ContentAmplification:
@@ -108,7 +386,8 @@ class ContentAmplification:
             rows = conn.execute(
                 f"""SELECT id, guest_name, guest_email, topic, category, episode_title,
                            published_title, working_title, public_episode_url, show_notes_url,
-                           release_date, release_status, transcript_text, published_description
+                           release_date, release_status, transcript_text, published_description,
+                           rss_artwork_url
                     FROM episodes WHERE id IN ({placeholders})""",
                 episode_ids,
             ).fetchall()
@@ -133,15 +412,51 @@ class ContentAmplification:
         campaign: str,
         destination: str,
         referrer: str = "",
+        visitor_hash: str = "",
+        is_bot: bool = False,
+        is_unique: Optional[bool] = None,
     ) -> None:
         """Persist one first-party amplification click without storing personal data."""
+        episode = int(episode_id)
+        platform = _text(platform)[:40]
+        campaign = _text(campaign)[:120]
+        visitor = _text(visitor_hash)[:64]
         with connect_database(self.db_path) as conn:
+            if is_unique is None:
+                if is_bot or not visitor:
+                    unique = not is_bot
+                else:
+                    duplicate = conn.execute(
+                        """SELECT 1 FROM amplification_clicks
+                           WHERE episode_id = ? AND platform = ? AND campaign = ?
+                             AND visitor_hash = ? AND is_bot = 0 AND is_unique = 1 LIMIT 1""",
+                        (episode, platform, campaign, visitor),
+                    ).fetchone()
+                    unique = duplicate is None
+            else:
+                unique = bool(is_unique) and not is_bot
             conn.execute(
                 """INSERT INTO amplification_clicks
-                   (episode_id, platform, campaign, destination, referrer)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (int(episode_id), _text(platform)[:40], _text(campaign)[:120], _text(destination)[:2000], _text(referrer)[:500]),
+                   (episode_id, platform, campaign, destination, referrer,
+                    visitor_hash, is_bot, is_unique)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    episode, platform, campaign, _text(destination)[:2000],
+                    _text(referrer)[:500], visitor, 1 if is_bot else 0,
+                    1 if unique else 0,
+                ),
             )
+            if not is_bot:
+                conn.execute(
+                    """INSERT INTO funnel_events
+                       (event_type, episode_id, platform, campaign, target, visitor_hash,
+                        is_bot, is_unique, metadata_json)
+                       VALUES ('click', ?, ?, ?, 'landing', ?, 0, ?, ?)""",
+                    (
+                        episode, platform, campaign, visitor, 1 if unique else 0,
+                        '{"referrer_present": %s}' % ("true" if _text(referrer) else "false"),
+                    ),
+                )
             conn.commit()
 
     def performance(self) -> Dict[str, Any]:
@@ -152,13 +467,21 @@ class ContentAmplification:
                 """SELECT platform, campaign, episode_id, COUNT(*) AS clicks,
                           MAX(clicked_at) AS last_click_at
                    FROM amplification_clicks
+                   WHERE is_bot = 0 AND is_unique = 1
                    GROUP BY platform, campaign, episode_id
                    ORDER BY clicks DESC, platform"""
             ).fetchall()]
             totals = [dict(row) for row in conn.execute(
                 """SELECT platform, COUNT(*) AS clicks
-                   FROM amplification_clicks GROUP BY platform ORDER BY clicks DESC"""
+                   FROM amplification_clicks
+                   WHERE is_bot = 0 AND is_unique = 1
+                   GROUP BY platform ORDER BY clicks DESC"""
             ).fetchall()]
+            raw = conn.execute("SELECT COUNT(*) FROM amplification_clicks").fetchone()[0]
+            bot = conn.execute("SELECT COUNT(*) FROM amplification_clicks WHERE is_bot = 1").fetchone()[0]
+            duplicate = conn.execute(
+                "SELECT COUNT(*) FROM amplification_clicks WHERE is_bot = 0 AND is_unique = 0"
+            ).fetchone()[0]
         by_episode: Dict[int, Dict[str, int]] = {}
         for row in rows:
             episode_id = int(row["episode_id"])
@@ -168,18 +491,12 @@ class ContentAmplification:
             "by_episode": by_episode,
             "rows": rows,
             "total_clicks": sum(int(row["clicks"]) for row in totals),
+            "raw_total_clicks": int(raw),
+            "bot_clicks_filtered": int(bot),
+            "duplicate_clicks_filtered": int(duplicate),
         }
 
-    CARD_SIZES = {
-        "instagram": (1080, 1350),
-        "facebook": (1200, 630),
-        "threads": (1080, 1080),
-        "linkedin": (1200, 627),
-        "bluesky": (1200, 675),
-        "x": (1200, 675),
-        "tiktok": (1080, 1350),
-        "youtube": (1280, 720),
-    }
+    CARD_SIZES = PLATFORM_SIZES
     FONT_DIR = Path(__file__).resolve().parent / "static" / "fonts"
     SERIES_LABELS = {
         "confessions series", "mirror talk", "mirror talk soulful conversations",
@@ -195,33 +512,44 @@ class ContentAmplification:
         "gold": (233, 189, 101),
     }
 
-    def quote_card_png(self, episode_id: int, platform: str = "instagram") -> bytes:
-        """Build an editorial, platform-sized episode card for social publishing."""
-        record = self.episode_record(episode_id)
-        if not record:
-            raise ValueError("Episode not found.")
-        platform = _text(platform).lower() or "instagram"
-        size = self.CARD_SIZES.get(platform, self.CARD_SIZES["instagram"])
-        width, height = size
+    @classmethod
+    def _is_series_guest(cls, guest_raw: str) -> bool:
+        guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
+        return guest_key in cls.SERIES_LABELS
 
-        title = (
+    @staticmethod
+    def _normalize_platform(platform: str) -> str:
+        normalized = plain_line(platform).lower() or "instagram"
+        return normalized if normalized in PLATFORM_SIZES else "instagram"
+
+    def _artwork_copy(
+        self, record: Dict[str, Any], copy_assist: Optional[Dict[str, Any]] = None,
+        experiment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Plain, grounded, non-repeating copy for the illustrated carousel."""
+        experiment = experiment or {}
+        copy_arm = plain_line(experiment.get("copy_arm")).lower()
+        if copy_arm not in EXPERIMENT_COPY_ARMS:
+            copy_arm = "editorial"
+        art_arm = plain_line(experiment.get("art_arm")).lower()
+        if art_arm not in EXPERIMENT_ART_ARMS:
+            art_arm = "framed"
+        raw_title = plain_line(
             _text(record.get("published_title"))
             or _text(record.get("working_title"))
             or _text(record.get("episode_title"))
-            or "Mirror Talk"
-        )
-        guest_raw = _text(record.get("guest_name"))
-        guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
-        is_series = guest_key in self.SERIES_LABELS
-        guest = guest_raw if guest_raw and not is_series else ""
-        category = _text(record.get("category"))
-        description = _text(record.get("published_description")) or _text(record.get("topic"))
-        description = " ".join(description.split())
-        if description.casefold() == title.casefold():
-            description = ""
-        description = description[:240]
-        if not description:
-            description = "A slower, more honest conversation about the things that shape us."
+        ) or "Mirror Talk"
+        guest_raw = plain_line(record.get("guest_name"))
+        is_series = self._is_series_guest(guest_raw)
+        guest = "" if is_series else guest_raw
+        title = _clean_episode_title(raw_title, guest_raw)
+        cover_hook, cover_subtitle = _split_cover_title(title)
+        category = plain_line(record.get("category"))
+        topic = plain_line(record.get("topic"))
+        editorial = _editorial_sentences(record.get("published_description"))
+        if not editorial and topic and topic.casefold() != title.casefold():
+            editorial = _split_sentences(topic)
+
         release_text = str(record.get("release_date") or "")[:10]
         try:
             release_day = datetime.fromisoformat(release_text).date()
@@ -229,185 +557,205 @@ class ContentAmplification:
             release_day = None
         recent = bool(release_day and (datetime.now(timezone.utc).date() - release_day).days <= 21)
         edition_label = "NEW EPISODE" if recent else "FROM THE ARCHIVE"
+        if copy_assist is None:
+            copy_assist = build_episode_copy_assist({
+                **record,
+                "title": title,
+                "episode_title": title,
+                "guest_name": guest_raw,
+                "category": category,
+                "transcript_text": _text(record.get("transcript_text")),
+            })
+        summary = plain_line(copy_assist.get("summary"))
+        social = plain_line(copy_assist.get("social_caption"))
+        raw_quote = plain_line(copy_assist.get("quote_pull"))
 
-        image = self._card_background(size)
-        draw = ImageDraw.Draw(image)
-        if height > width:
-            decor = Image.new("RGBA", size, (0, 0, 0, 0))
-            decor_draw = ImageDraw.Draw(decor)
-            decor_draw.text(
-                (int(width * 0.58), int(height * 0.58)),
-                "\u201c", font=self._card_font(360, serif=True),
-                fill=(255, 100, 34, 34),
-            )
-            image = Image.alpha_composite(image, decor)
-            draw = ImageDraw.Draw(image)
-        margin = 82 if height > width else 68
-        logo_path = Path(__file__).resolve().parent / "static" / "mirror-talk-logo.png"
-        if logo_path.exists():
-            try:
-                logo = Image.open(logo_path).convert("RGBA")
-                logo_size = 92 if height > width else 78
-                logo = ImageOps.fit(logo, (logo_size, logo_size), method=Image.Resampling.LANCZOS)
-                mask = Image.new("L", (logo_size, logo_size), 0)
-                ImageDraw.Draw(mask).ellipse((0, 0, logo_size, logo_size), fill=255)
-                image.paste(logo, (margin, margin), mask)
-            except Exception:
-                pass
-        wordmark_font = self._card_font(30 if height > width else 26, weight="black")
-        sub_font = self._card_font(15)
-        draw.text((margin + 112, margin + 4), "MIRROR TALK", font=wordmark_font, fill=self.PALETTE["cream"])
-        draw.text(
-            (margin + 112, margin + 44), "SOULFUL CONVERSATIONS",
-            font=sub_font, fill=self.PALETTE["muted"],
+        story = _trim_story_chars(editorial, 310)
+        if not story:
+            for candidate in (social, summary):
+                if not candidate:
+                    continue
+                cleaned = re.sub(r"^new on mirror talk:\s*", "", candidate, flags=re.I)
+                cleaned = re.sub(rf"^{re.escape(guest_raw)}\s+joins us\s+(to\s+)?", "", cleaned, flags=re.I)
+                cleaned = cleaned.replace("Confessions Series joins us to ", "This Confessions Series episode explores ")
+                cleaned = cleaned.replace(raw_title, "").replace(title, "").strip(" .;:")
+                cleaned = re.sub(r"\bexplores explore\b", "explores", cleaned)
+                cleaned = " ".join(cleaned.split()).strip()
+                if len(cleaned.split()) >= 6:
+                    story = _polish_sentence(cleaned)
+                    break
+        if not story:
+            story = "A slower, more honest conversation about the things that shape us."
+        story = _polish_sentence(story)
+
+        # A complete, polished transcript quote remains a nice supporting line
+        # for the SVG card; carousel slides use one key idea per image.
+        quote_is_verbatim = False
+        quote_text = ""
+        if raw_quote:
+            candidate = _polish_sentence(raw_quote).strip().strip("“”\"'")
+            words = candidate.split()
+            if (
+                re.search(r"""[.!?][”"']?$""", candidate)
+                and 6 <= len(words) <= 34
+                and 30 <= len(candidate) <= 210
+                and not _BOILERPLATE_SENTENCE_RE.search(candidate)
+            ):
+                quote_text = candidate
+                quote_is_verbatim = True
+        key_points = _key_points(
+            editorial, record.get("published_description"), copy_assist,
+            title=title, guest_raw=guest_raw, needed=3,
         )
-        if height > width:
-            pill_text = edition_label
-            pill_font = self._card_font(16, weight="bold")
-            pill_box = draw.textbbox((0, 0), pill_text, font=pill_font)
-            pill_w = pill_box[2] + 38
-            pill_x = width - margin - pill_w
-            draw.rounded_rectangle(
-                (pill_x, margin + 18, width - margin, margin + 68),
-                radius=25, outline=self.PALETTE["orange"], width=2,
+        if not quote_text:
+            quote_text = next(
+                (point for point in key_points if point.casefold() not in story.casefold()),
+                key_points[0],
             )
-            draw.text((pill_x + 19, margin + 33), pill_text, font=pill_font, fill=self.PALETTE["peach"])
-            content_top = int(height * 0.25)
-            content_width = width - 2 * margin
-        else:
-            content_top = int(height * 0.30)
-            content_width = int(width * 0.55) - margin
-        label = category.upper() if category else (guest_raw.upper() if is_series else "NEW CONVERSATION")
-        eyebrow = label if height > width else f"{edition_label} · {label}"
-        eyebrow_font = self._card_font(20, weight="bold")
-        draw.text((margin, content_top), eyebrow[:52], font=eyebrow_font, fill=self.PALETTE["orange"])
-
-        headline_size = 78 if height > width else 58
-        while headline_size > 46:
-            headline_font = self._card_font(headline_size, weight="bold", serif=True)
-            lines = self._wrap_text(draw, title, headline_font, content_width)[:4]
-            if len(lines) <= (3 if height > width else 3):
-                break
-            headline_size -= 6
-        headline_font = self._card_font(headline_size, weight="bold", serif=True)
-        lines = self._wrap_text(draw, title, headline_font, content_width)[:4]
-        y = content_top + 44
-        for line in lines:
-            draw.text((margin, y), line, font=headline_font, fill=self.PALETTE["cream"])
-            y += int(headline_size * 1.16)
-        y += 18
-        draw.line((margin, y, margin + 86, y), fill=self.PALETTE["gold"], width=3)
-        y += 30
-
-        guest_font = self._card_font(30 if height > width else 24, weight="bold")
-        guest_line = f"with {guest[:52]}" if guest else ("A Mirror Talk series" if is_series else "")
-        if guest_line:
-            draw.text((margin, y), guest_line, font=guest_font, fill=self.PALETTE["peach"])
-            y += int((30 if height > width else 24) * 1.55)
-
-        footer_y = height - (170 if height > width else 82)
-        if description:
-            desc_font = self._card_font(31 if height > width else 23, serif=True)
-            line_height = int((31 if height > width else 23) * 1.35)
-            max_lines = 3 if height > width else 2
-            space_lines = max(0, (footer_y - 38 - y) // max(1, line_height))
-            max_lines = min(max_lines, space_lines)
-            all_desc_lines = self._wrap_text(draw, description, desc_font, content_width)
-            desc_lines = all_desc_lines[:max_lines]
-            if len(all_desc_lines) > max_lines and desc_lines:
-                desc_lines[-1] = desc_lines[-1].rstrip(" ,.;") + "…"
-            for line in desc_lines:
-                draw.text((margin, y), line, font=desc_font, fill=self.PALETTE["muted"])
-                y += line_height
-
-        if height > width:
-            self._draw_waveform(draw, margin, footer_y - 46, 220, self.PALETTE["orange"])
-        cta_font = self._card_font(18, weight="bold")
-        site_font = self._card_font(28 if height > width else 22, weight="bold")
-        draw.text(
-            (margin, footer_y),
-            "LISTEN WHEREVER YOU GET YOUR PODCASTS",
-            font=cta_font, fill=self.PALETTE["orange"],
-        )
-        draw.text((margin, footer_y + 28), "mirrortalkpodcast.com", font=site_font, fill=self.PALETTE["cream"])
-
-        if height <= width:
-            panel_left = int(width * 0.61)
-            panel_top = 56
-            panel_bottom = height - 56
-            panel = Image.new("RGBA", image.size, (0, 0, 0, 0))
-            panel_draw = ImageDraw.Draw(panel)
-            panel_draw.rounded_rectangle(
-                (panel_left, panel_top, width - margin, panel_bottom),
-                radius=28, fill=(43, 22, 28, 235), outline=(255, 132, 82, 120), width=2,
+        reflection = reflection_question(category, " ".join([title, topic, category, story] + key_points))
+        episode_id = int(record.get("id") or 0)
+        raw_description = record.get("published_description")
+        source_notes = " ".join(editorial + _bullet_points(raw_description)).strip()
+        if not source_notes:
+            source_notes = clean_post_text(raw_description, keep_paragraphs=False) or " ".join(
+                part for part in (summary, social, story) if part
             )
-            image = Image.alpha_composite(image, panel)
-            draw = ImageDraw.Draw(image)
-            glyph_font = self._card_font(250, serif=True)
-            draw.text(
-                (panel_left + 42, panel_top - 10),
-                "\u201c", font=glyph_font, fill=self.PALETTE["orange"],
+        source_notes = source_notes[:3000]
+        artwork_url = _text(record.get("rss_artwork_url"))
+        if not artwork_url and episode_id:
+            generated_path = generated_artwork_path(episode_id)
+            if generated_path is not None:
+                artwork_url = generated_path.resolve().as_uri()
+        base_copy = {
+            "episode_id": episode_id,
+            "title": title,
+            "cover_hook": cover_hook,
+            "cover_subtitle": cover_subtitle,
+            "guest": guest,
+            "category": category,
+            "description": story,
+            "story_text": story,
+            "key_points": tuple(key_points),
+            "quote": quote_text[:260],
+            "quote_is_verbatim": quote_is_verbatim,
+            "body": story,
+            "summary": summary[:360],
+            "edition_label": edition_label,
+            "is_series": is_series,
+            "reflection_question": reflection,
+            "release_date": release_text,
+            "artwork_url": artwork_url,
+            "copy_arm": copy_arm,
+            "art_arm": art_arm,
+        }
+        used_ai_copy = False
+        if episode_id and social_copy_ai_enabled():
+            source_hash = copy_source_hash(base_copy, source_notes)
+            variant_key = "curiosity" if copy_arm == "curiosity" else ""
+            ai_copy = get_cached_ai_copy(
+                self.db_path, episode_id, source_hash, variant_key=variant_key
             )
-            self._draw_waveform(
-                draw, panel_left + 46, panel_bottom - 96,
-                width - margin - panel_left - 92, self.PALETTE["gold"],
-            )
-            tagline_font = self._card_font(20, serif=True)
-            tagline_lines = self._wrap_text(
-                draw, "Soulful conversations for clarity & growth",
-                tagline_font, width - margin - panel_left - 88,
-            )
-            tagline_y = panel_top + int((panel_bottom - panel_top) * 0.44)
-            for line in tagline_lines[:2]:
-                draw.text(
-                    (panel_left + 44, tagline_y), line,
-                    font=tagline_font, fill=self.PALETTE["muted"],
+            if ai_copy is None:
+                ai_copy = generate_social_copy_with_ai(
+                    title=title,
+                    guest=guest or guest_raw,
+                    category=category,
+                    source_notes=source_notes,
+                    base_copy=base_copy,
+                    copy_arm=copy_arm,
                 )
-                tagline_y += 28
-            watermark_font = self._card_font(28, weight="black")
-            draw.text(
-                (panel_left + 44, panel_bottom - 58),
-                "MIRROR TALK", font=watermark_font, fill=self.PALETTE["peach"],
-            )
+                if ai_copy is not None:
+                    save_cached_ai_copy(
+                        self.db_path, episode_id, source_hash, ai_copy, variant_key=variant_key
+                    )
+            if ai_copy is not None:
+                base_copy = apply_ai_copy(base_copy, ai_copy)
+                used_ai_copy = True
+        if copy_arm == "curiosity" and not used_ai_copy:
+            question = plain_line(base_copy.get("reflection_question"))
+            if question and len(question.split()) <= 14:
+                base_copy["cover_hook"] = question
+        return base_copy
 
-        output = BytesIO()
-        image.save(output, format="PNG", optimize=True)
-        return output.getvalue()
+    def quote_card_png(
+        self, episode_id: int, platform: str = "instagram",
+        experiment: Optional[Dict[str, Any]] = None,
+    ) -> bytes:
+        """Build an illustrated, platform-sized episode card for social publishing."""
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        copy = self._artwork_copy(record, experiment=experiment)
+        return render_card_png(copy, self._normalize_platform(platform))
 
-    @classmethod
-    def _card_background(cls, size: tuple[int, int]) -> Image.Image:
-        width, height = size
-        image = Image.new("RGBA", size, cls.PALETTE["ink"])
-        draw = ImageDraw.Draw(image)
-        top = cls.PALETTE["ink"]
-        bottom = cls.PALETTE["ink_warm"]
-        for y in range(height):
-            ratio = y / max(1, height - 1)
-            color = tuple(int(top[i] + (bottom[i] - top[i]) * ratio) for i in range(3))
-            draw.line((0, y, width, y), fill=color)
+    def carousel_pngs(
+        self, episode_id: int, platform: str = "instagram",
+        experiment: Optional[Dict[str, Any]] = None,
+    ) -> list[Dict[str, Any]]:
+        """Render the complete multi-image carousel for one platform."""
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        copy = self._artwork_copy(record, experiment=experiment)
+        return render_carousel_pngs(copy, self._normalize_platform(platform))
 
-        glow = Image.new("RGBA", size, (0, 0, 0, 0))
-        glow_draw = ImageDraw.Draw(glow)
-        glow_draw.ellipse(
-            (int(-width * 0.25), int(height * 0.55), int(width * 1.15), int(height * 1.3)),
-            fill=(255, 100, 34, 48),
-        )
-        glow = glow.filter(ImageFilter.GaussianBlur(120))
-        image = Image.alpha_composite(image, glow)
+    def publish_slides(
+        self, episode_id: int, platform: str = "instagram",
+        experiment: Optional[Dict[str, Any]] = None,
+    ) -> list[Dict[str, Any]]:
+        """Slides to actually upload: LinkedIn gets a clean single cover card."""
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        normalized = self._normalize_platform(platform)
+        copy = self._artwork_copy(record, experiment=experiment)
+        if normalized == "linkedin":
+            png = render_card_png(copy, normalized)
+            title = plain_line(copy.get("title")) or "Mirror Talk"
+            guest = plain_line(copy.get("guest"))
+            alt = f"Mirror Talk cover artwork for {title}" + (f" with {guest}" if guest else "") + "."
+            return [{
+                "index": 0,
+                "total": 1,
+                "kind": "cover",
+                "label": "Cover",
+                "alt_text": alt,
+                "png": png,
+            }]
+        return render_carousel_pngs(copy, normalized)
 
-        arcs = Image.new("RGBA", size, (0, 0, 0, 0))
-        arc_draw = ImageDraw.Draw(arcs)
-        for radius in range(width // 6, int(width * 1.1), width // 7):
-            arc_draw.arc(
-                (-radius, height - radius, radius, height + radius),
-                200, 340, fill=(255, 244, 232, 12), width=2,
-            )
-        image = Image.alpha_composite(image, arcs)
-        return image
+    def carousel_manifest(
+        self, episode_id: int, platform: str = "instagram",
+        experiment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Return slide metadata and authenticated image paths without rendering PNGs."""
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        normalized = self._normalize_platform(platform)
+        copy = self._artwork_copy(record, experiment=experiment)
+        specs = carousel_specs(copy, normalized)
+        slides = []
+        for spec in specs:
+            index = int(spec["index"])
+            slides.append({
+                "index": index,
+                "total": int(spec["total"]),
+                "kind": spec["kind"],
+                "label": spec["label"],
+                "alt_text": spec["alt_text"],
+                "image_path": f"/api/amplification/{int(episode_id)}/carousel/{index}.png?platform={normalized}",
+            })
+        return {
+            "episode_id": int(episode_id),
+            "platform": normalized,
+            "slide_count": len(slides),
+            "slides": slides,
+        }
 
     @staticmethod
     def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
-        words = text.split()
+        words = plain_line(text).split()
         lines: list[str] = []
         current = ""
         for word in words:
@@ -422,121 +770,129 @@ class ContentAmplification:
             lines.append(current)
         return lines
 
-    @classmethod
-    def _draw_waveform(cls, draw: ImageDraw.ImageDraw, x: int, y: int, width: int, color: tuple[int, int, int]) -> None:
-        bars = 26
-        gap = 5
-        bar_width = max(2, int((width - gap * (bars - 1)) / bars))
-        for index in range(bars):
-            amplitude = 10 + int(22 * abs((index % 7) - 3) / 3) + (6 if index % 3 == 0 else 0)
-            left = x + index * (bar_width + gap)
-            draw.rounded_rectangle(
-                (left, y - amplitude, left + bar_width, y + amplitude),
-                radius=bar_width // 2, fill=color,
-            )
-
-    @classmethod
-    def _card_font(cls, size: int, *, weight: str = "regular", serif: bool = False):
-        def load(name: str):
-            return ImageFont.truetype(str(cls.FONT_DIR / name), size)
-
-        try:
-            if serif:
-                font = load("LibreBaskerville.ttf")
-                try:
-                    font.set_variation_by_axes([700 if weight in {"bold", "black"} else 400])
-                except Exception:
-                    pass
-                return font
-            return load({
-                "regular": "Lato-Regular.ttf",
-                "bold": "Lato-Bold.ttf",
-                "black": "Lato-Black.ttf",
-                "italic": "Lato-Italic.ttf",
-            }.get(weight, "Lato-Regular.ttf"))
-        except OSError:
-            try:
-                return ImageFont.load_default(size=size)
-            except TypeError:
-                return ImageFont.load_default()
+    @staticmethod
+    def _hex(color: tuple) -> str:
+        return "#{:02x}{:02x}{:02x}".format(int(color[0]), int(color[1]), int(color[2]))
 
     def quote_card_svg(self, episode_id: int) -> str:
-        """Build an on-brand editorial quote card SVG from verified episode metadata."""
+        """Build an illustrated, on-brand editorial quote card SVG from episode metadata."""
         record = self.episode_record(episode_id)
         if not record:
             raise ValueError("Episode not found.")
-        title = (
-            _text(record.get("published_title"))
-            or _text(record.get("working_title"))
-            or _text(record.get("episode_title"))
-            or "Mirror Talk"
-        )
-        guest_raw = _text(record.get("guest_name"))
-        guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
-        is_series = guest_key in self.SERIES_LABELS
-        guest = "" if is_series else guest_raw
-        description = _text(record.get("published_description")) or _text(record.get("topic"))
-        description = " ".join(description.split())
-        if description.casefold() == title.casefold():
-            description = ""
-        category = _text(record.get("category"))
-        label = category.upper() if category else (guest_raw.upper() if is_series else "NEW CONVERSATION")
-        release_text = str(record.get("release_date") or "")[:10]
-        try:
-            release_day = datetime.fromisoformat(release_text).date()
-        except ValueError:
-            release_day = None
-        edition_label = (
-            "NEW EPISODE" if release_day and (datetime.now(timezone.utc).date() - release_day).days <= 21
-            else "FROM THE ARCHIVE"
-        )
+        copy = self._artwork_copy(record)
+        title = copy["title"]
+        guest_raw = plain_line(record.get("guest_name"))
+        guest = copy["guest"]
+        description = copy["description"]
+        category = copy["category"]
+        label = category.upper() if category else (guest_raw.upper() if copy["is_series"] else "NEW CONVERSATION")
+        edition_label = copy["edition_label"]
+        theme = THEMES[select_theme(category)]
+        sky_top = self._hex(theme["sky"][0][1])
+        sky_mid = self._hex(theme["sky"][2][1])
+        sky_low = self._hex(theme["sky"][4][1])
+        sky_horizon = self._hex(theme["sky"][-1][1])
+        glow = self._hex(theme["glow"])
+        sun = self._hex(theme["sun"])
+        ridge_far = self._hex(theme["ridge_far"])
+        ridge_near = self._hex(theme["ridge_near"])
+        ridge_front = self._hex(theme["ridge_front"])
+        water_top = self._hex(theme["water_top"])
+        water_bottom = self._hex(theme["water_bottom"])
+        accent = self._hex(theme["accent"])
+        # Deterministic decorative geometry without importing random state.
+        seed = sum(ord(ch) for ch in (title + guest_raw)) or 7
+        stars = []
+        for index in range(46):
+            x = (index * 197 + seed * 37) % 1040 + 20
+            y = (index * 83 + seed * 11) % 360 + 20
+            radius = 1.1 + ((index * 7 + seed) % 3) * 0.5
+            opacity = 0.25 + ((index * 13 + seed) % 40) / 100
+            stars.append(f'<circle cx="{x}" cy="{y}" r="{radius:.1f}" fill="#fff0dc" fill-opacity="{opacity:.2f}"/>')
         title_lines = textwrap.wrap(title, width=22)[:4]
         title_markup = "".join(
-            f'<tspan x="112" dy="{0 if index == 0 else 82}">{html_escape(line)}</tspan>'
+            f'<tspan x="112" dy="{0 if index == 0 else 78}">{html_escape(line)}</tspan>'
             for index, line in enumerate(title_lines)
         )
-        guest_line = (
-            "A Mirror Talk series" if is_series
-            else (f"with {guest}" if guest else "")
-        )
+        guest_line = "A Mirror Talk series" if copy["is_series"] else (f"with {guest}" if guest else "")
         desc_lines = textwrap.wrap(description, width=46)[:3] if description else []
         desc_markup = "".join(
             f'<tspan x="112" dy="{0 if index == 0 else 38}">{html_escape(line)}</tspan>'
             for index, line in enumerate(desc_lines)
         )
+        logo_path = Path(__file__).resolve().parent / "static" / "mirror-talk-logo.png"
+        logo_href = ""
+        if logo_path.exists():
+            try:
+                import base64
+
+                logo_href = "data:image/png;base64," + base64.b64encode(logo_path.read_bytes()).decode("ascii")
+            except Exception:
+                logo_href = ""
+        logo_markup = (
+            f'<image x="112" y="84" width="86" height="86" href="{logo_href}" clip-path="url(#logoClip)"/>'
+            if logo_href else ""
+        )
+        ridge_a = "M0 860 L120 800 L240 836 L360 778 L500 842 L640 802 L780 848 L920 790 L1080 840 L1080 920 L0 920 Z"
+        ridge_b = "M0 884 L170 842 L310 876 L470 832 L640 878 L820 844 L980 880 L1080 858 L1080 930 L0 930 Z"
+        wave_bars = []
+        for index in range(26):
+            amp = 10 + int(22 * abs((index % 7) - 3) / 3) + (6 if index % 3 == 0 else 0)
+            x = 112 + index * 10
+            wave_bars.append(f'<rect x="{x}" y="{1154 - amp}" width="5" height="{amp * 2}" rx="2.5" fill="{accent}"/>')
         return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1350" viewBox="0 0 1080 1350" role="img" aria-label="Mirror Talk episode card for {html_escape(title)}">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0.4" y2="1">
-      <stop offset="0" stop-color="#0d0b11"/>
-      <stop offset="1" stop-color="#2a1018"/>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="{sky_top}"/>
+      <stop offset="0.38" stop-color="{sky_mid}"/>
+      <stop offset="0.62" stop-color="{sky_low}"/>
+      <stop offset="0.72" stop-color="{sky_horizon}"/>
     </linearGradient>
-    <radialGradient id="glow" cx="0.7" cy="0.85" r="0.8">
-      <stop offset="0" stop-color="#ff6422" stop-opacity="0.26"/>
-      <stop offset="1" stop-color="#ff6422" stop-opacity="0"/>
+    <radialGradient id="sunGlow" cx="0.7" cy="0.33" r="0.45">
+      <stop offset="0" stop-color="{glow}" stop-opacity="0.85"/>
+      <stop offset="0.4" stop-color="{glow}" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="{glow}" stop-opacity="0"/>
     </radialGradient>
+    <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="{water_top}"/>
+      <stop offset="1" stop-color="{water_bottom}"/>
+    </linearGradient>
+    <linearGradient id="scrim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0.24" stop-color="#090710" stop-opacity="0"/>
+      <stop offset="0.36" stop-color="#090710" stop-opacity="0.72"/>
+      <stop offset="0.52" stop-color="#090710" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#090710" stop-opacity="0.92"/>
+    </linearGradient>
+    <clipPath id="logoClip"><circle cx="155" cy="127" r="43"/></clipPath>
   </defs>
-  <rect width="1080" height="1350" fill="url(#bg)"/>
-  <rect width="1080" height="1350" fill="url(#glow)"/>
-  <text x="112" y="128" fill="#fff8ef" font-family="Helvetica, Arial, sans-serif" font-size="32" font-weight="800" letter-spacing="1">MIRROR TALK</text>
-  <text x="112" y="160" fill="#c9bbb0" font-family="Helvetica, Arial, sans-serif" font-size="16" letter-spacing="3">SOULFUL CONVERSATIONS</text>
-  <rect x="820" y="96" width="148" height="48" rx="24" fill="none" stroke="#ff6422" stroke-width="2"/>
-  <text x="894" y="126" text-anchor="middle" fill="#ffd8c7" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="1">{edition_label}</text>
-  <text x="112" y="330" fill="#ff6422" font-family="Helvetica, Arial, sans-serif" font-size="21" font-weight="700" letter-spacing="2">{html_escape(label[:54])}</text>
-  <text x="112" y="420" fill="#fff8ef" font-family="Georgia, serif" font-size="70" font-weight="700">{title_markup}</text>
-  <line x1="112" y1="760" x2="204" y2="760" stroke="#e9bd65" stroke-width="4"/>
-  <text x="112" y="820" fill="#ffd8c7" font-family="Helvetica, Arial, sans-serif" font-size="32" font-weight="700">{html_escape(guest_line)}</text>
-  <text x="112" y="880" fill="#c9bbb0" font-family="Georgia, serif" font-size="32">{desc_markup}</text>
-  <text x="640" y="1000" fill="#ff6422" fill-opacity="0.22" font-family="Georgia, serif" font-size="340">“</text>
-  <g fill="#ff6422">
-    <rect x="112" y="1120" width="5" height="34" rx="2"/><rect x="125" y="1106" width="5" height="62" rx="2"/>
-    <rect x="138" y="1112" width="5" height="50" rx="2"/><rect x="151" y="1094" width="5" height="86" rx="2"/>
-    <rect x="164" y="1118" width="5" height="38" rx="2"/><rect x="177" y="1102" width="5" height="70" rx="2"/>
-    <rect x="190" y="1116" width="5" height="42" rx="2"/><rect x="203" y="1098" width="5" height="78" rx="2"/>
-    <rect x="216" y="1124" width="5" height="26" rx="2"/><rect x="229" y="1108" width="5" height="58" rx="2"/>
-    <rect x="242" y="1114" width="5" height="46" rx="2"/><rect x="255" y="1096" width="5" height="82" rx="2"/>
+  <rect width="1080" height="1350" fill="url(#sky)"/>
+  {''.join(stars)}
+  <rect width="1080" height="1000" fill="url(#sunGlow)"/>
+  <circle cx="750" cy="330" r="92" fill="{sun}"/>
+  <path d="{ridge_a}" fill="{ridge_far}" opacity="0.82"/>
+  <path d="{ridge_b}" fill="{ridge_near}" opacity="0.95"/>
+  <rect x="0" y="880" width="1080" height="470" fill="url(#water)"/>
+  <g fill="{sun}" opacity="0.5">
+    <rect x="650" y="914" width="200" height="5" rx="2.5"/><rect x="615" y="940" width="270" height="6" rx="3"/>
+    <rect x="578" y="972" width="344" height="7" rx="3.5"/><rect x="540" y="1010" width="420" height="8" rx="4"/>
+    <rect x="500" y="1054" width="500" height="9" rx="4.5"/><rect x="460" y="1104" width="580" height="10" rx="5"/>
   </g>
-  <text x="112" y="1215" fill="#ff6422" font-family="Helvetica, Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="1">LISTEN WHEREVER YOU GET YOUR PODCASTS</text>
-  <text x="112" y="1258" fill="#fff8ef" font-family="Helvetica, Arial, sans-serif" font-size="30" font-weight="700">mirrortalkpodcast.com</text>
+  <path d="M0 1330 Q180 1280 340 1316 T700 1324 T1080 1300 L1080 1350 L0 1350 Z" fill="{ridge_front}"/>
+  <rect width="1080" height="1350" fill="url(#scrim)"/>
+  <rect x="24" y="24" width="1032" height="1302" rx="22" fill="none" stroke="#fff0dc" stroke-opacity="0.13" stroke-width="2"/>
+  {logo_markup}
+  <text x="216" y="122" fill="#fff8ef" font-family="Lato, Helvetica, Arial, sans-serif" font-size="32" font-weight="900" letter-spacing="1.5">MIRROR TALK</text>
+  <text x="216" y="152" fill="#cebeb2" font-family="Lato, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="2.8">SOULFUL CONVERSATIONS</text>
+  <rect x="784" y="92" width="184" height="50" rx="25" fill="#0c0912" fill-opacity="0.45" stroke="{accent}" stroke-width="2"/>
+  <text x="876" y="124" text-anchor="middle" fill="#ffdcc8" font-family="Lato, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="1.2">{html_escape(edition_label)}</text>
+  <text x="112" y="454" fill="{accent}" font-family="Lato, Helvetica, Arial, sans-serif" font-size="21" font-weight="700" letter-spacing="3">{html_escape(label[:54])}</text>
+  <text x="112" y="552" fill="#fff8ef" font-family="'Libre Baskerville', Georgia, serif" font-size="68" font-weight="700">{title_markup}</text>
+  <line x1="112" y1="898" x2="200" y2="898" stroke="#f0c67c" stroke-width="4"/>
+  <text x="112" y="950" fill="#ffdcc8" font-family="Lato, Helvetica, Arial, sans-serif" font-size="31" font-weight="700">{html_escape(guest_line)}</text>
+  <text x="112" y="1006" fill="#ebded4" font-family="'Libre Baskerville', Georgia, serif" font-size="28">{desc_markup}</text>
+  <g>{''.join(wave_bars)}</g>
+  <text x="112" y="1198" fill="{accent}" font-family="Lato, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" letter-spacing="1.8">LISTEN WHEREVER YOU GET YOUR PODCASTS</text>
+  <text x="112" y="1242" fill="#fff8ef" font-family="Lato, Helvetica, Arial, sans-serif" font-size="30" font-weight="700">mirrortalkpodcast.com</text>
 </svg>"""
 
     @staticmethod
@@ -572,9 +928,16 @@ class ContentAmplification:
         except (TypeError, ValueError):
             min_score = 85
         try:
-            daily_limit = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "2")))
+            daily_limit = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "1")))
         except (TypeError, ValueError):
-            daily_limit = 2
+            daily_limit = 1
+        pack_mode = os.environ.get(
+            "MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PACK_MODE", "true"
+        ).strip().lower() not in {"false", "0", "no", "off"}
+        try:
+            cooldown_days = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_COOLDOWN_DAYS", "30")))
+        except (TypeError, ValueError):
+            cooldown_days = 30
         webhook_configured = ContentAmplification.publishing_webhook_configured()
         bundle_configured = ContentAmplification.bundle_social_configured()
         return {
@@ -582,10 +945,205 @@ class ContentAmplification:
             "allowed_platforms": platforms,
             "min_score": max(0, min(100, min_score)),
             "daily_limit": max(1, min(10, daily_limit)),
+            "pack_mode": pack_mode,
+            "cooldown_days": max(1, min(365, cooldown_days)),
             "webhook_configured": webhook_configured,
             "bundle_social_configured": bundle_configured,
             "publishing_configured": webhook_configured or bundle_configured,
         }
+
+    @staticmethod
+    def _timing_experiment_enabled() -> bool:
+        return os.environ.get(TIMING_EXPERIMENT_ENV, "false").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+
+    def _preferred_arm(self, name: str) -> str:
+        try:
+            with connect_database(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT settings_json FROM growth_loops WHERE name = 'social_timing'"
+                ).fetchone()
+            if row and row[0]:
+                payload = __import__("json").loads(str(row[0]))
+                preferred = (payload or {}).get("preferred_arms") or {}
+                return plain_line(preferred.get(name))
+        except Exception:
+            return ""
+        return ""
+
+    def _choose_arm(self, name: str, arms: tuple[str, ...], episode_id: int, day: str) -> str:
+        digest = int(
+            hashlib.sha256(f"{name}:{episode_id}:{day}".encode("utf-8")).hexdigest()[:8], 16
+        )
+        preferred = self._preferred_arm(name)
+        if preferred in arms and digest % 100 < 85:
+            return preferred
+        return arms[digest % len(arms)]
+
+    def assign_experiment_arms(
+        self, episode_id: int, cycle_date: Optional[str] = None,
+        *, timing_experiment: Optional[bool] = None,
+    ) -> Dict[str, str]:
+        day = cycle_date or datetime.now(timezone.utc).date().isoformat()
+        copy_arm = self._choose_arm("copy_arm", EXPERIMENT_COPY_ARMS, int(episode_id), day)
+        art_arm = self._choose_arm("art_arm", EXPERIMENT_ART_ARMS, int(episode_id), day)
+        timing_enabled = (
+            self._timing_experiment_enabled() if timing_experiment is None
+            else bool(timing_experiment)
+        )
+        timing_arm = (
+            self._choose_arm("timing_arm", EXPERIMENT_TIMING_ARMS, int(episode_id), day)
+            if timing_enabled else "immediate"
+        )
+        return {
+            "copy_arm": copy_arm,
+            "art_arm": art_arm,
+            "timing_arm": timing_arm,
+            "experiment_arm": f"copy:{copy_arm}|art:{art_arm}|timing:{timing_arm}",
+        }
+
+    @staticmethod
+    def bundle_monthly_limit() -> int:
+        try:
+            value = int(float(os.environ.get(BUNDLE_QUOTA_ENV, "20")))
+        except (TypeError, ValueError):
+            value = 20
+        return max(1, min(10000, value))
+
+    @staticmethod
+    def bundle_reserved_platforms() -> set[str]:
+        raw = os.environ.get(BUNDLE_RESERVED_ENV, "")
+        names = {
+            item.strip().lower() for item in raw.split(",") if item.strip()
+        }
+        if "all" in names or "*" in names:
+            return {"all"}
+        return names
+
+    @staticmethod
+    def is_bundle_quota_error(error: Any) -> bool:
+        message = str(error or "").lower()
+        return any(token in message for token in (
+            "monthly post limit", "monthly limit reached", "limit for this month",
+            "post limit reached for this month", "quota exceeded",
+        ))
+
+    def bundle_quota_status(self) -> Dict[str, Any]:
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        limit_value = self.bundle_monthly_limit()
+        stored_used = 0
+        exhausted_at = None
+        with connect_database(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT used, limit_value, exhausted_at FROM bundle_quota_usage WHERE month = ?",
+                (month,),
+            ).fetchone()
+            if row:
+                stored_used = int(row[0] or 0)
+                limit_value = int(row[1] or limit_value)
+                exhausted_at = row[2]
+            try:
+                sent_amp = conn.execute(
+                    """SELECT COUNT(*) FROM amplification_posts
+                       WHERE provider = 'bundle.social' AND status = 'sent'
+                         AND strftime('%Y-%m', sent_at) = ?""",
+                    (month,),
+                ).fetchone()[0]
+            except sqlite3.Error:
+                sent_amp = 0
+            try:
+                sent_clips = conn.execute(
+                    """SELECT COUNT(*) FROM social_clip_posts
+                       WHERE provider = 'bundle.social' AND status = 'posted'
+                         AND strftime('%Y-%m', sent_at) = ?""",
+                    (month,),
+                ).fetchone()[0]
+            except sqlite3.Error:
+                sent_clips = 0
+            try:
+                prior_quota_error = conn.execute(
+                    """SELECT MAX(created_at) FROM amplification_posts
+                       WHERE strftime('%Y-%m', created_at) = ?
+                         AND lower(last_error) LIKE '%monthly post limit%'""",
+                    (month,),
+                ).fetchone()[0]
+            except sqlite3.Error:
+                prior_quota_error = None
+        used = max(int(stored_used), int(sent_amp or 0) + int(sent_clips or 0))
+        if prior_quota_error:
+            used = max(used, limit_value)
+            exhausted_at = exhausted_at or prior_quota_error
+        remaining = max(0, limit_value - used)
+        return {
+            "month": month,
+            "used": used,
+            "limit": limit_value,
+            "remaining": remaining,
+            "reserved_platforms": sorted(
+                arm for arm in self.bundle_reserved_platforms() if arm != "all"
+            ),
+            "exhausted": remaining <= 0 or bool(exhausted_at),
+            "exhausted_at": exhausted_at,
+        }
+
+    def record_bundle_usage(self, count: int = 1) -> Dict[str, Any]:
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        used = max(0, int(count))
+        limit_value = self.bundle_monthly_limit()
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO bundle_quota_usage (month, used, limit_value, updated_at)
+                   VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(month) DO UPDATE SET
+                     used = bundle_quota_usage.used + excluded.used,
+                     limit_value = excluded.limit_value,
+                     updated_at = CURRENT_TIMESTAMP""",
+                (month, used, limit_value),
+            )
+            conn.commit()
+        return self.bundle_quota_status()
+
+    def record_bundle_exhausted(self, error: str) -> Dict[str, Any]:
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        match = re.search(r"limit(?: for this month)? is (\d+)\s+posts?", str(error), re.I)
+        limit_value = int(match.group(1)) if match else self.bundle_monthly_limit()
+        limit_value = max(1, min(10000, limit_value))
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO bundle_quota_usage
+                   (month, used, limit_value, exhausted_at, last_error, updated_at)
+                   VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(month) DO UPDATE SET
+                     used = MAX(bundle_quota_usage.used, excluded.used),
+                     limit_value = excluded.limit_value,
+                     exhausted_at = COALESCE(bundle_quota_usage.exhausted_at, CURRENT_TIMESTAMP),
+                     last_error = excluded.last_error,
+                     updated_at = CURRENT_TIMESTAMP""",
+                (month, limit_value, limit_value, str(error)[:500]),
+            )
+            conn.commit()
+        return self.bundle_quota_status()
+
+    def bundle_platform_allowed(
+        self, platform: str, *, direct_available: bool = False,
+    ) -> tuple[bool, str]:
+        if direct_available:
+            return True, ""
+        platform = plain_line(platform).lower()
+        status = self.bundle_quota_status()
+        reserved = self.bundle_reserved_platforms()
+        if reserved and platform not in reserved and "all" not in reserved:
+            return False, (
+                f"Bundle.social monthly quota is reserved for {', '.join(sorted(reserved))}. "
+                f"Connect {platform} directly to publish it without Bundle.social."
+            )
+        if status["remaining"] <= 0:
+            return False, (
+                f"Bundle.social monthly post limit reached ({status['limit']} posts for {status['month']}); "
+                "queued posts are held instead of retrying until the next monthly reset."
+            )
+        return True, ""
 
     def queue_auto_publish(
         self,
@@ -594,17 +1152,181 @@ class ContentAmplification:
         allowed_platforms: list[str],
         min_score: int = 85,
         daily_limit: int = 2,
+        pack_mode: bool = True,
+        cooldown_days: int = 30,
+        timing_experiment: Optional[bool] = None,
     ) -> Dict[str, int]:
-        """Queue high-confidence drafts for the publishing worker, idempotently."""
+        """Queue high-confidence drafts for the publishing worker, idempotently.
+
+        In pack mode (default) ``daily_limit`` counts episode campaigns per day:
+        each selected episode is queued to every allowed platform at once so a
+        daily pack reaches all channels. Already-covered platforms are skipped,
+        an episode started earlier today is completed even when the pack budget
+        is used up, and an episode becomes eligible again after ``cooldown_days``.
+        """
         allowed = [
             platform for platform in allowed_platforms
             if platform in {
                 "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
-                "newsletter",
+                "tiktok", "newsletter",
             }
         ]
         if not allowed:
             return {"queued": 0, "skipped": 0}
+        if not pack_mode:
+            return self._queue_auto_publish_legacy(
+                opportunities, allowed_platforms=allowed, min_score=min_score, daily_limit=daily_limit
+            )
+        now = datetime.now(timezone.utc)
+        today = now.date().isoformat()
+        cutoff = (now - timedelta(days=max(1, int(cooldown_days)))).strftime("%Y-%m-%d %H:%M:%S")
+        queued = 0
+        skipped = 0
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            started_today = {
+                int(row[0]) for row in conn.execute(
+                    """SELECT DISTINCT episode_id FROM amplification_posts
+                       WHERE DATE(created_at) = DATE('now')
+                         AND status != 'cancelled'
+                         AND campaign LIKE 'amplify_episode_%'"""
+                ).fetchall()
+            }
+            remaining_packs = max(0, int(daily_limit) - len(started_today))
+            candidates = [
+                item for item in opportunities
+                if int(item.get("score") or 0) >= int(min_score)
+            ]
+            existing: Dict[int, Dict[str, list[str]]] = {}
+            existing_arms: Dict[int, Dict[str, str]] = {}
+            for item in candidates:
+                episode_id = int(item.get("episode_id") or 0)
+                if not episode_id or episode_id in existing:
+                    continue
+                campaign = f"amplify_episode_{episode_id}"
+                rows = conn.execute(
+                    """SELECT platform, created_at, copy_arm, art_arm, timing_arm, experiment_arm
+                       FROM amplification_posts
+                       WHERE episode_id = ? AND campaign = ? AND status != 'cancelled'""",
+                    (episode_id, campaign),
+                ).fetchall()
+                by_platform: Dict[str, list[str]] = {}
+                arms: Dict[str, str] = {}
+                for row in rows:
+                    by_platform.setdefault(str(row["platform"]), []).append(str(row["created_at"] or ""))
+                    if not arms and (row["copy_arm"] or row["art_arm"] or row["timing_arm"]):
+                        arms = {
+                            "copy_arm": str(row["copy_arm"] or ""),
+                            "art_arm": str(row["art_arm"] or ""),
+                            "timing_arm": str(row["timing_arm"] or ""),
+                            "experiment_arm": str(row["experiment_arm"] or ""),
+                        }
+                existing[episode_id] = by_platform
+                if arms:
+                    existing_arms[episode_id] = arms
+            timing_enabled = (
+                self._timing_experiment_enabled() if timing_experiment is None
+                else bool(timing_experiment)
+            )
+
+            def priority(item: dict[str, Any]) -> tuple:
+                episode_id = int(item.get("episode_id") or 0)
+                score = int(item.get("score") or 0)
+                by_platform = existing.get(episode_id, {})
+                if episode_id in started_today:
+                    return (0, "", -score)
+                if not by_platform:
+                    return (1, "", -score)
+                latest = max((max(values) for values in by_platform.values()), default="")
+                return (2, latest, -score)
+
+            for item in sorted(candidates, key=priority):
+                episode_id = int(item.get("episode_id") or 0)
+                if not episode_id:
+                    continue
+                campaign = f"amplify_episode_{episode_id}"
+                by_platform = existing.get(episode_id, {})
+                text_by_platform = item.get("drafts") or {}
+                links = item.get("tracked_links") or {}
+                pending: list[tuple[str, str, str, str]] = []
+                for platform in allowed:
+                    text = clean_post_text(text_by_platform.get(platform))
+                    if not text:
+                        skipped += 1
+                        continue
+                    history = by_platform.get(platform, [])
+                    if not history:
+                        key = f"amplify:{episode_id}:{platform}:{campaign}"
+                    elif max(history) <= cutoff:
+                        key = f"amplify:{episode_id}:{platform}:{campaign}:cycle:{today}"
+                    else:
+                        continue
+                    tracked_link = _text(links.get(platform))
+                    pending.append((platform, text, tracked_link, key))
+                if not pending:
+                    continue
+                is_new_pack = episode_id not in started_today
+                if is_new_pack and remaining_packs <= 0:
+                    skipped += len(pending)
+                    continue
+                arms = existing_arms.get(episode_id)
+                if not arms:
+                    if timing_enabled:
+                        arms = self.assign_experiment_arms(
+                            episode_id, today, timing_experiment=True
+                        )
+                    else:
+                        arms = self.assign_experiment_arms(
+                            episode_id, today, timing_experiment=False
+                        )
+                scheduled_for: Optional[str] = None
+                if timing_enabled:
+                    moment = now + timedelta(minutes=5)
+                    if arms.get("timing_arm") == "morning":
+                        morning = now.replace(hour=13, minute=0, second=0, microsecond=0)
+                        if morning > now:
+                            moment = morning
+                    scheduled_for = moment.strftime("%Y-%m-%d %H:%M:%S")
+                created_here = 0
+                for platform, text, tracked_link, idempotency_key in pending:
+                    conn.execute(
+                        """UPDATE amplification_posts
+                           SET idempotency_key = idempotency_key || ':cancelled:' || id
+                           WHERE idempotency_key = ? AND status = 'cancelled'""",
+                        (idempotency_key,),
+                    )
+                    cursor = conn.execute(
+                        """INSERT OR IGNORE INTO amplification_posts
+                           (episode_id, platform, campaign, text, tracked_link, idempotency_key,
+                            status, scheduled_for, copy_arm, art_arm, timing_arm, experiment_arm)
+                           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                        (
+                            episode_id, platform, campaign, text, tracked_link, idempotency_key,
+                            scheduled_for, arms.get("copy_arm") or "",
+                            arms.get("art_arm") or "", arms.get("timing_arm") or "",
+                            arms.get("experiment_arm") or "",
+                        ),
+                    )
+                    if cursor.rowcount:
+                        created_here += 1
+                        queued += 1
+                    else:
+                        skipped += 1
+                if created_here and is_new_pack:
+                    started_today.add(episode_id)
+                    remaining_packs = max(0, remaining_packs - 1)
+            conn.commit()
+        return {"queued": queued, "skipped": skipped}
+
+    def _queue_auto_publish_legacy(
+        self,
+        opportunities: list[dict[str, Any]],
+        *,
+        allowed_platforms: list[str],
+        min_score: int,
+        daily_limit: int,
+    ) -> Dict[str, int]:
+        """Original per-platform daily cap, kept for explicit opt-out."""
         with connect_database(self.db_path) as conn:
             used_today = int(conn.execute(
                 "SELECT COUNT(*) FROM amplification_posts WHERE DATE(created_at) = DATE('now')"
@@ -619,10 +1341,10 @@ class ContentAmplification:
                     continue
                 episode_id = int(item.get("episode_id") or 0)
                 campaign = f"amplify_episode_{episode_id}"
-                for platform in allowed:
+                for platform in allowed_platforms:
                     if remaining <= 0:
                         break
-                    text = _text((item.get("drafts") or {}).get(platform))
+                    text = clean_post_text((item.get("drafts") or {}).get(platform))
                     if not text:
                         skipped += 1
                         continue
@@ -651,6 +1373,7 @@ class ContentAmplification:
                 """SELECT * FROM amplification_posts
                    WHERE status = 'queued'
                      AND (next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)
+                     AND (scheduled_for IS NULL OR scheduled_for <= CURRENT_TIMESTAMP)
                    ORDER BY id LIMIT ?""",
                 (max(1, int(limit)),),
             ).fetchall()
@@ -814,10 +1537,30 @@ class ContentAmplification:
             }
             recent = [dict(row) for row in conn.execute(
                 """SELECT id, episode_id, platform, status, attempts, last_error, created_at, sent_at,
-                          provider, provider_status, provider_post_id, provider_permalink
-                   FROM amplification_posts ORDER BY id DESC LIMIT 8"""
+                          provider, provider_status, provider_post_id, provider_permalink,
+                          scheduled_for, copy_arm, art_arm, timing_arm, experiment_arm
+                   FROM amplification_posts ORDER BY id DESC LIMIT 15"""
             ).fetchall()]
-        return {"counts": counts, "recent": recent, "total": sum(counts.values())}
+            today_row = conn.execute(
+                """SELECT COUNT(DISTINCT episode_id) AS campaigns,
+                          SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
+                          SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued,
+                          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                          SUM(CASE WHEN status = 'sending' THEN 1 ELSE 0 END) AS sending
+                   FROM amplification_posts
+                   WHERE DATE(created_at) = DATE('now') AND status != 'cancelled'"""
+            ).fetchone()
+            today = {
+                "campaigns": int(today_row["campaigns"] or 0),
+                "sent": int(today_row["sent"] or 0),
+                "queued": int(today_row["queued"] or 0),
+                "failed": int(today_row["failed"] or 0),
+                "sending": int(today_row["sending"] or 0),
+            }
+        return {
+            "counts": counts, "recent": recent, "today": today, "total": sum(counts.values()),
+            "bundle_quota": self.bundle_quota_status(),
+        }
 
     @staticmethod
     def _category_medians(performance: list[dict[str, Any]]) -> tuple[Dict[str, float], float]:
@@ -853,14 +1596,16 @@ class ContentAmplification:
         median_activity: float,
         links: Dict[str, str],
     ) -> Dict[str, str]:
-        guest_raw = _text(guest_name)
+        guest_raw = plain_line(guest_name)
         guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
         is_series = guest_key in cls.SERIES_GUEST_LABELS
         guest = "" if is_series else guest_raw
-        summary = " ".join(_text(copy_assist.get("summary")).split())
-        social = " ".join(_text(copy_assist.get("social_caption")).split())
-        quote = " ".join(_text(copy_assist.get("quote_pull")).split())
-        description = " ".join((_text(episode.get("published_description")) or _text(episode.get("topic"))).split())
+        title = plain_line(title) or "Mirror Talk"
+        category = plain_line(category)
+        summary = plain_line(copy_assist.get("summary"))
+        social = plain_line(copy_assist.get("social_caption"))
+        quote = plain_line(copy_assist.get("quote_pull"))
+        description = plain_line(episode.get("published_description") or episode.get("topic"))
 
         def clean_sentence(value: str, limit: int = 220) -> str:
             value = re.sub(r"^new on mirror talk:\s*", "", value, flags=re.I).strip()
@@ -871,9 +1616,32 @@ class ContentAmplification:
                 value = value[: limit - 1].rsplit(" ", 1)[0].rstrip(" ,.;") + "…"
             return value
 
-        hook_source = quote or description or social or summary or title
-        hook = clean_sentence(hook_source, 150)
-        body = "" if is_series else clean_sentence(social or summary or description, 240)
+        editorial = _editorial_sentences(episode.get("published_description"))
+        quote_clean = _polish_sentence(quote).strip("“”\"'")
+        quote_valid = bool(
+            quote_clean
+            and re.search(r"""[.!?][”"']?$""", quote_clean)
+            and 6 <= len(quote_clean.split()) <= 34
+            and not _BOILERPLATE_SENTENCE_RE.search(quote_clean)
+        )
+        if quote_valid:
+            hook_source = quote_clean
+        elif editorial:
+            hook_source = editorial[0]
+        else:
+            hook_source = description or social or summary or title
+        hook = clean_sentence(hook_source, 210)
+        if is_series:
+            body = ""
+        elif editorial:
+            remaining = [
+                sentence for sentence in editorial
+                if sentence.casefold() not in hook.casefold()
+                and hook.casefold() not in sentence.casefold()
+            ]
+            body = clean_sentence(_trim_story_chars(remaining or editorial, 260), 260)
+        else:
+            body = clean_sentence(social or summary or description, 240)
         if body.casefold() == hook.casefold():
             body = ""
         body = re.sub(rf"^{re.escape(title)}[.!:]?\s*", "", body, flags=re.I)
@@ -974,18 +1742,29 @@ class ContentAmplification:
             f"Link: {short_link('guest')}\n\n"
             "Suggested ask: share the episode with one sentence about why the conversation mattered to you."
         )
-        return {
-            "linkedin": linkedin.strip(),
-            "instagram": instagram.strip(),
-            "tiktok": tiktok.strip(),
-            "x": x_thread.strip(),
-            "facebook": facebook.strip(),
-            "threads": threads.strip(),
-            "bluesky": bluesky.strip(),
-            "newsletter": newsletter.strip(),
-            "youtube": youtube.strip(),
-            "guest_co_promotion": guest_kit.strip(),
+        drafts = {
+            "linkedin": linkedin,
+            "instagram": instagram,
+            "tiktok": tiktok,
+            "x": x_thread,
+            "facebook": facebook,
+            "threads": threads,
+            "bluesky": bluesky,
+            "newsletter": newsletter,
+            "youtube": youtube,
+            "guest_co_promotion": guest_kit,
         }
+        cleaned: Dict[str, str] = {}
+        for platform, value in drafts.items():
+            text = clean_post_text(value)
+            limit = {
+                "tiktok": 2200, "youtube": 5000, "threads": 500,
+                "bluesky": 300, "x": 280, "linkedin": 3000,
+            }.get(platform)
+            if limit:
+                text = text[:limit].rstrip()
+            cleaned[platform] = text.strip()
+        return cleaned
 
     def opportunities(
         self,
@@ -1016,12 +1795,15 @@ class ContentAmplification:
             age_days = max(0, (now - release_date).days) if release_date else None
             measured = item.get("measurement_status") == "measured" and item.get("activity") is not None
             activity = float(item.get("activity") or 0) if measured else None
-            category = _text(item.get("category") or record.get("category"))
+            category = plain_line(item.get("category") or record.get("category"))
             category_median = float(category_medians.get(category) or global_median or 0)
             relative = (activity / category_median) if activity is not None and category_median else None
             providers = len(item.get("providers") or [])
-            title = _text(item.get("title")) or _text(record.get("published_title")) or _text(record.get("episode_title"))
-            guest_name = _text(record.get("guest_name"))
+            guest_name = plain_line(record.get("guest_name"))
+            title = _clean_episode_title(
+                item.get("title") or record.get("published_title") or record.get("episode_title") or "",
+                guest_name,
+            )
 
             score, action, reason = 30, "Maintain and monitor", "No urgent amplification signal yet."
             if not measured:
@@ -1128,8 +1910,161 @@ class ContentAmplification:
             "publishing_configured": self.autopublish_settings()["publishing_configured"],
             "autopublish": self.autopublish_settings(),
             "publish_status": self.publish_status(),
-            "opportunities": opportunities[: max(1, min(20, int(limit)))],
+            "opportunities": opportunities[: max(1, min(200, int(limit)))],
         }
+
+    def guest_share_kit(
+        self, episode_id: int, *, public_base_url: str = ""
+    ) -> Dict[str, Any]:
+        """Build a ready-to-share guest promotion kit for one episode."""
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        base = _text(public_base_url).rstrip("/") or (
+            _text(os.environ.get("MIRROR_TALK_PUBLIC_URL"))
+            or "https://guest-processing-production.up.railway.app"
+        )
+        guest_name = plain_line(record.get("guest_name"))
+        title = _clean_episode_title(
+            plain_line(record.get("published_title") or record.get("episode_title") or ""),
+            guest_name,
+        )
+        category = plain_line(record.get("category"))
+        copy_assist = build_episode_copy_assist({
+            **record,
+            "guest_name": guest_name,
+            "episode_title": title,
+            "category": category,
+            "transcript_text": _text(record.get("transcript_text")),
+        })
+        destination = self.episode_destination(record)
+        tracked_links = {
+            platform: (
+                _redirect_link(base, episode_id=int(episode_id), platform=platform)
+                or _tracked_link(destination, platform=platform, episode_id=int(episode_id))
+            )
+            for platform in (
+                "linkedin", "instagram", "facebook", "threads", "bluesky",
+                "tiktok", "newsletter", "guest", "youtube",
+            )
+        }
+        drafts = self._drafts(
+            record,
+            copy_assist,
+            title=title,
+            guest_name=guest_name,
+            category=category,
+            activity=None,
+            median_activity=0.0,
+            links=tracked_links,
+        )
+        listen_url = (
+            f"{base}/listen/{int(episode_id)}?"
+            + urlencode({
+                "utm_source": "guest",
+                "utm_medium": "share_kit",
+                "utm_campaign": f"amplify_episode_{int(episode_id)}",
+            })
+        )
+        share_link = tracked_links.get("guest") or listen_url
+        first_name = guest_name.split()[0] if guest_name and not self._is_series_guest(guest_name) else "there"
+        subject = "Your Mirror Talk episode is live — ready-to-share kit"
+        email_body = "\n\n".join([
+            f"Hi {first_name},",
+            f"Your conversation with Mirror Talk is live: {title}.",
+            f"Listen page: {listen_url}",
+            "Here is a ready-to-share kit so you can pass it on in your own voice:",
+            f"Short caption:\n{drafts.get('instagram') or drafts.get('facebook') or ''}",
+            f"Newsletter or blog blurb:\n{drafts.get('newsletter') or ''}",
+            f"Suggested ask: {drafts.get('guest_co_promotion') or share_link}",
+            "Thank you for sharing your story with our listeners.",
+        ])
+        return {
+            "episode_id": int(episode_id),
+            "title": title,
+            "guest_name": guest_name,
+            "guest_email": plain_line(record.get("guest_email")),
+            "category": category,
+            "release_date": str(record.get("release_date") or "")[:10],
+            "listen_url": listen_url,
+            "share_link": share_link,
+            "tracked_links": tracked_links,
+            "captions": drafts,
+            "email_subject": subject,
+            "email_body": email_body,
+            "checklist": [
+                "Share the listen link in your bio or newsletter.",
+                "Post the short caption with the artwork or carousel.",
+                "Mention one sentence about why the conversation mattered to you.",
+                "Tag @mirrortalk.podcast so we can reshare your post.",
+            ],
+        }
+
+    def create_guest_share_kit_drafts(
+        self, episode_ids: list[int], *, actor: str = "operator", public_base_url: str = ""
+    ) -> Dict[str, Any]:
+        """Generate and store draft share kits for human approval; never sends email."""
+        created: list[Dict[str, Any]] = []
+        for episode_id in episode_ids:
+            try:
+                kit = self.guest_share_kit(int(episode_id), public_base_url=public_base_url)
+            except ValueError:
+                continue
+            token = secrets.token_urlsafe(12)
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = __import__("sqlite3").Row
+                conn.execute(
+                    """INSERT INTO guest_share_kits
+                       (episode_id, guest_name, guest_email, share_token, kit_json,
+                        email_subject, email_body, status, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', CURRENT_TIMESTAMP)
+                       ON CONFLICT(episode_id) DO UPDATE SET
+                         guest_name=excluded.guest_name,
+                         guest_email=excluded.guest_email,
+                         share_token=CASE WHEN guest_share_kits.status='sent'
+                           THEN guest_share_kits.share_token ELSE excluded.share_token END,
+                         kit_json=excluded.kit_json,
+                         email_subject=excluded.email_subject,
+                         email_body=excluded.email_body,
+                         status=CASE WHEN guest_share_kits.status='sent'
+                           THEN 'sent' ELSE 'draft' END,
+                         updated_at=CURRENT_TIMESTAMP""",
+                    (
+                        int(episode_id), kit["guest_name"][:200], kit["guest_email"][:300],
+                        token, __import__("json").dumps(kit, ensure_ascii=False),
+                        kit["email_subject"], kit["email_body"],
+                    ),
+                )
+                row = conn.execute(
+                    """SELECT id, episode_id, guest_name, guest_email, share_token,
+                              email_subject, email_body, status, created_at, updated_at
+                       FROM guest_share_kits WHERE episode_id = ?""",
+                    (int(episode_id),),
+                ).fetchone()
+                conn.commit()
+            if row:
+                created.append(dict(row))
+        return {"created": created, "count": len(created), "actor": actor}
+
+    def list_guest_share_kits(self, *, limit: int = 50) -> list[Dict[str, Any]]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT id, episode_id, guest_name, guest_email, share_token, kit_json,
+                          email_subject, email_body, status, approved_by, approved_at,
+                          sent_at, outbox_id, created_at, updated_at
+                   FROM guest_share_kits ORDER BY updated_at DESC, id DESC LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+        kits = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["kit"] = __import__("json").loads(item.pop("kit_json") or "{}")
+            except ValueError:
+                item["kit"] = {}
+            kits.append(item)
+        return kits
 
     @staticmethod
     def _parse_date(value: Any) -> Optional[datetime]:

@@ -17,6 +17,11 @@ import requests
 
 from guest_database_manager.bundle_social import BundleSocialClient, BundleSocialError
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.social_providers import (
+    FacebookPublisher,
+    InstagramPublisher,
+    PublisherError,
+)
 
 BLUESKY_PUBLIC_BASE = "https://public.api.bsky.app/xrpc"
 YOUTUBE_DATA_BASE = "https://www.googleapis.com/youtube/v3"
@@ -24,6 +29,8 @@ YOUTUBE_DATA_BASE = "https://www.googleapis.com/youtube/v3"
 PLATFORM_SUPPORT = {
     "bluesky": "bluesky_public",
     "youtube": "youtube_data_api",
+    "facebook": "meta_graph",
+    "instagram": "meta_graph",
 }
 MAX_WINDOW_DAYS = 90
 
@@ -67,11 +74,13 @@ class SocialEngagementCollector:
         http_get: Callable[..., Any] = requests.get,
         youtube_tokens: Optional[Callable[[], Iterable[Dict[str, Any]]]] = None,
         bundle_client_factory: Optional[Callable[[], Optional[BundleSocialClient]]] = None,
+        meta_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ):
         self.db_path = str(db_path)
         self._http_get = http_get
         self._youtube_tokens = youtube_tokens
         self._bundle_client_factory = bundle_client_factory
+        self._meta_credentials = meta_credentials
 
     # ------------------------------------------------------------------ status
     def due(self) -> bool:
@@ -122,7 +131,10 @@ class SocialEngagementCollector:
                 "error_code": row["error_code"],
                 "metrics": {
                     key: row[key]
-                    for key in ("impressions", "views", "likes", "comments", "shares", "saves")
+                    for key in (
+                        "impressions", "impressions_unique", "views", "likes",
+                        "comments", "shares", "saves",
+                    )
                     if row.get(key) is not None
                 },
             }
@@ -167,25 +179,48 @@ class SocialEngagementCollector:
             "eligible": len(posts), "collected": 0, "failed": 0, "skipped": 0, "fallback": 0,
         }
         direct_failed_ids: set[int] = set()
-        for platform, collector in (("bluesky", self._collect_bluesky), ("youtube", self._collect_youtube)):
+        direct_attempted: set[int] = set()
+        meta_creds: Dict[str, Optional[Dict[str, Any]]] = {}
+        for platform, collector in (
+            ("bluesky", self._collect_bluesky),
+            ("youtube", self._collect_youtube),
+            ("facebook", self._collect_meta),
+            ("instagram", self._collect_meta),
+        ):
             platform_posts = [post for post in posts if post["platform"] == platform]
             if not platform_posts:
                 continue
-            outcome = collector(platform_posts)
+            if platform in {"facebook", "instagram"}:
+                credentials = self._meta_credentials(platform) if self._meta_credentials else None
+                if not credentials:
+                    continue
+                meta_creds[platform] = credentials
+                direct_attempted.update(int(post["amplification_post_id"]) for post in platform_posts)
+                outcome = collector(platform_posts, platform=platform, credentials=credentials)
+            else:
+                direct_attempted.update(int(post["amplification_post_id"]) for post in platform_posts)
+                outcome = collector(platform_posts)
             results["collected"] += int(outcome.get("collected") or 0)
             results["failed"] += int(outcome.get("failed") or 0)
             direct_failed_ids.update(outcome.get("failed_ids") or [])
-        fallback_posts = [
-            post for post in posts
-            if post["platform"] not in PLATFORM_SUPPORT
-            or int(post["amplification_post_id"]) in direct_failed_ids
-        ]
+        fallback_posts = []
+        for post in posts:
+            post_id = int(post["amplification_post_id"])
+            platform = str(post.get("platform") or "")
+            if platform in {"facebook", "instagram"}:
+                # Meta posts with connected credentials should report their own
+                # measurement state; Bundle returns plan_required for this team.
+                if platform not in meta_creds:
+                    fallback_posts.append(post)
+            elif post_id not in direct_attempted or post_id in direct_failed_ids:
+                fallback_posts.append(post)
         if fallback_posts:
             outcome = self._collect_bundle(fallback_posts)
             results["fallback"] = int(outcome.get("collected") or 0)
             results["collected"] += int(outcome.get("collected") or 0)
             results["failed"] += int(outcome.get("failed") or 0)
             results["skipped"] += int(outcome.get("skipped") or 0)
+        results["growth_signals"] = self.record_growth_signals()
         results["actor"] = actor
         return {"status": "completed", **results}
 
@@ -319,6 +354,156 @@ class SocialEngagementCollector:
                 collected += 1
         return {"collected": collected, "failed": failed, "failed_ids": failed_ids}
 
+    def _collect_meta(
+        self, posts: list[Dict[str, Any]], *, platform: str, credentials: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Collect first-party Facebook Page or Instagram media insights straight from Meta."""
+        collected = 0
+        failed = 0
+        failed_ids: list[int] = []
+        try:
+            publisher: Any = (
+                FacebookPublisher(credentials) if platform == "facebook"
+                else InstagramPublisher(credentials)
+            )
+        except PublisherError:
+            for post in posts:
+                self._record(
+                    post, platform_post_id=str(post.get("provider_post_id") or ""),
+                    metrics={}, source="meta_graph", error_code="credentials_invalid",
+                )
+            return {
+                "collected": 0, "failed": len(posts),
+                "failed_ids": [int(post["amplification_post_id"]) for post in posts],
+            }
+        for post in posts:
+            post_id = str(post.get("provider_post_id") or "").strip()
+            if not post_id:
+                self._record(
+                    post, platform_post_id="", metrics={}, source="meta_graph",
+                    error_code="missing_post_id",
+                )
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            try:
+                metrics = publisher.metrics(post_id)
+            except PublisherError:
+                self._record(
+                    post, platform_post_id=post_id, metrics={}, source="meta_graph",
+                    error_code="request_failed",
+                )
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            if not any(value is not None for value in (metrics or {}).values()):
+                self._record(
+                    post, platform_post_id=post_id, metrics={}, source="meta_graph",
+                    error_code="no_metrics",
+                )
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            self._record(
+                post, platform_post_id=post_id, metrics=metrics, source="meta_graph",
+                error_code="",
+            )
+            collected += 1
+        return {"collected": collected, "failed": failed, "failed_ids": failed_ids}
+
+    def record_growth_signals(self) -> int:
+        """Feed measured per-post engagement into the social learning loop once per day."""
+        today = date.today().isoformat()
+        inserted = 0
+        try:
+            from guest_database_manager.social_ingest import audience_timezone
+            tz = audience_timezone()
+        except Exception:
+            tz = timezone.utc
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = [
+                dict(row) for row in conn.execute(
+                    """SELECT s.amplification_post_id, s.episode_id, s.platform, s.source,
+                              s.impressions, s.impressions_unique, s.views, s.likes,
+                              s.comments, s.shares, s.saves, s.captured_date,
+                              p.sent_at, p.copy_arm, p.art_arm, p.timing_arm, p.experiment_arm
+                       FROM social_post_engagement s
+                       JOIN amplification_posts p ON p.id = s.amplification_post_id
+                       WHERE s.captured_date = ? AND s.error_code = ''
+                         AND (s.impressions IS NOT NULL OR s.impressions_unique IS NOT NULL
+                              OR s.views IS NOT NULL OR s.likes IS NOT NULL
+                              OR s.comments IS NOT NULL OR s.shares IS NOT NULL
+                              OR s.saves IS NOT NULL)""",
+                    (today,),
+                ).fetchall()
+            ]
+            for row in rows:
+                exists = conn.execute(
+                    """SELECT 1 FROM growth_signals
+                       WHERE domain = 'social' AND entity_type = 'amplification_post'
+                         AND entity_id = ? AND metric = 'score'
+                         AND DATE(created_at) = ? LIMIT 1""",
+                    (int(row["amplification_post_id"]), today),
+                ).fetchone()
+                if exists:
+                    continue
+                metric_names = (
+                    "impressions", "impressions_unique", "views", "likes",
+                    "comments", "shares", "saves",
+                )
+                metrics = {
+                    name: int(row[name]) for name in metric_names if row[name] is not None
+                }
+                if not metrics:
+                    continue
+                score = social_engagement_score(metrics)
+                reach_values = [
+                    int(row[key]) for key in ("impressions", "views")
+                    if row[key] is not None
+                ]
+                reach = max(reach_values) if reach_values else None
+                engagement = (
+                    int(row["likes"] or 0) * 3
+                    + int(row["comments"] or 0) * 4
+                    + int(row["shares"] or 0) * 5
+                    + int(row["saves"] or 0) * 4
+                )
+                try:
+                    sent = datetime.fromisoformat(str(row["sent_at"] or "").replace("Z", "+00:00"))
+                    if sent.tzinfo is None:
+                        sent = sent.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    sent = datetime.now(timezone.utc)
+                local = sent.astimezone(tz)
+                arm = f"{row['platform']}|{local.weekday()}|{local.hour}"
+                meta = {
+                    "measured": True,
+                    "metrics": metrics,
+                    "source": row["source"],
+                    "platform": row["platform"],
+                    "copy_arm": row["copy_arm"] or "",
+                    "art_arm": row["art_arm"] or "",
+                    "timing_arm": row["timing_arm"] or "",
+                    "experiment_arm": row["experiment_arm"] or "",
+                    "style": row["copy_arm"] or "default",
+                    "engagement": engagement,
+                    "reach": reach,
+                }
+                conn.execute(
+                    """INSERT INTO growth_signals
+                       (domain, entity_type, entity_id, metric, value, arm, source, meta_json)
+                       VALUES ('social', 'amplification_post', ?, 'score', ?, ?, ?, ?)""",
+                    (
+                        int(row["amplification_post_id"]), round(score, 4), arm,
+                        str(row["source"] or "")[:80],
+                        __import__("json").dumps(meta, ensure_ascii=False),
+                    ),
+                )
+                inserted += 1
+            conn.commit()
+        return inserted
+
     def _collect_bundle(self, posts: list[Dict[str, Any]]) -> Dict[str, Any]:
         """Fallback to Bundle analytics only when direct platform access is missing."""
         client = self._bundle_client_factory() if self._bundle_client_factory else None
@@ -424,12 +609,14 @@ class SocialEngagementCollector:
             conn.execute(
                 f"""INSERT INTO social_post_engagement
                     (amplification_post_id, episode_id, platform, permalink, platform_post_id,
-                     captured_date, impressions, views, likes, comments, shares, saves,
-                     source, error_code, captured_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     captured_date, impressions, impressions_unique, views, likes, comments,
+                     shares, saves, source, error_code, captured_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(amplification_post_id, captured_date) DO UPDATE SET
                         platform_post_id=excluded.platform_post_id,
-                        impressions=excluded.impressions, views=excluded.views,
+                        impressions=excluded.impressions,
+                        impressions_unique=excluded.impressions_unique,
+                        views=excluded.views,
                         likes=excluded.likes, comments=excluded.comments,
                         shares=excluded.shares, saves=excluded.saves,
                         source=excluded.source, error_code=excluded.error_code,
@@ -442,6 +629,7 @@ class SocialEngagementCollector:
                     platform_post_id[:300],
                     captured_date,
                     metrics.get("impressions"),
+                    metrics.get("impressions_unique"),
                     metrics.get("views"),
                     metrics.get("likes"),
                     metrics.get("comments"),
@@ -453,6 +641,24 @@ class SocialEngagementCollector:
                 ),
             )
             conn.commit()
+
+
+def social_engagement_score(metrics: Dict[str, Optional[int]]) -> float:
+    """Score measured engagement on a comparable 0.2–2.0 scale."""
+    reach_values = [
+        int(metrics[key]) for key in ("impressions", "views")
+        if metrics.get(key) is not None
+    ]
+    reach = max(reach_values) if reach_values else None
+    engagement = (
+        int(metrics.get("likes") or 0) * 3
+        + int(metrics.get("comments") or 0) * 4
+        + int(metrics.get("shares") or 0) * 5
+        + int(metrics.get("saves") or 0) * 4
+    )
+    if reach is not None and reach > 0:
+        return min(2.0, 0.2 + (engagement / reach) * 20.0)
+    return min(2.0, 0.2 + engagement / 25.0)
 
 
 def _chunks(items: list[tuple[Dict[str, Any], str]], size: int) -> list[list[tuple[Dict[str, Any], str]]]:

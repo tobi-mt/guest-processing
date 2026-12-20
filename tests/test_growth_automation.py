@@ -1,0 +1,324 @@
+from contextlib import contextmanager
+from threading import Thread
+import sqlite3
+import time
+
+import requests
+
+from guest_database_manager.content_amplification import ContentAmplification
+from guest_database_manager.podcast_catalog import MetadataHygiene, PodcastCatalogManager
+from guest_database_manager.web_interface import GuestWebService, create_web_server
+
+
+@contextmanager
+def running_server(db_path):
+    server = create_web_server(host="127.0.0.1", port=0, db_path=db_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _episode(service, **overrides):
+    payload = {
+        "guest_name": "Garth Delikan",
+        "guest_email": "garth@example.com",
+        "episode_title": "When Success No Longer Feels Like You: Rebuilding Confidence After Betrayal",
+        "published_title": "When Success No Longer Feels Like You: Rebuilding Confidence After Betrayal (with Garth Delikan)",
+        "category": "Personal Development",
+        "published_description": "A grounded conversation about rebuilding confidence after betrayal.",
+        "release_date": "2026-12-15",
+        "release_status": "released",
+        "production_status": "released",
+        "promotion_status": "released",
+        "show_notes_url": "https://example.com/episodes/garth",
+    }
+    payload.update(overrides)
+    return service.create_episode(payload)
+
+
+def test_owned_funnel_filters_bots_dedupes_clicks_and_records_signup(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(service)
+    browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36"
+    with running_server(temp_db.db_path) as base_url:
+        session = requests.Session()
+        session.headers["User-Agent"] = browser
+        short = session.get(
+            f"{base_url}/l/{episode['id']}/instagram", allow_redirects=False, timeout=10
+        )
+        assert short.status_code == 302
+        assert "/r/amplify?" in short.headers["Location"]
+        assert "landing=1" in short.headers["Location"]
+        click = session.get(base_url + short.headers["Location"], allow_redirects=False, timeout=10)
+        assert click.status_code == 302
+        assert click.headers["Location"].startswith(f"/listen/{episode['id']}?")
+        landing = session.get(base_url + click.headers["Location"], timeout=10)
+        assert landing.status_code == 200
+        assert "When Success No Longer Feels Like You" in landing.text
+        assert "Subscribe by email" in landing.text
+        assert "/api/newsletter/subscribe" in landing.text
+
+        # A repeat click from the same browser is recorded but not counted as unique.
+        repeat = session.get(base_url + short.headers["Location"], allow_redirects=False, timeout=10)
+        assert repeat.status_code == 302
+        signup = session.post(
+            f"{base_url}/api/newsletter/subscribe",
+            data={
+                "email": "listener@example.com", "name": "Alex",
+                "episode_id": episode["id"], "source": "listen-page",
+            },
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert signup.status_code == 302
+        assert "subscribed=1" in signup.headers["Location"]
+        duplicate = session.post(
+            f"{base_url}/api/newsletter/subscribe",
+            json={"email": "listener@example.com", "episode_id": episode["id"]},
+            timeout=10,
+        )
+        assert duplicate.status_code == 201
+        assert duplicate.json()["new"] is False
+        assert duplicate.json()["subscriber_count"] == 1
+
+        follow = session.get(
+            f"{base_url}/go",
+            params={
+                "event": "follow_click", "episode": episode["id"],
+                "platform": "spotify", "target": "spotify_follow",
+            },
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert follow.status_code == 302
+        assert follow.headers["Location"].startswith("https://open.spotify.com/show/")
+        assert "utm_medium=follow" in follow.headers["Location"]
+
+        bot_click = requests.get(
+            f"{base_url}/r/amplify",
+            params={"episode": episode["id"], "platform": "instagram"},
+            headers={"User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)"},
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert bot_click.status_code == 302
+
+    summary = service.funnel.summary()
+    assert summary["events"]["click"]["unique_valid"] == 1
+    assert summary["events"]["click"]["bots"] >= 1
+    assert summary["events"]["click"]["duplicates"] >= 1
+    assert summary["events"]["landing_view"]["unique_valid"] == 1
+    assert summary["events"]["follow_click"]["unique_valid"] == 1
+    assert summary["events"]["email_signup"]["unique_valid"] == 1
+    assert summary["newsletter_subscribers"] == 1
+    assert summary["conversion_rates_pct"]["landing_to_email_signup"] == 100.0
+    performance = service.content_amplification.performance()
+    assert performance["total_clicks"] == 1
+    assert performance["bot_clicks_filtered"] >= 1
+    assert performance["duplicate_clicks_filtered"] >= 1
+
+
+def test_guest_share_kits_are_drafted_and_send_only_when_explicitly_approved(temp_db, monkeypatch):
+    service = GuestWebService(temp_db.db_path)
+    first = _episode(service)
+    second = _episode(service, guest_name="Second Guest", guest_email="second@example.com", episode_title="Second Conversation")
+    created = service.create_guest_share_kits([first["id"], second["id"]], actor="tester")
+    assert created["count"] == 2
+    kits = service.content_amplification.list_guest_share_kits()
+    assert {kit["status"] for kit in kits} == {"draft"}
+    first_kit = next(kit for kit in kits if kit["episode_id"] == first["id"])
+    assert "/listen/" in first_kit["kit"]["listen_url"]
+    assert "Short caption" in first_kit["email_body"]
+    assert first_kit["kit"]["captions"]["instagram"]
+
+    captured = []
+    monkeypatch.setattr(
+        service, "_build_email_manager",
+        lambda: type("Manager", (), {"is_configured": lambda self: True})(),
+    )
+    monkeypatch.setattr(
+        service, "_queue_approved_email",
+        lambda **kwargs: captured.append(kwargs) or 777,
+    )
+    monkeypatch.setattr(service.database, "get_email_outbox_by_id", lambda outbox_id: {"id": outbox_id, "status": "queued"})
+    result = service.send_guest_share_kit(first["id"], actor="tester")
+    assert result["outbox_id"] == 777
+    assert captured and captured[0]["email_type"] == "guest_share_kit"
+    assert captured[0]["sent_to"] == "garth@example.com"
+    statuses = {kit["episode_id"]: kit["status"] for kit in service.content_amplification.list_guest_share_kits()}
+    assert statuses[first["id"]] == "approved"
+    assert statuses[second["id"]] == "draft"
+
+
+def test_bundle_quota_is_reserved_and_quota_errors_do_not_burn_retries(temp_db, monkeypatch):
+    monkeypatch.setenv("MIRROR_TALK_BUNDLE_RESERVED_PLATFORMS", "linkedin")
+    monkeypatch.setenv("MIRROR_TALK_BUNDLE_MONTHLY_LIMIT", "20")
+    amplifier = ContentAmplification(temp_db.db_path)
+    assert amplifier.bundle_platform_allowed("linkedin")[0] is True
+    allowed, reason = amplifier.bundle_platform_allowed("threads")
+    assert allowed is False and "reserved" in reason
+    status = amplifier.record_bundle_exhausted(
+        "Bundle.social rejected the request (HTTP 403): {'message': 'Monthly post limit reached. Limit for this month is 20 posts.'}"
+    )
+    assert status["exhausted"] is True
+    assert status["remaining"] == 0
+    allowed, reason = amplifier.bundle_platform_allowed("linkedin")
+    assert allowed is False and "limit reached" in reason.lower()
+
+    # A quota error is terminal on the first attempt instead of retrying three times.
+    monkeypatch.setenv("MIRROR_TALK_BUNDLE_RESERVED_PLATFORMS", "")
+    monkeypatch.setenv("BUNDLE_SOCIAL_API_KEY", "key")
+    monkeypatch.setenv("BUNDLE_SOCIAL_TEAM_ID", "team")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "true")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "instagram")
+    # Remove the exhausted row so the run reaches the provider and observes the error.
+    with temp_db._connect() as conn:
+        conn.execute("DELETE FROM bundle_quota_usage")
+        conn.commit()
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(service, guest_name="Quota Guest", episode_title="Quota Episode", release_date="2026-12-10")
+    service.content_amplification.queue_auto_publish(
+        [{
+            "episode_id": episode["id"], "score": 95,
+            "drafts": {"instagram": "Quota test caption"},
+            "tracked_links": {"instagram": "https://example.com/quota?utm_source=instagram"},
+        }],
+        allowed_platforms=["instagram"], min_score=85, daily_limit=1,
+    )
+
+    def fake_create_post(self, platform, text, **kwargs):
+        raise __import__("guest_database_manager.bundle_social", fromlist=["BundleSocialError"]).BundleSocialError(
+            "Bundle.social rejected the request (HTTP 403): {'message': 'Monthly post limit reached. Limit for this month is 20 posts.'}"
+        )
+
+    monkeypatch.setattr("guest_database_manager.bundle_social.BundleSocialClient.create_post", fake_create_post)
+    service.start_amplification_publish_worker(interval_seconds=60)
+    try:
+        for _ in range(100):
+            rows = service.content_amplification.publish_status()["recent"]
+            if rows and rows[0]["status"] == "failed":
+                break
+            time.sleep(0.05)
+    finally:
+        service.stop_amplification_publish_worker()
+    row = service.content_amplification.publish_status()["recent"][0]
+    assert row["status"] == "failed"
+    assert row["attempts"] == 1
+    assert row["provider_status"] == "QUOTA"
+    assert service.content_amplification.bundle_quota_status()["exhausted"] is True
+
+
+def test_pack_queue_assigns_copy_art_and_timing_arms(temp_db, monkeypatch):
+    service = GuestWebService(temp_db.db_path)
+    amplifier = service.content_amplification
+    monkeypatch.delenv("MIRROR_TALK_SOCIAL_TIMING_EXPERIMENT_ENABLED", raising=False)
+    first = _episode(service, guest_name="Arm One", episode_title="Arm Episode One")
+    drafts = {platform: f"Draft {platform}" for platform in ("linkedin", "instagram", "facebook", "bluesky")}
+    links = {platform: f"https://example.com/{platform}" for platform in drafts}
+    queued = amplifier.queue_auto_publish(
+        [{"episode_id": first["id"], "score": 95, "drafts": drafts, "tracked_links": links}],
+        allowed_platforms=list(drafts), min_score=85, daily_limit=1,
+    )
+    assert queued["queued"] == 4
+    with temp_db._connect() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [dict(row) for row in conn.execute(
+            "SELECT * FROM amplification_posts WHERE episode_id = ?", (first["id"],)
+        ).fetchall()]
+    assert len(rows) == 4
+    assert len({row["copy_arm"] for row in rows}) == 1
+    assert rows[0]["copy_arm"] in {"editorial", "curiosity"}
+    assert rows[0]["art_arm"] in {"framed", "immersive"}
+    assert rows[0]["timing_arm"] == "immediate"
+    assert all(row["experiment_arm"] for row in rows)
+    assert all(row["scheduled_for"] is None for row in rows)
+    assert len(amplifier.claim_due_posts(limit=4)) == 4
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TIMING_EXPERIMENT_ENABLED", "true")
+    second = _episode(
+        service, guest_name="Arm Two", guest_email="arm2@example.com",
+        episode_title="Arm Episode Two", published_title="Arm Episode Two",
+    )
+    queued_timed = amplifier.queue_auto_publish(
+        [{"episode_id": second["id"], "score": 94, "drafts": drafts, "tracked_links": links}],
+        allowed_platforms=list(drafts), min_score=85, daily_limit=2,
+    )
+    assert queued_timed["queued"] == 4
+    with temp_db._connect() as conn:
+        conn.row_factory = sqlite3.Row
+        timed_rows = [dict(row) for row in conn.execute(
+            "SELECT * FROM amplification_posts WHERE episode_id = ?", (second["id"],)
+        ).fetchall()]
+    assert timed_rows[0]["timing_arm"] in {"evening", "morning"}
+    assert all(row["scheduled_for"] for row in timed_rows)
+
+
+def test_catalog_reconciliation_and_metadata_hygiene_repair_safe_gaps(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(
+        service, guest_name="Garth Delikan", category="",
+        episode_title="When Success No Longer Feels Like You: Rebuilding Confidence After Betrayal",
+        published_title="",
+    )
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE episodes SET published_title='', category='' WHERE id=?", (episode["id"],))
+        conn.executemany(
+            """INSERT INTO rss_feed_items
+               (feed_url, item_key, guid, title, normalized_title, published_at, link,
+                enclosure_url, description, content_hash, first_seen_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+            [
+                (
+                    "https://anchor.fm/s/test/podcast/rss", "key-garth", "guid-garth",
+                    "When Success No Longer Feels Like You: Rebuilding Confidence After Betrayal (with Garth Delikan)",
+                    "when success no longer feels like you rebuilding confidence after betrayal with garth delikan",
+                    "2026-12-15T04:00:00Z", "https://example.com/episodes/garth-rss",
+                    "https://example.com/audio/garth.mp3", "<p>Rebuilding confidence after betrayal.</p>", "hash-garth",
+                ),
+                (
+                    "https://anchor.fm/s/test/podcast/rss", "key-old", "guid-old",
+                    "Beginning of A New Chapter", "beginning of a new chapter",
+                    "2020-06-12T04:00:00Z", "https://example.com/episodes/old-rss",
+                    "https://example.com/audio/old.mp3", "<p>A first conversation about starting again.</p>", "hash-old",
+                ),
+            ],
+        )
+        conn.commit()
+    manager = PodcastCatalogManager(temp_db.db_path)
+    report = manager.report()
+    assert report["rss_items"] == 2
+    assert report["released_episodes"] == 1
+    assert report["matched_existing_pending_link"] == 1
+    assert report["rss_only_missing"] == 1
+
+    applied = manager.reconcile(actor="tester")
+    assert applied["linked_existing"] == 1
+    assert applied["imported_from_rss"] == 1
+    assert applied["error_count"] == 0
+    after = manager.report()
+    assert after["rss_only_missing"] == 0
+    assert after["linked_auto"] == 2
+    with temp_db._connect() as conn:
+        conn.row_factory = sqlite3.Row
+        imported = conn.execute(
+            "SELECT * FROM episodes WHERE guest_name = 'Mirror Talk' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert imported is not None
+    assert imported["published_title"] == "Beginning of A New Chapter"
+    assert imported["release_status"] == "released"
+    assert imported["public_episode_url"] == "https://example.com/episodes/old-rss"
+
+    hygiene = MetadataHygiene(temp_db.db_path)
+    hygiene_report = hygiene.report()
+    assert hygiene_report["missing_category"] >= 1
+    fixed = hygiene.apply_safe_fixes(actor="tester")
+    assert fixed["fixed"] >= 1
+    with temp_db._connect() as conn:
+        row = conn.execute("SELECT category, published_title FROM episodes WHERE id=?", (episode["id"],)).fetchone()
+    assert row[0] == "Personal Development"
+    assert row[1].startswith("When Success No Longer Feels Like You")

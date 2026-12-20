@@ -132,3 +132,26 @@ def test_youtube_stays_covered_by_its_analytics_connector(temp_db):
     youtube = next(item for item in collector.dashboard()["channels"] if item["platform"] == "youtube")
 
     assert youtube["status"] == "covered_by_youtube_analytics"
+
+
+def test_meta_account_snapshots_are_collected_first_party(temp_db, monkeypatch):
+    from guest_database_manager.social_analytics import SocialAnalyticsCollector
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/361357"):
+            return type("R", (), {"ok": True, "status_code": 200, "json": lambda self: {"name": "Mirror Talk Podcast", "followers_count": 2100}})()
+        if url.endswith("/178414"):
+            return type("R", (), {"ok": True, "status_code": 200, "json": lambda self: {"username": "mirrortalk.podcast", "followers_count": 4321, "follows_count": 10, "media_count": 88}})()
+        raise AssertionError(url)
+
+    monkeypatch.setattr("guest_database_manager.social_providers.requests.get", fake_get)
+    collector = SocialAnalyticsCollector(temp_db.db_path)
+    collector.collect_meta("facebook", {"page_id": "361357", "page_token": "t"}, actor="test")
+    collector.collect_meta("instagram", {"ig_user_id": "178414", "page_token": "t"}, actor="test")
+    dashboard = collector.dashboard()
+    channels = {item["platform"]: item for item in dashboard["channels"]}
+    assert channels["facebook"]["status"] == "current"
+    assert channels["facebook"]["source"] == "meta_graph"
+    assert channels["facebook"]["metrics"]["followers"] == 2100
+    assert channels["instagram"]["metrics"]["followers"] == 4321
+    assert channels["instagram"]["metrics"]["posts"] == 88

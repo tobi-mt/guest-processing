@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from typing import Any, Dict, Optional
 from urllib.parse import quote
 
 import requests
+from PIL import Image
+
+from guest_database_manager.social_text import clean_post_text, plain_line
 
 
 class BundleSocialError(RuntimeError):
@@ -95,13 +99,24 @@ class BundleSocialClient:
             connected[platform] = payload if payload.get("id") else None
         return connected
 
-    def _upload_png(self, content: bytes, filename: str) -> str:
+    @staticmethod
+    def _jpeg_bytes(content: bytes, *, quality: int = 92) -> bytes:
+        """Convert a rendered PNG slide to JPEG for networks that only accept JPEG/WebP."""
+        try:
+            image = Image.open(BytesIO(content)).convert("RGB")
+            output = BytesIO()
+            image.save(output, format="JPEG", quality=quality, optimize=True)
+            return output.getvalue()
+        except Exception as exc:
+            raise BundleSocialError("An image could not be prepared for this platform.") from exc
+
+    def _upload_png(self, content: bytes, filename: str, *, content_type: str = "image/png") -> str:
         try:
             response = requests.post(
                 f"{self.base_url}/upload/",
                 headers={"x-api-key": self.api_key, "Accept": "application/json"},
                 data={"teamId": self.team_id},
-                files={"file": (filename, content, "image/png")},
+                files={"file": (filename, content, content_type)},
                 timeout=max(30.0, self.timeout_seconds),
             )
         except requests.RequestException as exc:
@@ -134,9 +149,10 @@ class BundleSocialClient:
         upload_id = str(upload_id or "").strip()
         if not upload_id:
             raise BundleSocialError("A Bundle.social media upload id is required for video.")
-        body = str(text or "").strip()
+        body = clean_post_text(text)
         if not body:
             raise BundleSocialError("A caption is required before publishing.")
+        clean_title = plain_line(title) or "Mirror Talk"
         if normalized == "instagram":
             data: Dict[str, Any] = {
                 "type": "REEL", "text": body[:2200],
@@ -145,7 +161,7 @@ class BundleSocialClient:
         elif normalized == "youtube":
             data = {
                 "type": "SHORT",
-                "text": (title or "Mirror Talk")[:100],
+                "text": clean_title[:100],
                 "description": body[:5000],
                 "uploadIds": [upload_id],
                 "privacy": "PUBLIC",
@@ -163,7 +179,7 @@ class BundleSocialClient:
         ).isoformat().replace("+00:00", "Z")
         payload = {
             "teamId": self.team_id,
-            "title": (title or "Mirror Talk clip")[:120],
+            "title": (clean_title or "Mirror Talk clip")[:120],
             "referenceKey": reference_key[:128],
             "postDate": post_date,
             "status": "SCHEDULED",
@@ -214,6 +230,11 @@ class BundleSocialClient:
         external = post.get("externalData") or {}
         return str((external.get(network) or {}).get("permalink") or "").strip()
 
+    # Bundle.social caps per network; LinkedIn multi-image is unreliable in
+    # its current integration ("Image was not uploaded"), so it receives the
+    # square/landscape cover artwork while the other networks get the carousel.
+    IMAGE_LIMITS = {"linkedin": 1, "x": 4, "bluesky": 4, "tiktok": 35}
+
     def create_post(
         self,
         platform: str,
@@ -222,24 +243,31 @@ class BundleSocialClient:
         reference_key: str,
         title: str,
         image_bytes: Optional[bytes] = None,
+        images: Optional[list[bytes]] = None,
+        alt_texts: Optional[list[str]] = None,
         image_filename: str = "mirror-talk-quote-card.png",
     ) -> Dict[str, Any]:
-        """Publish one approved draft. YouTube requires a video and is not auto-published."""
+        """Publish one approved draft with one image or a multi-image carousel."""
         normalized = platform.strip().lower()
         network = PLATFORM_MAP.get(normalized)
         if not network:
             raise BundleSocialError("Unsupported publishing platform.")
-        if normalized in {"youtube", "tiktok"}:
+        if normalized == "youtube":
             raise BundleSocialError(
-                f"{normalized.title()} auto-publish requires a video upload. Use the {normalized.title()} draft manually until video assets are available."
+                "YouTube auto-publish requires a video upload. Use the YouTube draft manually until video assets are available."
+            )
+        if normalized == "tiktok" and not (images or image_bytes):
+            raise BundleSocialError(
+                "TikTok auto-publish requires an image carousel or video upload. Use the TikTok draft manually until media is available."
             )
         if normalized == "reddit":
             raise BundleSocialError(
                 "Reddit publishing requires a subreddit and flair selection. Use the Reddit draft manually until a subreddit is configured."
             )
-        body = " ".join(str(text or "").split())
+        body = clean_post_text(text)
         if not body:
             raise BundleSocialError("A draft is required before publishing.")
+        clean_title = plain_line(title) or "Mirror Talk amplification"
         if normalized == "x":
             body = _fit_twitter(body, "")
         elif normalized == "threads":
@@ -248,19 +276,65 @@ class BundleSocialClient:
             body = body[:300]
         elif normalized == "linkedin":
             body = body[:3000]
+        elif normalized == "instagram":
+            body = body[:2200]
+        elif normalized == "tiktok":
+            body = body[:4000]
+        media: list[bytes] = []
+        if images:
+            media = [bytes(item) for item in images if item]
+        elif image_bytes:
+            media = [bytes(image_bytes)]
+        max_images = self.IMAGE_LIMITS.get(normalized, 10 if normalized in {"instagram", "facebook", "threads"} else 1)
+        media = media[:max_images]
+        clean_alts = [
+            plain_line(item)[:1000]
+            for item in (alt_texts or [])[: len(media)]
+        ]
+        clean_alts += [""] * (len(media) - len(clean_alts))
         data: Dict[str, Any] = {"text": body}
-        if normalized == "instagram" and not image_bytes:
+        if normalized == "instagram" and not media:
             raise BundleSocialError("Instagram publishing requires an image.")
-        if image_bytes:
-            upload_id = self._upload_png(image_bytes, image_filename)
+        if media:
+            upload_ids: list[str] = []
+            for index, payload in enumerate(media):
+                if normalized == "tiktok":
+                    jpeg = self._jpeg_bytes(payload)
+                    filename = f"mirror-talk-tiktok-{index + 1:02d}.jpg"
+                    upload_ids.append(self._upload_png(jpeg, filename, content_type="image/jpeg"))
+                else:
+                    filename = image_filename if index == 0 else f"mirror-talk-carousel-{index + 1:02d}.png"
+                    upload_ids.append(self._upload_png(payload, filename))
             if normalized == "instagram":
-                data = {"type": "POST", "text": body, "uploadIds": [upload_id]}
+                if len(upload_ids) > 1:
+                    data = {
+                        "type": "POST",
+                        "text": body,
+                        "uploadIds": upload_ids,
+                        "carouselItems": [
+                            {"uploadId": upload_id, **({"altText": alt} if alt else {})}
+                            for upload_id, alt in zip(upload_ids, clean_alts)
+                        ],
+                    }
+                else:
+                    data = {"type": "POST", "text": body, "uploadIds": upload_ids}
+                    if clean_alts and clean_alts[0]:
+                        data["altText"] = clean_alts[0]
+            elif normalized == "tiktok":
+                data = {
+                    "type": "IMAGE",
+                    "text": body,
+                    "title": clean_title[:90],
+                    "privacy": "PUBLIC_TO_EVERYONE",
+                    "uploadIds": upload_ids,
+                    "photoCoverIndex": 0,
+                }
             else:
-                data = {"text": body, "uploadIds": [upload_id]}
+                data = {"text": body, "uploadIds": upload_ids}
         now = datetime.now(timezone.utc)
         payload = {
             "teamId": self.team_id,
-            "title": (title or "Mirror Talk amplification")[:120],
+            "title": clean_title[:120],
             "referenceKey": reference_key[:128],
             "postDate": (now + timedelta(seconds=30)).isoformat().replace("+00:00", "Z"),
             "status": "SCHEDULED",

@@ -248,12 +248,14 @@ class GrowthLoops:
 
     def _run_social_timing(self, loop: Dict[str, Any]) -> Dict[str, Any]:
         """Refresh learned time slots from observed post scores and log changes."""
+        measured = "json_extract(meta_json, '$.measured') = 1"
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                """SELECT arm, COUNT(*) AS samples, AVG(value) AS score
+                f"""SELECT arm, COUNT(*) AS samples, AVG(value) AS score
                    FROM growth_signals
                    WHERE domain='social' AND metric='score' AND arm != ''
+                     AND {measured}
                    GROUP BY arm"""
             ).fetchall()
         min_samples = int(loop["min_samples"] or 3)
@@ -301,14 +303,18 @@ class GrowthLoops:
                 )
                 decisions += 1
         style_summary: Dict[str, float] = {}
+        arm_samples: Dict[str, Dict[str, int]] = {}
+        preferred_arms: Dict[str, str] = {}
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             try:
                 rows = conn.execute(
-                    """SELECT arm, json_extract(meta_json, '$.style') AS style,
+                    f"""SELECT arm, json_extract(meta_json, '$.style') AS style,
                               COUNT(*) AS n, AVG(value) AS score
                        FROM growth_signals
-                       WHERE domain='social' AND metric='score' AND json_extract(meta_json, '$.style') IS NOT NULL
+                       WHERE domain='social' AND metric='score'
+                         AND json_extract(meta_json, '$.style') IS NOT NULL
+                         AND {measured}
                        GROUP BY arm, style HAVING n >= 3"""
                 ).fetchall()
             except sqlite3.Error:
@@ -340,11 +346,86 @@ class GrowthLoops:
                                     evidence={"rule": "at least 20% higher mean score with 3+ samples each"},
                                     confidence=0.5,
                                 )
+                                decisions += 1
+            try:
+                experiment_rows = conn.execute(
+                    f"""SELECT json_extract(meta_json, '$.copy_arm') AS copy_arm,
+                               json_extract(meta_json, '$.art_arm') AS art_arm,
+                               json_extract(meta_json, '$.timing_arm') AS timing_arm,
+                               value
+                        FROM growth_signals
+                        WHERE domain='social' AND metric='score'
+                          AND {measured}
+                          AND created_at >= datetime('now', '-30 days')"""
+                ).fetchall()
+            except sqlite3.Error:
+                experiment_rows = []
+            loop_settings_row = conn.execute(
+                "SELECT settings_json FROM growth_loops WHERE name='social_timing'"
+            ).fetchone()
+            try:
+                loop_settings = json.loads(str(loop_settings_row[0] or "{}")) if loop_settings_row else {}
+            except ValueError:
+                loop_settings = {}
+            existing_preferred = dict(loop_settings.get("preferred_arms") or {})
+            valid_arms = {
+                "copy_arm": {"editorial", "curiosity"},
+                "art_arm": {"framed", "immersive"},
+                "timing_arm": {"evening", "morning"},
+            }
+            grouped: Dict[str, Dict[str, list[float]]] = {name: {} for name in valid_arms}
+            for row in experiment_rows:
+                for name, allowed in valid_arms.items():
+                    value = str(row[name] or "")
+                    if value in allowed:
+                        grouped[name].setdefault(value, []).append(float(row["value"] or 0))
+            arm_minimum = max(3, int(min_samples))
+            for name, groups in grouped.items():
+                arm_samples[name] = {arm: len(values) for arm, values in groups.items()}
+                if len(groups) < 2:
+                    continue
+                means = {arm: sum(values) / len(values) for arm, values in groups.items()}
+                if any(len(values) < arm_minimum for values in groups.values()):
+                    continue
+                best = max(means, key=means.get)
+                worst = min(means, key=means.get)
+                if means[best] < means[worst] * 1.15 or (means[best] - means[worst]) < 0.05:
+                    continue
+                if existing_preferred.get(name) == best:
+                    continue
+                before = existing_preferred.get(name, "")
+                existing_preferred[name] = best
+                preferred_arms[name] = best
+                confidence = min(1.0, min(len(groups[best]), len(groups[worst])) / (arm_minimum * 3))
+                self.log_decision(
+                    loop_name="social_timing",
+                    subject=f"{name} experiment",
+                    action="experiment_arm_preference",
+                    before={"preferred": before},
+                    after={"preferred": best, "means": {k: round(v, 4) for k, v in means.items()}},
+                    evidence={
+                        "rule": "at least 15% higher mean measured score and 0.05 absolute lift",
+                        "samples": {k: len(v) for k, v in groups.items()},
+                        "minimum_samples_per_arm": arm_minimum,
+                    },
+                    confidence=round(confidence, 4),
+                )
+                decisions += 1
+            if preferred_arms:
+                loop_settings["preferred_arms"] = existing_preferred
+                conn.execute(
+                    "UPDATE growth_loops SET settings_json=?, updated_at=CURRENT_TIMESTAMP WHERE name='social_timing'",
+                    (json.dumps(loop_settings, ensure_ascii=False),),
+                )
+                conn.commit()
+            preferred_arms = existing_preferred
         return {
             "status": "ok",
             "slots_updated": updated,
             "decisions": decisions,
             "style_scores": style_summary,
+            "experiment_samples": arm_samples,
+            "preferred_arms": preferred_arms,
         }
 
     # ---------------------------------------------------------- domain runners
@@ -460,7 +541,9 @@ class GrowthLoops:
                 pass
             try:
                 clicks = conn.execute(
-                    "SELECT platform, COUNT(*) AS n FROM amplification_clicks WHERE clicked_at >= ? GROUP BY platform",
+                    """SELECT platform, COUNT(*) AS n FROM amplification_clicks
+                       WHERE clicked_at >= ? AND is_bot = 0 AND is_unique = 1
+                       GROUP BY platform""",
                     (since,),
                 ).fetchall()
                 for row in clicks:
@@ -489,7 +572,8 @@ class GrowthLoops:
             try:
                 rows = conn.execute(
                     """SELECT platform, COUNT(*) AS n FROM amplification_clicks
-                       WHERE clicked_at >= ? GROUP BY platform""",
+                       WHERE clicked_at >= ? AND is_bot = 0 AND is_unique = 1
+                       GROUP BY platform""",
                     (since,),
                 ).fetchall()
                 for row in rows:
@@ -636,6 +720,9 @@ class GrowthLoops:
                     "action": d["action"],
                     "confidence": d["confidence"],
                     "created_at": d["created_at"],
+                    "before": json.loads(d.get("before_json") or "{}"),
+                    "after": json.loads(d.get("after_json") or "{}"),
+                    "evidence": json.loads(d.get("evidence_json") or "{}"),
                 }
                 for d in decisions
             ],

@@ -3,6 +3,19 @@
   const csrf = () => decodeURIComponent((document.cookie.match(/(?:^|;\s*)dashboard_csrf=([^;]+)/) || [])[1] || "");
   const escape = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
   const number = (value) => Number(value || 0).toLocaleString();
+  const plainText = (value) => {
+    let text = String(value ?? '');
+    const decoder = document.createElement('textarea');
+    const decode = (input) => { decoder.innerHTML = input; return decoder.value; };
+    text = decode(text);
+    text = text.replace(/<\s*(script|style)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
+    text = text.replace(/<\s*br\s*\/?\s*>/gi, '\n')
+      .replace(/<\s*li(?:\s[^>]*)?>/gi, '\n• ')
+      .replace(/<\s*\/\s*(p|div|li|ul|ol|h[1-6]|blockquote|section|article|header|footer|tr)\s*>/gi, '\n\n')
+      .replace(/<[^>]*>/g, '');
+    text = decode(text).replace(/<[^>]*>/g, '');
+    return text.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  };
   const labels = {
     instagram: 'Instagram', tiktok: 'TikTok', youtube: 'YouTube Shorts', facebook: 'Facebook',
     threads: 'Threads', linkedin: 'LinkedIn', bluesky: 'Bluesky', x: 'X',
@@ -58,6 +71,16 @@
       label: 'Instagram',
       mark: 'IG',
       oauth: 'facebook',
+    },
+    threads: {
+      label: 'Threads',
+      mark: 'TH',
+      oauth: 'threads',
+    },
+    linkedin: {
+      label: 'LinkedIn',
+      mark: 'LI',
+      oauth: 'linkedin',
     },
     wordpress: {
       label: 'WordPress',
@@ -515,7 +538,7 @@
     captions = {};
     captionOverrides = {};
     const data = await request(`/api/social/clips/${clipId}/captions`);
-    captions = data.drafts || {};
+    captions = Object.fromEntries(Object.entries(data.drafts || {}).map(([key, value]) => [key, plainText(value)]));
     $('#schedule-clip-id').value = clip.id;
     $('#schedule-clip-label').textContent = `${clip.guest_name || clip.initials} · ${clip.topic} · ${Number(clip.duration_seconds).toFixed(1)}s`;
     const platformSelect = $('#caption-platform');
@@ -635,6 +658,38 @@
 
 
 
+const AMPLIFICATION_PLATFORMS = [["linkedin", "LinkedIn"], ["instagram", "Instagram"], ["facebook", "Facebook"], ["threads", "Threads"], ["x", "X"], ["bluesky", "Bluesky"], ["tiktok", "TikTok"], ["youtube", "YouTube"], ["newsletter", "Newsletter"], ["guest_co_promotion", "Guest kit"]];
+const CAROUSEL_PLATFORMS = [["instagram", "Instagram"], ["linkedin", "LinkedIn"], ["facebook", "Facebook"], ["threads", "Threads"], ["tiktok", "TikTok"], ["x", "X"], ["bluesky", "Bluesky"]];
+let amplificationDrafts = {};
+
+async function loadAmpCarousel(container) {
+  if (!container) return;
+  const episodeId = container.dataset.carouselEpisode;
+  const platformSelect = container.querySelector("[data-carousel-platform]");
+  const platform = platformSelect?.value || "instagram";
+  const strip = container.querySelector("[data-carousel-strip]");
+  const status = container.querySelector("[data-carousel-status]");
+  if (!strip || !episodeId) return;
+  const cacheKey = `${episodeId}:${platform}`;
+  if (container.dataset.loadedKey === cacheKey) return;
+  container.dataset.loadedKey = cacheKey;
+  if (status) status.textContent = "Rendering carousel slides…";
+  strip.innerHTML = "";
+  try {
+    const manifest = await request(`/api/amplification/${Number(episodeId)}/carousel?platform=${encodeURIComponent(platform)}`);
+    const slides = manifest.slides || [];
+    strip.innerHTML = slides.map((slide) => `<figure class="amp-slide">
+      <img src="${escape(slide.image_path)}" alt="${escape(slide.alt_text || slide.label)}" loading="lazy" width="240" height="300">
+      <figcaption><strong>${String(Number(slide.index) + 1).padStart(2, "0")}</strong> · ${escape(slide.label)}</figcaption>
+      <a href="${escape(slide.image_path)}" download="mirror-talk-${escape(platform)}-${Number(episodeId)}-${Number(slide.index) + 1}.png">Download PNG</a>
+    </figure>`).join("");
+    if (status) status.textContent = `${slides.length} slides · ${platformSelect?.selectedOptions?.[0]?.textContent || platform}`;
+  } catch (error) {
+    container.dataset.loadedKey = "";
+    if (status) status.textContent = error.message || "Carousel preview unavailable.";
+  }
+}
+
 function renderAmplification(payload) {
   const target = document.getElementById("amplification-opportunities");
   if (!target) return;
@@ -643,38 +698,76 @@ function renderAmplification(payload) {
     target.innerHTML = '<div class="insights-empty"><strong>No opportunities yet</strong><p>Episode-level reach evidence is still being collected.</p></div>';
     return;
   }
-  const draftsById = Object.fromEntries(items.map((item) => [String(item.episode_id), item.drafts || {}]));
-  const platforms = [["linkedin", "LinkedIn"], ["x", "X thread"], ["instagram", "Instagram"], ["facebook", "Facebook"], ["threads", "Threads"], ["bluesky", "Bluesky"], ["newsletter", "Newsletter"], ["youtube", "YouTube"], ["guest_co_promotion", "Guest kit"]];
+  amplificationDrafts = Object.fromEntries(items.map((item) => {
+    const drafts = item.drafts || {};
+    return [String(item.episode_id), Object.fromEntries(Object.entries(drafts).map(([key, value]) => [key, plainText(value)]))];
+  }));
   const publishingReady = Boolean(payload?.publishing_configured ?? payload?.publishing_webhook_configured);
   const best = payload?.best_platform;
   const auto = payload?.autopublish || {};
   const queue = payload?.publish_status || {};
   const queueCounts = queue.counts || {};
+  const packSize = auto.pack_mode ? "daily pack" : "post";
   const autoLabel = auto.enabled
     ? (auto.publishing_configured
-      ? `Auto-publish ON · score ${auto.min_score}+ · ${auto.daily_limit}/day · ${(auto.allowed_platforms || []).join(", ")}`
+      ? `Auto-publish ON · score ${auto.min_score}+ · ${auto.daily_limit} ${packSize}${Number(auto.daily_limit) === 1 ? "" : "s"}/day · ${(auto.allowed_platforms || []).join(", ")}`
       : "Auto-publish ON but waiting for a publishing connector")
     : "Auto-publish OFF";
   const connectorLabel = auto.bundle_social_configured
     ? "Bundle.social connected"
     : (auto.webhook_configured ? "Publishing webhook connected" : "No publishing connector configured");
-  const queueLabel = `Queued ${Number(queueCounts.queued || 0)} · Sent ${Number(queueCounts.sent || 0)} · Failed ${Number(queueCounts.failed || 0)} · ${connectorLabel}`;
+  const today = queue.today || {};
+  const todayLabel = today.campaigns ? ` · Today: ${Number(today.campaigns)} pack${Number(today.campaigns) === 1 ? "" : "s"} (${Number(today.sent || 0)} sent)` : "";
+  const queueLabel = `Queued ${Number(queueCounts.queued || 0)} · Sent ${Number(queueCounts.sent || 0)} · Failed ${Number(queueCounts.failed || 0)}${todayLabel} · ${connectorLabel}`;
   const recentPosts = (queue.recent || []).slice(0, 3).map((item) => {
     const label = `${item.platform}: ${item.provider_status || item.status}`;
     const link = item.provider_permalink
       ? ` <a class="inline-link" href="${escape(item.provider_permalink)}" target="_blank" rel="noopener">view</a>`
       : "";
-    const error = item.last_error ? ` — ${escape(item.last_error)}` : "";
+    const error = item.last_error ? ` — ${escape(plainText(item.last_error))}` : "";
     return `<span>${escape(label)}${link}${error}</span>`;
   }).join(" · ");
   target.innerHTML = `<div class="amplification-status"><span class="status-chip ${auto.enabled ? (auto.publishing_configured ? "success" : "warning") : "neutral"}">${escape(autoLabel)}</span><span class="field-hint">${escape(queueLabel)}</span>${recentPosts ? `<p class="field-hint">${recentPosts}</p>` : ""}</div><div class="amplification-grid">${items.map((item) => {
+    const episodeId = Number(item.episode_id);
+    const drafts = amplificationDrafts[String(item.episode_id)] || {};
     const clicks = Object.entries(item.clicks || {}).map(([platform, count]) => `${platform}: ${count}`).join(" · ");
     const clickLine = item.click_total ? `${item.click_total} tracked click${item.click_total === 1 ? "" : "s"}${clicks ? ` · ${clicks}` : ""}` : "No tracked clicks yet";
-    return `<article class="amplification-card"><header><div><p class="eyebrow">${item.measurement_status === "measured" ? "Measured opportunity" : "Measurement needed"}</p><h3>${escape(item.title)}</h3><p>${escape(item.guest_name || "Guest not linked")}</p></div><span class="amplification-score" aria-label="Opportunity score">${Number(item.score)}</span></header><p class="amplification-action"><strong>${escape(item.action)}</strong></p><p>${escape(item.reason)}</p><p class="field-hint">${escape(item.category || "Uncategorised")} · released ${escape(String(item.release_date || "").slice(0, 10) || "unknown")} · ${Number(item.provider_count || 0)} measured provider${Number(item.provider_count) === 1 ? "" : "s"} · ${escape(clickLine)}</p><div class="amplification-actions">${platforms.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}<a class="ghost-button" href="/api/amplification/${item.episode_id}/quote-card.png?platform=instagram" download>Quote card</a></div>${publishingReady ? `<div class="amplification-publish"><label>Publish to connected channel<select data-publish-platform="${item.episode_id}">${[["linkedin","LinkedIn"],["x","X"],["instagram","Instagram"],["facebook","Facebook"],["threads","Threads"],["bluesky","Bluesky"]].map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label><button type="button" class="secondary-button" data-publish-amplification="${item.episode_id}">Send approved draft</button></div>` : ''}<details class="amplification-preview"><summary>Preview the LinkedIn draft</summary><pre>${escape((item.drafts || {}).linkedin || "")}</pre></details></article>`;
-  }).join("")}</div><p class="field-hint">${escape(best ? `Best tracked channel so far: ${best.platform} (${best.clicks} click${best.clicks === 1 ? "" : "s"}). ` : "")}${escape(payload.guardrails?.requires_human_approval ? "Nothing is posted automatically. Review, edit, and publish through your approved channel." : "")}</p>`;
+    const previewPlatforms = AMPLIFICATION_PLATFORMS.filter(([key]) => drafts[key]);
+    const defaultPreview = previewPlatforms.some(([key]) => key === "instagram") ? "instagram" : (previewPlatforms[0]?.[0] || "linkedin");
+    const coverSrc = `/api/amplification/${episodeId}/carousel/0.png?platform=instagram`;
+    const draftOptions = previewPlatforms.map(([key, label]) => `<option value="${key}" ${key === defaultPreview ? "selected" : ""}>${escape(label)}</option>`).join("");
+    const carouselOptions = CAROUSEL_PLATFORMS.map(([key, label]) => `<option value="${key}">${escape(label)}</option>`).join("");
+    return `<article class="amplification-card"><header><div><p class="eyebrow">${item.measurement_status === "measured" ? "Measured opportunity" : "Measurement needed"}</p><h3>${escape(plainText(item.title))}</h3><p>${escape(plainText(item.guest_name) || "Guest not linked")}</p></div><span class="amplification-score" aria-label="Opportunity score">${Number(item.score)}</span></header><p class="amplification-action"><strong>${escape(plainText(item.action))}</strong></p><p>${escape(plainText(item.reason))}</p><p class="field-hint">${escape(plainText(item.category) || "Uncategorised")} · released ${escape(String(item.release_date || "").slice(0, 10) || "unknown")} · ${Number(item.provider_count || 0)} measured provider${Number(item.provider_count) === 1 ? "" : "s"} · ${escape(clickLine)}</p>
+      <div class="amplification-media">
+        <a class="amp-cover" href="${coverSrc}" target="_blank" rel="noopener" title="Open cover artwork"><img src="${coverSrc}" alt="Artwork cover for ${escape(plainText(item.title))}" loading="lazy" width="180" height="225"></a>
+        <div class="amp-media-side">
+          <p class="amp-media-title">Carousel artwork</p>
+          <p class="field-hint">Multi-slide story for connected channels. LinkedIn publishes the cover artwork; the other networks receive the full carousel.</p>
+          <details class="amp-carousel" data-carousel-episode="${episodeId}">
+            <summary>Preview carousel slides</summary>
+            <label class="amp-inline-field">Format<select data-carousel-platform>${carouselOptions}</select></label>
+            <p class="field-hint" data-carousel-status>Open to render the slides.</p>
+            <div class="amp-carousel-strip" data-carousel-strip></div>
+          </details>
+        </div>
+      </div>
+      <div class="amplification-actions">${AMPLIFICATION_PLATFORMS.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}<a class="ghost-button" href="/api/amplification/${episodeId}/quote-card.png?platform=instagram" download="mirror-talk-${episodeId}-cover.png">Download cover</a></div>${publishingReady ? `<div class="amplification-publish"><label>Publish to connected channel<select data-publish-platform="${episodeId}">${[["linkedin","LinkedIn"],["instagram","Instagram"],["facebook","Facebook"],["threads","Threads"],["tiktok","TikTok"],["bluesky","Bluesky"],["x","X"]].map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label><button type="button" class="secondary-button" data-publish-amplification="${episodeId}">Send approved draft</button><p class="field-hint">Sends the full carousel with its formatted caption.</p></div>` : ""}
+      <details class="amplification-preview"><summary>Preview the plain-text draft</summary><label class="amp-inline-field">Platform<select data-preview-platform="${episodeId}">${draftOptions}</select></label><pre data-draft-preview="${episodeId}">${escape(drafts[defaultPreview] || "")}</pre></details></article>`;
+  }).join("")}</div><p class="field-hint">${escape(best ? `Best tracked channel so far: ${best.platform} (${best.clicks} click${best.clicks === 1 ? "" : "s"}). ` : "")}${escape(payload.guardrails?.requires_human_approval ? "Nothing is posted automatically unless auto-publish is enabled. Review, edit, and publish through your approved channel." : "")}</p>`;
+  target.querySelectorAll(".amp-carousel").forEach((details) => {
+    details.addEventListener("toggle", () => { if (details.open) loadAmpCarousel(details); });
+    details.querySelector("[data-carousel-platform]")?.addEventListener("change", () => loadAmpCarousel(details));
+  });
+  target.querySelectorAll("[data-preview-platform]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const episodeId = select.dataset.previewPlatform;
+      const pre = target.querySelector(`[data-draft-preview="${episodeId}"]`);
+      if (pre) pre.textContent = amplificationDrafts[String(episodeId)]?.[select.value] || "";
+    });
+  });
   target.querySelectorAll("[data-copy-amplification]").forEach((button) => {
     button.addEventListener("click", async () => {
-      const text = draftsById[button.dataset.episode]?.[button.dataset.copyAmplification] || "";
+      const text = amplificationDrafts[String(button.dataset.episode)]?.[button.dataset.copyAmplification] || "";
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
@@ -689,9 +782,9 @@ function renderAmplification(payload) {
     button.addEventListener("click", async () => {
       const episodeId = button.dataset.publishAmplification;
       const platform = button.closest(".amplification-card")?.querySelector("[data-publish-platform]")?.value;
-      const text = draftsById[String(episodeId)]?.[platform] || "";
+      const text = amplificationDrafts[String(episodeId)]?.[platform] || "";
       if (!platform || !text) return;
-      if (!window.confirm(`Send the ${platform} draft to the publishing webhook? This is the approval step.`)) return;
+      if (!window.confirm(`Publish the ${platform} draft with its full carousel? This is the approval step.`)) return;
       button.disabled = true;
       button.textContent = "Sending…";
       try {

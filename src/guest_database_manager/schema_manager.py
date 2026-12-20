@@ -2071,6 +2071,157 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_062_social_copy_cache(conn: sqlite3.Connection) -> None:
+        """Cache AI-refined social carousel copy per episode and source hash."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS episode_social_copy (
+                episode_id INTEGER PRIMARY KEY,
+                source_hash TEXT NOT NULL,
+                copy_json TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
+            )"""
+        )
+
+    @staticmethod
+    def _migration_063_growth_automation(conn: sqlite3.Connection) -> None:
+        """Enable growth experiments, funnel attribution, outreach kits, and quota control."""
+        for table, columns in (
+            (
+                "amplification_posts",
+                (
+                    ("experiment_arm", "TEXT NOT NULL DEFAULT ''"),
+                    ("copy_arm", "TEXT NOT NULL DEFAULT ''"),
+                    ("art_arm", "TEXT NOT NULL DEFAULT ''"),
+                    ("timing_arm", "TEXT NOT NULL DEFAULT ''"),
+                    ("scheduled_for", "TIMESTAMP"),
+                ),
+            ),
+            (
+                "amplification_clicks",
+                (
+                    ("visitor_hash", "TEXT NOT NULL DEFAULT ''"),
+                    ("is_bot", "INTEGER NOT NULL DEFAULT 0"),
+                    ("is_unique", "INTEGER NOT NULL DEFAULT 1"),
+                ),
+            ),
+            ("social_clip_posts", (("provider", "TEXT NOT NULL DEFAULT ''"),)),
+            ("social_post_engagement", (("impressions_unique", "INTEGER"),)),
+        ):
+            for name, declaration in columns:
+                SchemaManager._add_column_if_missing(conn, table, name, declaration)
+
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS funnel_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                episode_id INTEGER,
+                platform TEXT NOT NULL DEFAULT '',
+                campaign TEXT NOT NULL DEFAULT '',
+                target TEXT NOT NULL DEFAULT '',
+                visitor_hash TEXT NOT NULL DEFAULT '',
+                is_bot INTEGER NOT NULL DEFAULT 0,
+                is_unique INTEGER NOT NULL DEFAULT 1,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_funnel_events_type "
+            "ON funnel_events(event_type, created_at, platform)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_funnel_events_episode "
+            "ON funnel_events(episode_id, event_type)"
+        )
+
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL,
+                normalized_email TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'listen-page',
+                status TEXT NOT NULL DEFAULT 'subscribed'
+                    CHECK(status IN ('subscribed', 'unsubscribed')),
+                consent_basis TEXT NOT NULL DEFAULT 'explicit_opt_in',
+                visitor_hash TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS bundle_quota_usage (
+                month TEXT PRIMARY KEY,
+                used INTEGER NOT NULL DEFAULT 0,
+                limit_value INTEGER NOT NULL DEFAULT 20,
+                exhausted_at TIMESTAMP,
+                last_error TEXT NOT NULL DEFAULT '',
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS guest_share_kits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                episode_id INTEGER NOT NULL UNIQUE,
+                guest_name TEXT NOT NULL DEFAULT '',
+                guest_email TEXT NOT NULL DEFAULT '',
+                share_token TEXT NOT NULL UNIQUE,
+                kit_json TEXT NOT NULL DEFAULT '{}',
+                email_subject TEXT NOT NULL DEFAULT '',
+                email_body TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'draft'
+                    CHECK(status IN ('draft', 'approved', 'sent', 'dismissed')),
+                approved_by TEXT NOT NULL DEFAULT '',
+                approved_at TIMESTAMP,
+                sent_at TIMESTAMP,
+                outbox_id INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_guest_share_kits_status "
+            "ON guest_share_kits(status, updated_at DESC)"
+        )
+
+        # Copy experiments need one cache row per episode and arm. Rebuild the
+        # cache table from migration 062 while preserving existing cached copy.
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='episode_social_copy'"
+        ).fetchone()
+        if exists:
+            columns = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(episode_social_copy)").fetchall()
+            }
+            if "variant_key" not in columns:
+                conn.execute("ALTER TABLE episode_social_copy RENAME TO episode_social_copy_v62")
+                conn.execute(
+                    """CREATE TABLE episode_social_copy (
+                        episode_id INTEGER NOT NULL,
+                        variant_key TEXT NOT NULL DEFAULT '',
+                        source_hash TEXT NOT NULL,
+                        copy_json TEXT NOT NULL,
+                        model TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (episode_id, variant_key),
+                        FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
+                    )"""
+                )
+                conn.execute(
+                    """INSERT INTO episode_social_copy
+                       (episode_id, variant_key, source_hash, copy_json, model, created_at)
+                       SELECT episode_id, '', source_hash, copy_json, model, created_at
+                       FROM episode_social_copy_v62"""
+                )
+                conn.execute("DROP TABLE episode_social_copy_v62")
+
+    @staticmethod
     def _migration_061_growth_loops(conn: sqlite3.Connection) -> None:
         """Unified self-learning loops: signal feed, loop state, decisions."""
         conn.execute(
@@ -2423,6 +2574,8 @@ class SchemaManager:
             (59, "social_provider_apps", SchemaManager._migration_059_social_provider_apps),
             (60, "social_handoff_status", SchemaManager._migration_060_social_handoff_status),
             (61, "growth_loops", SchemaManager._migration_061_growth_loops),
+            (62, "social_copy_cache", SchemaManager._migration_062_social_copy_cache),
+            (63, "growth_automation", SchemaManager._migration_063_growth_automation),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

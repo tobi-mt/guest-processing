@@ -143,12 +143,15 @@ def test_amplification_auto_publish_queue_is_idempotent_and_daily_limited(temp_d
         opportunities, allowed_platforms=["linkedin", "x"], min_score=85, daily_limit=2
     )
 
-    assert queued["queued"] == 2
+    assert queued["queued"] == 4
     assert duplicate["queued"] == 0
-    assert amplifier.publish_status()["counts"]["queued"] == 2
+    status_after_queue = amplifier.publish_status()
+    assert status_after_queue["counts"]["queued"] == 4
+    assert status_after_queue["today"]["campaigns"] == 2
+    assert status_after_queue["today"]["queued"] == 4
 
-    claimed = amplifier.claim_due_posts(limit=2)
-    assert len(claimed) == 2
+    claimed = amplifier.claim_due_posts(limit=4)
+    assert len(claimed) == 4
     amplifier.mark_post_sent(int(claimed[0]["id"]))
     amplifier.mark_post_failed(
         int(claimed[1]["id"]), error="webhook unavailable", attempts=1,
@@ -157,6 +160,8 @@ def test_amplification_auto_publish_queue_is_idempotent_and_daily_limited(temp_d
     status = amplifier.publish_status()
     assert status["counts"]["sent"] == 1
     assert status["counts"]["failed"] == 1
+    assert status["counts"]["sending"] == 2
+    assert status["today"]["sent"] == 1
 
 
 def test_amplification_worker_sends_queued_post_to_webhook(temp_db, monkeypatch):
@@ -331,3 +336,356 @@ def test_social_copy_is_platform_native_and_avoids_internal_metrics(temp_db):
         assert "Category median" not in value
     assert len(drafts["x"]) <= 280
     assert len(drafts["bluesky"]) <= 300
+
+
+def test_social_drafts_and_graphics_strip_html_markup(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {
+            "guest_name": "<b>Quote Guest</b>",
+            "episode_title": "<p>A Conversation <em>Worth Sharing</em></p>",
+            "topic": "<p>Healing &amp; purpose</p>",
+            "category": "<b>Healing</b>",
+            "published_description": "<p>A <strong>tender</strong> talk &amp; honest reflection.</p>",
+            "transcript_text": "<p>You are allowed to rest without earning it.</p>",
+            "release_date": "2026-12-01",
+            "release_status": "released",
+            "production_status": "released",
+        }
+    )
+    amplifier = service.content_amplification
+    links = {
+        platform: f"https://example.com/r/amplify?episode={episode['id']}&platform={platform}"
+        for platform in ("linkedin", "instagram", "facebook", "threads", "bluesky", "x", "youtube", "guest")
+    }
+    drafts = amplifier._drafts(
+        {"id": episode["id"], "published_description": "<p>A <strong>tender</strong> talk &amp; honest reflection.</p>"},
+        {
+            "summary": "<p>Quote Guest joins us to explore things that matter.</p>",
+            "social_caption": "<p>New on Mirror Talk: A Conversation Worth Sharing. A grounded episode.</p>",
+            "quote_pull": "<p>You are allowed to <em>rest</em> &amp; breathe.</p>",
+        },
+        title="<p>A Conversation <em>Worth Sharing</em></p>",
+        guest_name="<b>Quote Guest</b>",
+        category="<b>Healing</b>",
+        activity=None,
+        median_activity=0,
+        links=links,
+    )
+    for platform, text in drafts.items():
+        assert "<" not in text, platform
+        assert "&lt;" not in text and "&amp;" not in text, platform
+    assert "A tender talk & honest reflection" in drafts["linkedin"]
+    assert "rest & breathe" in drafts["instagram"]
+    assert "Healing" in drafts["instagram"]
+
+    svg = amplifier.quote_card_svg(episode["id"])
+    assert "<svg" in svg
+    assert "Quote Guest" in svg
+    assert "A Conversation Worth Sharing" in svg
+    assert "&lt;p&gt;" not in svg and "&lt;strong&gt;" not in svg
+
+    copy = amplifier._artwork_copy(amplifier.episode_record(episode["id"]))
+    assert copy["category"] == "Healing"
+    assert copy["guest"] == "Quote Guest"
+    assert "<" not in copy["description"]
+    assert "&" in copy["description"]
+    for slide in amplifier.carousel_manifest(episode["id"], "instagram")["slides"]:
+        assert "<" not in slide["alt_text"]
+
+
+def test_carousel_slides_render_for_every_platform(temp_db):
+    from io import BytesIO
+
+    from PIL import Image
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {
+            "guest_name": "Maya Thompson",
+            "episode_title": "Healing After Burnout",
+            "topic": "Healing after burnout",
+            "category": "Healing",
+            "published_description": "A tender conversation about rebuilding energy and purpose.",
+            "release_date": "2026-12-10",
+            "release_status": "released",
+            "production_status": "released",
+        }
+    )
+    amplifier = service.content_amplification
+    manifest = amplifier.carousel_manifest(episode["id"], "instagram")
+    assert manifest["slide_count"] == 5
+    assert [slide["kind"] for slide in manifest["slides"]] == ["cover", "point", "point", "point", "cta"]
+    assert [slide["label"] for slide in manifest["slides"]] == ["Cover", "Key idea 1", "Key idea 2", "Key idea 3", "Like, save & subscribe"]
+    assert manifest["slides"][0]["image_path"] == f"/api/amplification/{episode['id']}/carousel/0.png?platform=instagram"
+    assert manifest["slides"][-1]["kind"] == "cta"
+    assert "Like, save, share and subscribe" in manifest["slides"][-1]["alt_text"]
+
+    instagram = amplifier.carousel_pngs(episode["id"], "instagram")
+    assert len(instagram) == 5
+    for index, slide in enumerate(instagram):
+        image = Image.open(BytesIO(slide["png"]))
+        assert image.size == (1080, 1350)
+        assert len(slide["png"]) > 30_000
+        assert slide["index"] == index
+        assert slide["total"] == 5
+    x_slides = amplifier.carousel_pngs(episode["id"], "x")
+    assert len(x_slides) == 4
+    assert [slide["kind"] for slide in x_slides] == ["cover", "point", "point", "cta"]
+    assert Image.open(BytesIO(x_slides[0]["png"])).size == (1200, 675)
+    linkedin_media = amplifier.publish_slides(episode["id"], "linkedin")
+    assert len(linkedin_media) == 1
+    assert linkedin_media[0]["total"] == 1
+    assert Image.open(BytesIO(linkedin_media[0]["png"])).size == (1200, 627)
+    instagram_media = amplifier.publish_slides(episode["id"], "instagram")
+    assert len(instagram_media) == 5
+    for platform in ("linkedin", "facebook", "threads", "bluesky"):
+        slides = amplifier.carousel_pngs(episode["id"], platform)
+        assert len(slides) == amplifier.carousel_manifest(episode["id"], platform)["slide_count"]
+        assert len(slides[0]["png"]) > 30_000
+
+
+def test_amplification_worker_posts_carousel_to_bundle_social(temp_db, monkeypatch):
+    import time
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({"guest_name": "Carousel Guest", "episode_title": "Carousel Episode"})
+    service.content_amplification.queue_auto_publish(
+        [{
+            "episode_id": episode["id"], "score": 90,
+            "drafts": {"instagram": "<p>Clean <strong>caption</strong></p><p>Second line</p>"},
+            "tracked_links": {"instagram": "https://example.com/carousel?utm_source=instagram"},
+        }],
+        allowed_platforms=["instagram"], min_score=85, daily_limit=1,
+    )
+    calls = []
+
+    def fake_create_post(self, platform, text, **kwargs):
+        calls.append({"platform": platform, "text": text, **kwargs})
+        return {"status": "scheduled", "post": {"id": "bundle-post-1", "status": "SCHEDULED"}}
+
+    def fake_get_post(self, reference_key):
+        return {"id": "bundle-post-1", "status": "POSTED"}
+
+    monkeypatch.setattr("guest_database_manager.bundle_social.BundleSocialClient.create_post", fake_create_post)
+    monkeypatch.setattr("guest_database_manager.bundle_social.BundleSocialClient.get_post", fake_get_post)
+    monkeypatch.setenv("BUNDLE_SOCIAL_API_KEY", "bundle-key")
+    monkeypatch.setenv("BUNDLE_SOCIAL_TEAM_ID", "team-1")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "true")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "instagram")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "1")
+
+    service.start_amplification_publish_worker(interval_seconds=60)
+    for _ in range(100):
+        if calls and service.content_amplification.publish_status()["counts"].get("sent"):
+            break
+        time.sleep(0.05)
+    service.stop_amplification_publish_worker()
+
+    assert calls, "worker did not publish through Bundle.social"
+    sent = calls[0]
+    assert sent["platform"] == "instagram"
+    assert sent["text"] == "Clean caption\n\nSecond line"
+    assert len(sent["images"]) == 5
+    assert all(isinstance(item, (bytes, bytearray)) and len(item) > 30_000 for item in sent["images"])
+    assert service.content_amplification.publish_status()["counts"]["sent"] == 1
+
+
+def test_daily_pack_completes_started_episode_and_supports_cooldown(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({"guest_name": "Pack Guest", "episode_title": "Pack Episode"})
+    other = service.create_episode({"guest_name": "Old Guest", "episode_title": "Old Episode"})
+    amplifier = service.content_amplification
+    drafts = {p: f"Draft for {p}" for p in ("linkedin", "instagram", "facebook", "threads", "bluesky")}
+    links = {p: f"https://example.com/{p}" for p in drafts}
+
+    # Simulate an earlier run today that only reached LinkedIn (legacy partial pack).
+    with temp_db._connect() as conn:
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, tracked_link, idempotency_key, status)
+               VALUES (?, 'linkedin', ?, 'Old draft', '', ?, 'sent')""",
+            (episode["id"], f"amplify_episode_{episode['id']}", f"amplify:{episode['id']}:linkedin:amplify_episode_{episode['id']}"),
+        )
+        # An older, fully covered episode gets a fresh cycle after cooldown.
+        for platform in drafts:
+            conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, tracked_link, idempotency_key, status, created_at)
+                   VALUES (?, ?, ?, 'Old cycle', '', ?, 'sent', datetime('now', '-45 days'))""",
+                (other["id"], platform, f"amplify_episode_{other['id']}", f"amplify:{other['id']}:{platform}:amplify_episode_{other['id']}"),
+            )
+        conn.commit()
+
+    opportunities = [
+        {"episode_id": episode["id"], "score": 92, "drafts": drafts, "tracked_links": links},
+        {"episode_id": other["id"], "score": 88, "drafts": drafts, "tracked_links": links},
+    ]
+    result = amplifier.queue_auto_publish(
+        opportunities, allowed_platforms=list(drafts), min_score=85, daily_limit=1,
+        pack_mode=True, cooldown_days=30,
+    )
+
+    # The started-today episode is completed across all remaining platforms
+    # without spending the single daily pack slot; the older episode waits.
+    assert result["queued"] == 4
+    with temp_db._connect() as conn:
+        rows = conn.execute(
+            "SELECT platform FROM amplification_posts WHERE episode_id=? AND status='queued' ORDER BY platform",
+            (episode["id"],),
+        ).fetchall()
+    assert [row[0] for row in rows] == ["bluesky", "facebook", "instagram", "threads"]
+
+    # A day with no started pack picks up the cooled-down episode with cycle keys.
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE amplification_posts SET created_at = datetime('now', '-1 day') WHERE episode_id = ?", (episode["id"],))
+        conn.commit()
+    next_day = amplifier.queue_auto_publish(
+        opportunities[1:], allowed_platforms=list(drafts), min_score=85, daily_limit=1,
+        pack_mode=True, cooldown_days=30,
+    )
+    assert next_day["queued"] == 5
+    with temp_db._connect() as conn:
+        cycle_keys = conn.execute(
+            "SELECT idempotency_key FROM amplification_posts WHERE episode_id=? AND idempotency_key LIKE '%:cycle:%'",
+            (other["id"],),
+        ).fetchall()
+    assert len(cycle_keys) == 5
+
+
+def test_carousel_copy_is_distinct_per_slide_and_ends_with_like_save_subscribe_cta(temp_db):
+    from io import BytesIO
+
+    from PIL import Image
+
+    service = GuestWebService(temp_db.db_path)
+    description = (
+        "<p>Garth Delikan, known as <em>The Lifestyle Guy</em>, once built businesses employing 71 people "
+        "and generating £7.1 million in annual turnover. But professional betrayal, business upheaval, "
+        "divorce, anxiety and depression eventually left him questioning the identity and success he had "
+        "worked so hard to build.</p><p><br></p><p>In this conversation, Garth reflects on the family support "
+        "that helped him through a devastating season and the small morning routine that gave him a place to "
+        "begin again. He shares how fitness, coaching, NLP, faith and curiosity helped him find a new "
+        "direction—and why material success can enhance happiness but cannot create inner contentment or "
+        "replace purpose.</p><p><br></p><p><strong>In this episode:</strong></p>"
+        "<ul><li>How early ambition shaped Garth’s identity</li></ul><p>Connect with Garth at example.com</p>"
+    )
+    episode = service.create_episode(
+        {
+            "guest_name": "Garth Delikan",
+            "episode_title": "Soulful Conversation with Garth Delikan",
+            "category": "",
+            "release_date": "2026-12-15",
+            "release_status": "released",
+            "production_status": "released",
+        }
+    )
+    with temp_db._connect() as conn:
+        conn.execute(
+            "UPDATE episodes SET published_title = ?, published_description = ? WHERE id = ?",
+            (
+                "When Success No Longer Feels Like You: Rebuilding Confidence After Betrayal (with Garth Delikan)",
+                description,
+                episode["id"],
+            ),
+        )
+        conn.commit()
+    amplifier = service.content_amplification
+    copy = amplifier._artwork_copy(amplifier.episode_record(episode["id"]))
+    assert copy["title"] == "When Success No Longer Feels Like You: Rebuilding Confidence After Betrayal"
+    assert copy["cover_hook"] == "When Success No Longer Feels Like You"
+    assert copy["cover_subtitle"] == "Rebuilding Confidence After Betrayal"
+    assert copy["guest"] == "Garth Delikan"
+    points = list(copy["key_points"])
+    assert len(points) == 3
+    assert len({point.casefold() for point in points}) == 3
+    assert all(point.endswith(".") for point in points)
+    assert all("joins us" not in point.casefold() for point in points)
+    assert all("(with" not in point.casefold() for point in points)
+    assert all("example.com" not in point for point in points)
+    assert all("Connect with" not in point for point in points)
+    assert "measured success by who you are becoming" in copy["reflection_question"]
+    assert copy["quote"].casefold() not in copy["story_text"].casefold()
+
+    slides = amplifier.carousel_pngs(episode["id"], "instagram")
+    assert slides[-1]["kind"] == "cta"
+    assert slides[-1]["label"] == "Like, save & subscribe"
+    assert Image.open(BytesIO(slides[-1]["png"])).size == (1080, 1350)
+    assert len(slides[-1]["png"]) > 30_000
+    alts = amplifier.carousel_manifest(episode["id"], "instagram")["slides"]
+    assert points[0] in alts[1]["alt_text"]
+    assert "Like, save, share and subscribe" in alts[-1]["alt_text"]
+
+
+def test_cta_slide_draws_the_brand_logo_only_once(temp_db, monkeypatch):
+    import guest_database_manager.social_artwork as artwork
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {
+            "guest_name": "Logo Check Guest",
+            "episode_title": "Logo Check Episode",
+            "category": "Healing",
+            "published_description": "A calm conversation about rest, boundaries and beginning again.",
+            "release_date": "2026-12-10",
+            "release_status": "released",
+            "production_status": "released",
+        }
+    )
+    amplifier = service.content_amplification
+    copy = amplifier._artwork_copy(amplifier.episode_record(episode["id"]))
+    calls = []
+    original = artwork._draw_logo
+
+    def spy(canvas, poster, x, y, size):
+        calls.append((x, y, size))
+        return original(canvas, poster, x, y, size)
+
+    monkeypatch.setattr(artwork, "_draw_logo", spy)
+    artwork._cached_png.cache_clear()
+    png = artwork._render_png(copy, "instagram", "cta", 4, 5)
+    artwork._cached_png.cache_clear()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(calls) == 1
+
+
+def test_episode_artwork_drives_cover_and_ambient_slides(temp_db, monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    import guest_database_manager.social_artwork as artwork
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {
+            "guest_name": "Artwork Guest",
+            "episode_title": "An Episode With Real Artwork",
+            "category": "Personal Development",
+            "published_description": "A grounded conversation about rebuilding confidence after a difficult season.",
+            "release_date": "2026-12-10",
+            "release_status": "released",
+            "production_status": "released",
+        }
+    )
+    art_url = "https://d111111abcdef8.cloudfront.net/episode-art.jpg"
+    with temp_db._connect() as conn:
+        conn.execute("UPDATE episodes SET rss_artwork_url = ? WHERE id = ?", (art_url, episode["id"]))
+        conn.commit()
+    fake = Image.new("RGB", (1200, 1200), (30, 42, 70))
+    draw = ImageDraw.Draw(fake)
+    draw.ellipse((420, 160, 1020, 760), fill=(225, 165, 130))
+    draw.rectangle((0, 760, 1200, 1200), fill=(18, 25, 44))
+    monkeypatch.setattr(artwork, "_load_artwork", lambda url: fake if url == art_url else None)
+    artwork._cached_png.cache_clear()
+    amplifier = service.content_amplification
+    copy = amplifier._artwork_copy(amplifier.episode_record(episode["id"]))
+    assert copy["artwork_url"] == art_url
+    slides = amplifier.carousel_pngs(episode["id"], "instagram")
+    artwork._cached_png.cache_clear()
+    assert len(slides) == 5
+    for slide in slides:
+        assert Image.open(BytesIO(slide["png"])).size == (1080, 1350)
+        assert len(slide["png"]) > 30_000
+    assert artwork.select_theme("", "betrayal confidence success identity") == "mountain_dawn"
+    assert artwork.select_theme("Health", "circadian sleep energy") == "botanical_gold"

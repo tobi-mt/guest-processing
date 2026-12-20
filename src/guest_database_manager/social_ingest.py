@@ -647,7 +647,7 @@ class SocialIngest:
     def best_hour(self, conn: sqlite3.Connection, platform: str, day: date) -> int:
         learned = conn.execute(
             """SELECT hour, learned, samples FROM social_time_slots
-               WHERE platform=? AND weekday=? AND samples >= 3
+               WHERE platform=? AND weekday=? AND samples >= 3 AND learned > 0.2
                ORDER BY learned DESC LIMIT 1""",
             (platform, day.weekday()),
         ).fetchone()

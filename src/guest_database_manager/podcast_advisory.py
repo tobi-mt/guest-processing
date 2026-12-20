@@ -107,6 +107,55 @@ class PodcastAdvisory:
             {"severity": item.get("severity", "neutral"), "title": item.get("title"), "detail": item.get("detail")}
             for item in (insights.get("attention_items") or [])
         ]
+        hypotheses: list[dict[str, Any]] = []
+        if categories:
+            leader = categories[0]
+            hypotheses.append({
+                "id": "topic-benchmark-test",
+                "hypothesis": (
+                    f"Test a matched set of {leader['name']} conversations against the current mix; "
+                    "the benchmark is a hypothesis for a controlled trial, not an automatic editorial rule."
+                ),
+                "evidence": {
+                    "category": leader["name"], "episodes": leader["episodes"],
+                    "median_activity": leader["median_activity"], "confidence": leader["evidence"],
+                },
+                "primary_metric": "downloads_7d",
+                "test_design": "Two-week matched test; compare 28-day downloads and retention against a similar-topic control.",
+                "guardrail": "Do not treat historical correlation as causation; keep guest fit and editorial judgement first.",
+            })
+        if len(durations) >= 2:
+            best_duration = durations[0]
+            hypotheses.append({
+                "id": "format-duration-test",
+                "hypothesis": (
+                    f"Test {best_duration['name']} episodes against the current duration mix; "
+                    f"median measured activity is {best_duration['median_activity']:,.0f} across {best_duration['episodes']} episodes."
+                ),
+                "evidence": {
+                    "duration_band": best_duration["name"], "episodes": best_duration["episodes"],
+                    "median_activity": best_duration["median_activity"], "confidence": best_duration["evidence"],
+                },
+                "primary_metric": "downloads_7d",
+                "test_design": "Randomise comparable guests across two duration bands for two weeks and compare 7/28-day activity.",
+                "guardrail": "Never cut substance just to fit a band; test format without changing editorial value.",
+            })
+        if guests:
+            leader_guest = guests[0]
+            hypotheses.append({
+                "id": "guest-benchmark-test",
+                "hypothesis": (
+                    f"Explore a return conversation with {leader_guest['name']} or a similar audience fit; "
+                    f"prior episodes had median activity {leader_guest['median_activity']:,.0f}."
+                ),
+                "evidence": {
+                    "guest": leader_guest["name"], "episodes": leader_guest["episodes"],
+                    "median_activity": leader_guest["median_activity"], "confidence": leader_guest["evidence"],
+                },
+                "primary_metric": "guest_shares",
+                "test_design": "Compare one return conversation against a matched new-guest episode using shares and 28-day downloads.",
+                "guardrail": "Small samples are directional; do not treat one strong guest as a guaranteed repeat winner.",
+            })
         return {
             "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "mode": "advisory",
@@ -120,6 +169,7 @@ class PodcastAdvisory:
             "release_planning": {
                 "category_benchmarks": categories[:8], "duration_benchmarks": durations,
                 "guidance": self._guidance(categories, "category"),
+                "hypotheses": hypotheses,
             },
             "guest_selection": {
                 "guest_benchmarks": guests[:8],
@@ -143,6 +193,7 @@ class PodcastAdvisory:
             },
             "forecasting": forecasts,
             "exception_management": {"items": exceptions},
+            "experiment_hypotheses": hypotheses,
         }
 
     @staticmethod
