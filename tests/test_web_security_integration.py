@@ -97,6 +97,21 @@ def test_login_issues_signed_session_and_security_headers(monkeypatch, temp_db):
         assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
 
 
+def test_listen_page_sends_a_single_content_security_policy_header(monkeypatch, temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {"guest_name": "Jordan", "guest_email": "jordan@example.com", "episode_title": "Purpose",
+         "release_status": "released", "release_date": "2026-01-01"}
+    )
+    with running_server(temp_db.db_path) as base_url:
+        response = requests.get(f"{base_url}/listen/{episode['id']}", timeout=5)
+
+    assert response.status_code == 200
+    policies = response.raw.headers.getlist("Content-Security-Policy")
+    assert len(policies) == 1
+    assert "default-src 'none'" in policies[0]
+
+
 def test_backup_failure_does_not_expose_internal_exception(monkeypatch, temp_db):
     configure_auth(monkeypatch)
     secret_detail = "database path /private/production.db"

@@ -561,3 +561,28 @@ def test_html_email_renderer_keeps_unknown_link_text_visible():
     rendered = manager._build_html_body("Reference: https://example.test/reference")
 
     assert ">https://example.test/reference</a>" in rendered
+
+
+def test_idle_outbox_poll_does_not_create_automation_run_by_default_for_worker(monkeypatch, temp_db):
+    service = GuestWebService(temp_db.db_path)
+
+    class ConfiguredEmailManager:
+        last_error = ""
+        resend_api_key = "test"
+
+        def is_configured(self):
+            return True
+
+        def send_email(self, *args, **kwargs):
+            raise AssertionError("no email should be sent")
+
+    monkeypatch.setattr("guest_database_manager.web_interface.EmailManager", ConfiguredEmailManager)
+    with temp_db._connect() as conn:
+        before = conn.execute("SELECT COUNT(*) FROM automation_runs").fetchone()[0]
+
+    result = service.process_pending_email_outbox(worker_id="idle-worker", record_idle=False)
+
+    assert result["checked"] == 0
+    with temp_db._connect() as conn:
+        after = conn.execute("SELECT COUNT(*) FROM automation_runs").fetchone()[0]
+    assert after == before

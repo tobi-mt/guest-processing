@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 from pathlib import Path
 from typing import Any
@@ -263,3 +265,212 @@ def build_sqlite_scale_report(db_path: str | Path) -> dict[str, Any]:
         "postgres_rehearsal_authorized": False,
         "note": "Authorize a PostgreSQL rehearsal only after the full operational gate in SCALE_AND_POSTGRES.md is met.",
     }
+
+def compact_rss_metadata_sync_audit(
+    db_path: str | Path, *, apply: bool = False, batch_size: int = 200
+) -> dict[str, Any]:
+    """Trim routine RSS metadata sync audit rows to changed fields only.
+
+    Routine feed reconciliation used to store full before/after episode copies on
+    every run. The event metadata stays intact while repetitive snapshot payloads
+    are reduced to the fields that actually changed. Other audit event types are
+    never touched.
+    """
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    size = max(1, int(batch_size))
+    stats: dict[str, Any] = {
+        "status": "ok",
+        "applied": bool(apply),
+        "scanned": 0,
+        "compactable": 0,
+        "already_compact": 0,
+        "skipped_invalid": 0,
+        "bytes_before": 0,
+        "bytes_after": 0,
+        "saved_bytes": 0,
+    }
+    with connect_database(path) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.execute(
+            "SELECT id, before_json, after_json FROM audit_events "
+            "WHERE event_type = 'rss_metadata_synced' ORDER BY id"
+        )
+        while True:
+            rows = cursor.fetchmany(size)
+            if not rows:
+                break
+            for row in rows:
+                stats["scanned"] += 1
+                original_before = str(row["before_json"] or "")
+                original_after = str(row["after_json"] or "")
+                stats["bytes_before"] += len(original_before.encode("utf-8"))
+                stats["bytes_before"] += len(original_after.encode("utf-8"))
+                try:
+                    before = json.loads(original_before) if original_before else {}
+                    after = json.loads(original_after) if original_after else {}
+                except (TypeError, ValueError):
+                    before, after = None, None
+                if not isinstance(before, dict) or not isinstance(after, dict):
+                    stats["skipped_invalid"] += 1
+                    stats["bytes_after"] += len(original_before.encode("utf-8"))
+                    stats["bytes_after"] += len(original_after.encode("utf-8"))
+                    continue
+                changed = sorted(
+                    key for key in set(before) | set(after)
+                    if before.get(key) != after.get(key)
+                )
+                compact_before = json.dumps(
+                    {key: before.get(key) for key in changed},
+                    ensure_ascii=False, default=str, sort_keys=True,
+                )
+                compact_after = json.dumps(
+                    {key: after.get(key) for key in changed},
+                    ensure_ascii=False, default=str, sort_keys=True,
+                )
+                original_size = len(original_before.encode("utf-8")) + len(original_after.encode("utf-8"))
+                compact_size = len(compact_before.encode("utf-8")) + len(compact_after.encode("utf-8"))
+                if compact_size >= original_size:
+                    stats["already_compact"] += 1
+                    stats["bytes_after"] += original_size
+                    continue
+                stats["compactable"] += 1
+                stats["bytes_after"] += compact_size
+                stats["saved_bytes"] += original_size - compact_size
+                if apply:
+                    conn.execute(
+                        "UPDATE audit_events SET before_json = ?, after_json = ? WHERE id = ?",
+                        (compact_before, compact_after, int(row["id"])),
+                    )
+            if apply:
+                conn.commit()
+    return stats
+
+
+def prune_automation_runs(
+    db_path: str | Path,
+    *,
+    retention_days: int = 7,
+    stale_hours: int = 24,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Recover stale running jobs and prune noisy completed email-outbox runs.
+
+    Only high-frequency ``email_outbox`` history is pruned. Other automation types
+    are retained. Runs left in ``running`` past the stale threshold are marked
+    failed so they no longer look active.
+    """
+    if retention_days < 1:
+        raise ValueError("retention_days must be at least 1")
+    if stale_hours < 1:
+        raise ValueError("stale_hours must be at least 1")
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    stale_cutoff = (now - timedelta(hours=int(stale_hours))).strftime("%Y-%m-%d %H:%M:%S")
+    retention_cutoff = (now - timedelta(days=int(retention_days))).strftime("%Y-%m-%d %H:%M:%S")
+    prunable_statuses = ("completed", "completed_with_failures", "skipped", "failed")
+    placeholders = ",".join("?" for _ in prunable_statuses)
+    detail = json.dumps(
+        {
+            "reason": "Stale running automation recovered during maintenance.",
+            "recovered_at": now.isoformat().replace("+00:00", "Z"),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    with connect_database(path) as conn:
+        before = {
+            str(row[0]): int(row[1])
+            for row in conn.execute(
+                "SELECT status, COUNT(*) FROM automation_runs GROUP BY status"
+            ).fetchall()
+        }
+        stale_running = int(conn.execute(
+            "SELECT COUNT(*) FROM automation_runs "
+            "WHERE status = 'running' AND started_at < ?",
+            (stale_cutoff,),
+        ).fetchone()[0])
+        prunable = int(conn.execute(
+            f"""SELECT COUNT(*) FROM automation_runs
+                WHERE automation_type = 'email_outbox'
+                  AND status IN ({placeholders})
+                  AND started_at < ?""",
+            (*prunable_statuses, retention_cutoff),
+        ).fetchone()[0])
+        recovered = 0
+        deleted = 0
+        if apply:
+            cursor = conn.execute(
+                "UPDATE automation_runs SET status = 'failed', finished_at = CURRENT_TIMESTAMP, "
+                "details_json = COALESCE(details_json, ?) "
+                "WHERE status = 'running' AND started_at < ?",
+                (detail, stale_cutoff),
+            )
+            recovered = max(0, int(cursor.rowcount or 0))
+            cursor = conn.execute(
+                f"""DELETE FROM automation_runs
+                    WHERE automation_type = 'email_outbox'
+                      AND status IN ({placeholders})
+                      AND started_at < ?""",
+                (*prunable_statuses, retention_cutoff),
+            )
+            deleted = max(0, int(cursor.rowcount or 0))
+            conn.commit()
+        after = {
+            str(row[0]): int(row[1])
+            for row in conn.execute(
+                "SELECT status, COUNT(*) FROM automation_runs GROUP BY status"
+            ).fetchall()
+        }
+    return {
+        "status": "ok",
+        "applied": bool(apply),
+        "retention_days": int(retention_days),
+        "stale_hours": int(stale_hours),
+        "stale_running_found": stale_running,
+        "stale_running_recovered": recovered,
+        "prunable_rows": prunable,
+        "deleted_rows": deleted,
+        "before_counts": before,
+        "after_counts": after,
+    }
+
+
+def vacuum_database(db_path: str | Path, *, timeout_seconds: float = 120.0) -> dict[str, Any]:
+    """Rebuild the SQLite file in place to reclaim freed pages."""
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    before = path.stat().st_size
+    conn = sqlite3.connect(str(path), timeout=float(timeout_seconds), isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {int(float(timeout_seconds) * 1000)}")
+        conn.execute("VACUUM")
+        integrity = [row[0] for row in conn.execute("PRAGMA quick_check").fetchall()]
+    finally:
+        conn.close()
+    after = path.stat().st_size
+    return {
+        "status": "ok" if integrity == ["ok"] else "failed",
+        "bytes_before": before,
+        "bytes_after": after,
+        "saved_bytes": max(0, before - after),
+        "quick_check": integrity,
+    }
+
+
+def enable_wal_mode(db_path: str | Path, *, timeout_seconds: float = 60.0) -> dict[str, Any]:
+    """Switch the database journal to WAL for concurrent readers and writers."""
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    conn = sqlite3.connect(str(path), timeout=float(timeout_seconds), isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {int(float(timeout_seconds) * 1000)}")
+        mode = str(conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
+    finally:
+        conn.close()
+    return {"status": "ok" if mode == "wal" else "failed", "journal_mode": mode}

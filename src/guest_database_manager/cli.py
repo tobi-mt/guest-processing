@@ -20,7 +20,11 @@ from guest_database_manager.database import GuestDatabase
 from guest_database_manager.maintenance import (
     build_integrity_report,
     build_sqlite_scale_report,
+    compact_rss_metadata_sync_audit,
+    enable_wal_mode,
+    prune_automation_runs,
     prune_pre_deploy_backups,
+    vacuum_database,
     verify_backup_restore,
 )
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
@@ -141,6 +145,31 @@ def create_parser() -> argparse.ArgumentParser:
         help="Backup directory (default: <database directory>/backups)",
     )
     prune_parser.add_argument("--keep", type=int, default=3, help="Number of newest pre-deploy backups to keep")
+    maintenance_parser = subparsers.add_parser(
+        "maintenance",
+        help="Compact repeated RSS sync audit snapshots, prune noisy automation history, and optionally reclaim space",
+    )
+    maintenance_parser.add_argument("--db", type=Path, default=Path(DEFAULT_DB_PATH))
+    maintenance_parser.add_argument(
+        "--apply", action="store_true",
+        help="Write changes. Without this flag the command reports what would change only.",
+    )
+    maintenance_parser.add_argument(
+        "--retention-days", type=int, default=7,
+        help="Days of completed email-outbox automation history to keep (default: 7).",
+    )
+    maintenance_parser.add_argument(
+        "--stale-hours", type=int, default=24,
+        help="Mark running automation records older than this as failed (default: 24).",
+    )
+    maintenance_parser.add_argument(
+        "--vacuum", action="store_true",
+        help="Rebuild the SQLite file after applying changes to reclaim freed pages.",
+    )
+    maintenance_parser.add_argument(
+        "--wal", action="store_true",
+        help="Switch the database journal to WAL after applying changes.",
+    )
     podcast_release_parser = subparsers.add_parser(
         "podcast-release-readiness",
         help="Fail unless Podcast Reach distribution and analytics are release-ready",
@@ -331,6 +360,34 @@ def run_backup_pruning(backups_dir: Path, keep: int) -> None:
         raise SystemExit(2)
 
 
+def run_database_maintenance(
+    db_path: Path,
+    *,
+    apply: bool = False,
+    retention_days: int = 7,
+    stale_hours: int = 24,
+    vacuum: bool = False,
+    wal: bool = False,
+) -> None:
+    result = {
+        "apply": bool(apply),
+        "rss_sync_audit": compact_rss_metadata_sync_audit(db_path, apply=apply),
+        "automation_runs": prune_automation_runs(
+            db_path, retention_days=retention_days, stale_hours=stale_hours, apply=apply
+        ),
+    }
+    if apply and vacuum:
+        result["vacuum"] = vacuum_database(db_path)
+    if apply and wal:
+        result["wal"] = enable_wal_mode(db_path)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    if any(
+        isinstance(value, dict) and value.get("status") == "failed"
+        for value in result.values()
+    ):
+        raise SystemExit(2)
+
+
 def run_podcast_release_readiness(db_path: Path) -> None:
     report = PodcastReachReleaseReadiness(db_path).report()
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -370,6 +427,15 @@ def main() -> None:
         run_scale_report(args.db)
     elif args.command == "prune-backups":
         run_backup_pruning(args.dir, args.keep)
+    elif args.command == "maintenance":
+        run_database_maintenance(
+            args.db,
+            apply=args.apply,
+            retention_days=args.retention_days,
+            stale_hours=args.stale_hours,
+            vacuum=args.vacuum,
+            wal=args.wal,
+        )
     elif args.command == "podcast-release-readiness":
         run_podcast_release_readiness(args.db)
     else:

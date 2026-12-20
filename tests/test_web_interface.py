@@ -8856,6 +8856,40 @@ def test_rss_release_confirmation_invalidates_approved_heads_up(temp_db):
     assert tuple(row) == ("cancelled", "Episode was confirmed released after notice approval.")
 
 
+def test_repeated_rss_metadata_sync_audit_stores_only_changed_fields(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode(
+        {"guest_name": "Jordan", "guest_email": "jordan@example.com", "episode_title": "Purpose",
+         "release_status": "scheduled", "release_date": "2099-12-04"}
+    )
+    episode_id = episode["id"] if isinstance(episode, dict) else int(episode)
+    common = dict(
+        episode_id=episode_id, published_title="Purpose", published_at="2099-12-03T08:00:00Z",
+        published_description="First description", public_episode_url="https://example.com/purpose",
+        audio_enclosure_url="https://example.com/purpose.mp3", duration_seconds=1800,
+        artwork_url="https://example.com/purpose.jpg", season_number=1, episode_number=10,
+        feed_position=1, actor="producer", correlation_id="rss-release-audit-test",
+    )
+    temp_db.confirm_episode_release_from_rss(**common)
+    updated = dict(common)
+    updated.update(published_description="Updated description", feed_position=2)
+    temp_db.confirm_episode_release_from_rss(**updated)
+
+    events = [
+        event for event in temp_db.list_audit_events("episode", episode_id)
+        if event["event_type"] == "rss_metadata_synced"
+    ]
+    assert len(events) == 1
+    before = json.loads(events[0]["before_json"])
+    after = json.loads(events[0]["after_json"])
+    assert "guest_email" not in before
+    assert "notes" not in before
+    assert before["published_description"] == "First description"
+    assert after["published_description"] == "Updated description"
+    assert before["rss_feed_position"] == 1
+    assert after["rss_feed_position"] == 2
+
+
 def test_web_service_can_sync_google_calendar_interviews(monkeypatch, temp_db):
     """Google Calendar events should sync into interview records through the service layer."""
 

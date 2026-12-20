@@ -5,8 +5,12 @@ import sqlite3
 from guest_database_manager.maintenance import (
     build_integrity_report,
     build_sqlite_scale_report,
+    compact_rss_metadata_sync_audit,
+    enable_wal_mode,
     is_database_ready,
+    prune_automation_runs,
     prune_pre_deploy_backups,
+    vacuum_database,
     verify_backup_restore,
 )
 
@@ -109,3 +113,113 @@ def test_prune_pre_deploy_backups_rejects_non_positive_keep(tmp_path):
         assert "at least 1" in str(exc)
     else:
         raise AssertionError("expected ValueError")
+
+
+def _insert_audit_event(db_path, *, event_type, before, after):
+    with sqlite3.connect(str(db_path)) as conn:
+        cursor = conn.execute(
+            """INSERT INTO audit_events
+               (entity_type, entity_id, event_type, actor, source, before_json, after_json)
+               VALUES ('episode', '1', ?, 'tester', 'test', ?, ?)""",
+            (
+                event_type,
+                __import__("json").dumps(before, sort_keys=True),
+                __import__("json").dumps(after, sort_keys=True),
+            ),
+        )
+        conn.commit()
+        return int(cursor.lastrowid)
+
+
+def test_compact_rss_metadata_audit_only_touches_rss_sync_snapshots(temp_db):
+    import json
+
+    before = {"published_description": "old", "large_unchanged": "x" * 5000}
+    after = {"published_description": "new", "large_unchanged": "x" * 5000}
+    rss_id = _insert_audit_event(
+        temp_db.db_path, event_type="rss_metadata_synced", before=before, after=after
+    )
+    other_id = _insert_audit_event(
+        temp_db.db_path, event_type="status_changed", before=before, after=after
+    )
+
+    preview = compact_rss_metadata_sync_audit(temp_db.db_path, apply=False)
+    assert preview["compactable"] == 1
+    assert preview["saved_bytes"] > 0
+    with sqlite3.connect(str(temp_db.db_path)) as conn:
+        unchanged = conn.execute(
+            "SELECT length(before_json) FROM audit_events WHERE id = ?", (rss_id,)
+        ).fetchone()[0]
+    assert unchanged > 1000
+
+    applied = compact_rss_metadata_sync_audit(temp_db.db_path, apply=True)
+    assert applied["compactable"] == 1
+    with sqlite3.connect(str(temp_db.db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rss = dict(conn.execute("SELECT * FROM audit_events WHERE id = ?", (rss_id,)).fetchone())
+        other = dict(conn.execute("SELECT * FROM audit_events WHERE id = ?", (other_id,)).fetchone())
+    assert json.loads(rss["before_json"]) == {"published_description": "old"}
+    assert json.loads(rss["after_json"]) == {"published_description": "new"}
+    assert "large_unchanged" not in rss["before_json"]
+    assert len(other["before_json"]) > 1000
+    assert compact_rss_metadata_sync_audit(temp_db.db_path, apply=True)["compactable"] == 0
+
+
+def test_prune_automation_runs_recovers_stale_and_prunes_noisy_email_history(temp_db):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    stale = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+    recent = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(str(temp_db.db_path)) as conn:
+        conn.execute(
+            "INSERT INTO automation_runs (automation_type, status, started_at) VALUES ('email_outbox', 'completed', ?)",
+            (old,),
+        )
+        conn.execute(
+            "INSERT INTO automation_runs (automation_type, status, started_at) VALUES ('email_outbox', 'completed', ?)",
+            (recent,),
+        )
+        conn.execute(
+            "INSERT INTO automation_runs (automation_type, status, started_at) VALUES ('email_outbox', 'running', ?)",
+            (stale,),
+        )
+        conn.execute(
+            "INSERT INTO automation_runs (automation_type, status, started_at) VALUES ('partner_engine', 'completed', ?)",
+            (old,),
+        )
+        conn.commit()
+
+    preview = prune_automation_runs(
+        temp_db.db_path, retention_days=7, stale_hours=24, apply=False
+    )
+    assert preview["prunable_rows"] == 1
+    assert preview["stale_running_found"] == 1
+    assert preview["deleted_rows"] == 0
+
+    applied = prune_automation_runs(
+        temp_db.db_path, retention_days=7, stale_hours=24, apply=True
+    )
+    assert applied["deleted_rows"] == 1
+    assert applied["stale_running_recovered"] == 1
+    with sqlite3.connect(str(temp_db.db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [dict(row) for row in conn.execute("SELECT * FROM automation_runs ORDER BY id")]
+    assert len(rows) == 3
+    stale = next(row for row in rows if row["status"] == "failed")
+    assert "Stale running automation" in json.loads(stale["details_json"])["reason"]
+    assert any(row["automation_type"] == "partner_engine" for row in rows)
+
+
+def test_vacuum_and_wal_keep_database_healthy(temp_db):
+    temp_db.insert_guest({"full_name": "Maintenance Person", "email": "maintenance@example.com"})
+
+    vacuum = vacuum_database(temp_db.db_path)
+    assert vacuum["status"] == "ok"
+    assert vacuum["quick_check"] == ["ok"]
+    wal = enable_wal_mode(temp_db.db_path)
+    assert wal["status"] == "ok"
+    with sqlite3.connect(str(temp_db.db_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"

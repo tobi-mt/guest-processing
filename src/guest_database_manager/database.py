@@ -2128,6 +2128,15 @@ class GuestDatabase:
                         source="podcast_rss", reason="Episode was confirmed released after notice approval.",
                         correlation_id=correlation_id, before=stale_before, after=stale_after,
                     )
+            audit_before: Any = before
+            audit_after: Any = after
+            if already_released:
+                changed_fields = sorted(
+                    key for key in set(before) | set(after)
+                    if before.get(key) != after.get(key)
+                )
+                audit_before = {key: before.get(key) for key in changed_fields}
+                audit_after = {key: after.get(key) for key in changed_fields}
             self._append_audit_event_conn(
                 conn,
                 entity_type="episode",
@@ -2140,8 +2149,8 @@ class GuestDatabase:
                     if already_released else "Canonical RSS feed confirmed publication."
                 ),
                 correlation_id=correlation_id,
-                before=before,
-                after=after,
+                before=audit_before,
+                after=audit_after,
             )
             conn.commit()
             return after

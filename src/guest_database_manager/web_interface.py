@@ -3056,7 +3056,7 @@ class GuestWebService:
                 cycle_started = self._utc_stamp()
                 cycle_error = ""
                 try:
-                    self.process_pending_email_outbox(limit=10, worker_id=worker_id)
+                    self.process_pending_email_outbox(limit=10, worker_id=worker_id, record_idle=False)
                 except Exception as exc:
                     # Attempt details remain in the outbox; the worker must survive
                     # transient provider and database failures.
@@ -10064,15 +10064,25 @@ class GuestWebService:
         }
 
     def process_pending_email_outbox(
-        self, *, limit: int = 10, worker_id: str = "", outbox_id: Optional[int] = None
+        self,
+        *,
+        limit: int = 10,
+        worker_id: str = "",
+        outbox_id: Optional[int] = None,
+        record_idle: bool = True,
     ) -> Dict[str, int]:
-        """Retry queued emails and deliver any whose next attempt is due."""
+        """Retry queued emails and deliver any whose next attempt is due.
+
+        Background polling passes ``record_idle=False`` so an empty 30-second
+        cycle does not create an automation-run row every time.
+        """
         worker_id = worker_id or f"manual-{secrets.token_hex(6)}"
-        run_id = self.database.start_automation_run("email_outbox", worker_id=worker_id)
         email_manager = self._build_email_manager()
         if not email_manager.is_configured():
             result = {"checked": 0, "sent": 0, "retrying": 0, "failed": 0}
-            self.database.finish_automation_run(run_id, status="skipped", details={"reason": "email_not_configured"})
+            if record_idle:
+                run_id = self.database.start_automation_run("email_outbox", worker_id=worker_id)
+                self.database.finish_automation_run(run_id, status="skipped", details={"reason": "email_not_configured"})
             return result
 
         recovered = {"sent": 0, "queued": 0, "unavailable": 0}
@@ -10092,6 +10102,9 @@ class GuestWebService:
             "recovered_sent": recovered["sent"], "recovered_queued": recovered["queued"],
             "recovered_unavailable": recovered["unavailable"],
         }
+        if not record_idle and not due_entries and not any(recovered.values()):
+            return results
+        run_id = self.database.start_automation_run("email_outbox", worker_id=worker_id)
 
         for entry in due_entries:
             if _normalize_text(entry.get("email_type")) == "episode_release_heads_up":
@@ -10535,12 +10548,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        self.send_header(
-            "Content-Security-Policy",
+        csp = getattr(self, "_custom_content_security_policy", "") or (
             "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; "
             "img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-            "connect-src 'self'",
+            "connect-src 'self'"
         )
+        self.send_header("Content-Security-Policy", csp)
+        self._custom_content_security_policy = ""
         if self._request_is_secure():
             self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         super().end_headers()
@@ -14086,16 +14100,15 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         self, status: HTTPStatus, payload: str, *, visitor_cookie: str = "",
     ) -> None:
         response = payload.encode("utf-8")
+        self._custom_content_security_policy = (
+            "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; "
+            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
         self.send_response(status)
         self._send_cors_headers(None)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; "
-            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        )
         if visitor_cookie:
             self.send_header(
                 "Set-Cookie",
