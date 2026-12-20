@@ -2940,6 +2940,38 @@ class GuestWebService:
                 due_at=application.get("submitted_at"),
             )
 
+        for candidate in self.database.list_identity_merge_candidates():
+            match_type = _normalize_text(candidate.get("match_type")) or "same_name"
+            match_value = _normalize_text(candidate.get("match_value"))
+            members = candidate.get("guests") or []
+            if len(members) < 2:
+                continue
+            names = [
+                _normalize_text(member.get("full_name") or member.get("name"))
+                or _normalize_text(member.get("email"))
+                or f"Guest #{member.get('id')}"
+                for member in members
+            ]
+            match_label = "shared email" if match_type == "exact_email" else "same name"
+            title = f"Duplicate guest: {names[0]}"
+            if len(names) > 1:
+                title += f" (+{len(names) - 1} more)"
+            add_item(
+                key=f"guest_identity:{match_type}:{match_value}",
+                domain="guest",
+                title=title,
+                next_action="Review duplicate guest identity",
+                reason=(
+                    f"{len(members)} active guest records share this {match_label}. "
+                    "Compare application history and merge only after verifying identity."
+                ),
+                href="/dashboard?duplicate_review=1",
+                action_label="Review duplicates",
+                owner=None,
+                score=72 if match_type == "exact_email" else 64,
+                bucket="duplicate",
+            )
+
         for interview in interviews:
             interview_id = int(interview.get("id") or 0)
             status = _normalize_text(interview.get("status")).lower()

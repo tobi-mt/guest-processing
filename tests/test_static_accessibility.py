@@ -767,7 +767,7 @@ def test_dashboard_defaults_to_all_guests_and_needs_review_uses_canonical_stage(
     assert 'class="preset-chip" data-guest-preset="needs_review"' in html
     assert 'let activeGuestPreset = "all";' in javascript
     assert 'guest.workflow?.stage === "review"' in javascript
-    assert 'app.js?v=20261215.1' in html
+    assert 'app.js?v=20261220.1' in html
 
 
 def test_schedule_dialog_uses_native_modal_and_restores_focus() -> None:
@@ -1078,3 +1078,13 @@ def test_growth_experiments_can_be_created_and_started_from_podcast_reach() -> N
     assert "/api/growth-intelligence/experiments" in growth_js
     assert "data-experiment-status" in growth_js
     assert "growth-experiment-form" in growth_css
+
+
+def test_action_queue_duplicate_guests_open_the_identity_review() -> None:
+    app_js = (STATIC_ROOT / "app.js").read_text(encoding="utf-8")
+    web_interface = (STATIC_ROOT.parent / "web_interface.py").read_text(encoding="utf-8")
+
+    assert 'href="/dashboard?duplicate_review=1"' in web_interface
+    assert "Review duplicate guest identity" in web_interface
+    assert 'get("duplicate_review") === "1"' in app_js
+    assert "openIdentityReview();" in app_js

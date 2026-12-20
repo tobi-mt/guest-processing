@@ -9744,3 +9744,25 @@ def test_action_queue_separates_active_backlog_duplicates_and_data_quality(temp_
     assert queue["counts"]["backlog"] >= 1
     assert queue["counts"]["duplicate"] >= 1
     assert queue["counts"]["data_quality"] >= 1
+
+
+def test_action_queue_surfaces_duplicate_guest_identities_for_review(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    first_id = temp_db.insert_guest({"full_name": "Queue Duplicate Guest", "email": "queue-duplicate@example.com"})
+    second_id = temp_db.insert_guest({"full_name": "Queue Duplicate Guest Two", "email": "queue-duplicate@example.com"})
+
+    queue = service._build_action_queue(limit=100)
+    duplicate_items = [
+        item for item in queue["items"]
+        if item.get("domain") == "guest"
+        and item.get("bucket") == "duplicate"
+        and item.get("next_action") == "Review duplicate guest identity"
+    ]
+
+    assert first_id != second_id
+    assert len(duplicate_items) == 1
+    item = duplicate_items[0]
+    assert item["href"] == "/dashboard?duplicate_review=1"
+    assert item["action_label"] == "Review duplicates"
+    assert "active guest records share this" in item["reason"]
+    assert queue["counts"]["duplicate"] >= 1

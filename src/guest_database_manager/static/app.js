@@ -2000,7 +2000,7 @@ if (bulkResearchButton) {
 }
 
 if (identityReviewButton) {
-  identityReviewButton.addEventListener("click", async () => {
+  const openIdentityReview = async () => {
     const loadCandidates = async () => {
       const payload = await fetchJSON("/api/identity-merge-candidates");
       showAIModal("Duplicate identity review", renderIdentityCandidates(payload.candidates || []));
@@ -2030,7 +2030,14 @@ if (identityReviewButton) {
     } catch (error) {
       showAIModal("Duplicate review unavailable", `<p class="error">${escapeHtml(error.message)}</p>`);
     }
-  });
+  };
+  identityReviewButton.addEventListener("click", openIdentityReview);
+  if (new URLSearchParams(window.location.search).get("duplicate_review") === "1") {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete("duplicate_review");
+    window.history.replaceState({}, "", `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
+    openIdentityReview();
+  }
 }
 
 if (decisionFilter) {
