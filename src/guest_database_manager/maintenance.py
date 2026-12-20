@@ -293,14 +293,16 @@ def compact_rss_metadata_sync_audit(
     }
     with connect_database(path) as conn:
         conn.row_factory = sqlite3.Row
-        cursor = conn.execute(
-            "SELECT id, before_json, after_json FROM audit_events "
-            "WHERE event_type = 'rss_metadata_synced' ORDER BY id"
-        )
+        last_id = 0
         while True:
-            rows = cursor.fetchmany(size)
+            rows = conn.execute(
+                "SELECT id, before_json, after_json FROM audit_events "
+                "WHERE event_type = 'rss_metadata_synced' AND id > ? ORDER BY id LIMIT ?",
+                (last_id, size),
+            ).fetchall()
             if not rows:
                 break
+            last_id = int(rows[-1]["id"])
             for row in rows:
                 stats["scanned"] += 1
                 original_before = str(row["before_json"] or "")
