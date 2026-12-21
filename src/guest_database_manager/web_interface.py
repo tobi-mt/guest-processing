@@ -3879,6 +3879,15 @@ class GuestWebService:
                 or f"Guest #{member.get('id')}"
                 for member in members
             ]
+            member_names = {
+                _normalize_text(member.get("normalized_name"))
+                for member in members
+                if _normalize_text(member.get("normalized_name"))
+            }
+            # A shared agency inbox can legitimately belong to several different
+            # people. Only queue groups whose members resolve to the same person.
+            if match_type == "exact_email" and len(member_names) > 1:
+                continue
             match_label = "shared email" if match_type == "exact_email" else "same name"
             title = f"Duplicate guest: {names[0]}"
             if len(names) > 1:

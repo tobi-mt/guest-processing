@@ -9783,7 +9783,7 @@ def test_action_queue_separates_active_backlog_duplicates_and_data_quality(temp_
 def test_action_queue_surfaces_duplicate_guest_identities_for_review(temp_db):
     service = GuestWebService(temp_db.db_path)
     first_id = temp_db.insert_guest({"full_name": "Queue Duplicate Guest", "email": "queue-duplicate@example.com"})
-    second_id = temp_db.insert_guest({"full_name": "Queue Duplicate Guest Two", "email": "queue-duplicate@example.com"})
+    second_id = temp_db.insert_guest({"full_name": "queue duplicate guest", "email": "Queue-Duplicate@example.com"})
 
     queue = service._build_action_queue(limit=100)
     duplicate_items = [
@@ -9800,3 +9800,18 @@ def test_action_queue_surfaces_duplicate_guest_identities_for_review(temp_db):
     assert item["action_label"] == "Review duplicates"
     assert "active guest records share this" in item["reason"]
     assert queue["counts"]["duplicate"] >= 1
+
+
+def test_action_queue_does_not_call_shared_agency_inbox_a_duplicate_guest(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    temp_db.insert_guest({"full_name": "Agency Client One", "email": "bookings@agency.example"})
+    temp_db.insert_guest({"full_name": "Agency Client Two", "email": "bookings@agency.example"})
+
+    queue = service._build_action_queue(limit=100)
+
+    assert not any(
+        item.get("domain") == "guest" and item.get("bucket") == "duplicate"
+        for item in queue["items"]
+    )
+    # The review modal still exposes the shared inbox group for manual review.
+    assert any(group["match_type"] == "exact_email" for group in temp_db.list_identity_merge_candidates())

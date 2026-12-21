@@ -63,12 +63,15 @@ def build_integrity_report(db_path: str | Path) -> dict[str, Any]:
             findings["duplicate_guest_emails"] = _count(
                 conn,
                 "SELECT COUNT(*) FROM (SELECT LOWER(TRIM(email)) FROM guests "
-                "WHERE TRIM(COALESCE(email, '')) <> '' GROUP BY LOWER(TRIM(email)) HAVING COUNT(*) > 1)",
+                "WHERE TRIM(COALESCE(email, '')) <> '' "
+                "AND COALESCE(identity_status, 'active') IN ('active', 'review') "
+                "GROUP BY LOWER(TRIM(email)) HAVING COUNT(*) > 1)",
             )
             findings["duplicate_guest_names"] = _count(
                 conn,
                 "SELECT COUNT(*) FROM (SELECT LOWER(TRIM(COALESCE(full_name, name))) FROM guests "
                 "WHERE TRIM(COALESCE(full_name, name, '')) <> '' "
+                "AND COALESCE(identity_status, 'active') IN ('active', 'review') "
                 "GROUP BY LOWER(TRIM(COALESCE(full_name, name))) HAVING COUNT(*) > 1)",
             )
             findings["missing_guest_identity"] = _count(
