@@ -15,7 +15,7 @@ from guest_database_manager.podcast_analytics_connectors import (
 from guest_database_manager.podcast_source_monitor import PUBLIC_SOURCES
 
 
-REQUIRED_SCHEMA_VERSION = 66
+REQUIRED_SCHEMA_VERSION = 68
 PUBLIC_SOURCE_MAX_AGE = timedelta(hours=48)
 GOOGLE_SYNC_MAX_AGE = timedelta(hours=48)
 ANALYTICS_PERIOD_MAX_AGE = {
@@ -61,7 +61,12 @@ class PodcastReachReleaseReadiness:
 
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
-            schema_version = int(conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0])
+            applied_versions = {
+                int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+            schema_version = 0
+            while schema_version + 1 in applied_versions:
+                schema_version += 1
             if schema_version < REQUIRED_SCHEMA_VERSION:
                 block("schema_outdated", f"Database migration {REQUIRED_SCHEMA_VERSION} has not been applied.")
                 return {

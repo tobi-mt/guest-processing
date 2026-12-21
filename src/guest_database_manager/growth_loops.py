@@ -411,6 +411,76 @@ class GrowthLoops:
                     confidence=round(confidence, 4),
                 )
                 decisions += 1
+            cta_experiment: Dict[str, Any] = {
+                "signups": {}, "exposures": {}, "signup_rate_pct": {},
+            }
+            try:
+                signup_rows = conn.execute(
+                    """SELECT arm, COUNT(*) AS n FROM growth_signals
+                       WHERE domain='social' AND metric='email_subscribers_gained'
+                         AND arm IN ('listen_only', 'subscribe_alerts')
+                         AND created_at >= datetime('now', '-30 days')
+                       GROUP BY arm"""
+                ).fetchall()
+                exposure_rows = conn.execute(
+                    """SELECT cta_arm, COUNT(*) AS n FROM amplification_posts
+                       WHERE status='sent' AND cta_arm IN ('listen_only', 'subscribe_alerts')
+                         AND sent_at >= datetime('now', '-30 days')
+                       GROUP BY cta_arm"""
+                ).fetchall()
+            except sqlite3.Error:
+                signup_rows, exposure_rows = [], []
+            signups = {str(row["arm"]): int(row["n"] or 0) for row in signup_rows}
+            exposures = {str(row["cta_arm"]): int(row["n"] or 0) for row in exposure_rows}
+            if exposures:
+                cta_experiment = {
+                    "signups": signups,
+                    "exposures": exposures,
+                    "signup_rate_pct": {
+                        arm: round(signups.get(arm, 0) * 100.0 / count, 2)
+                        for arm, count in exposures.items() if count > 0
+                    },
+                }
+            if (
+                exposures.get("listen_only", 0) >= arm_minimum
+                and exposures.get("subscribe_alerts", 0) >= arm_minimum
+            ):
+                rates = {
+                    arm: signups.get(arm, 0) / float(exposures[arm])
+                    for arm in ("listen_only", "subscribe_alerts")
+                }
+                best = max(rates, key=rates.get)
+                worst = min(rates, key=rates.get)
+                if (
+                    rates[best] >= rates[worst] * 1.15
+                    and (rates[best] - rates[worst]) >= 0.01
+                    and existing_preferred.get("cta_arm") != best
+                ):
+                    before = existing_preferred.get("cta_arm", "")
+                    existing_preferred["cta_arm"] = best
+                    preferred_arms["cta_arm"] = best
+                    confidence = min(
+                        1.0,
+                        min(exposures[best], exposures[worst]) / float(arm_minimum * 3),
+                    )
+                    self.log_decision(
+                        loop_name="social_timing",
+                        subject="cta_arm experiment",
+                        action="experiment_arm_preference",
+                        before={"preferred": before},
+                        after={
+                            "preferred": best,
+                            "signup_rate_pct": cta_experiment["signup_rate_pct"],
+                        },
+                        evidence={
+                            "rule": "at least 15% higher signup rate per sent post and 1 percentage point lift",
+                            "signups": signups,
+                            "exposures": exposures,
+                            "minimum_exposures_per_arm": arm_minimum,
+                        },
+                        confidence=round(confidence, 4),
+                    )
+                    decisions += 1
             if preferred_arms:
                 loop_settings["preferred_arms"] = existing_preferred
                 conn.execute(
@@ -425,6 +495,7 @@ class GrowthLoops:
             "decisions": decisions,
             "style_scores": style_summary,
             "experiment_samples": arm_samples,
+            "cta_experiment": cta_experiment,
             "preferred_arms": preferred_arms,
         }
 

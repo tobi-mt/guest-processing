@@ -6,7 +6,7 @@
   <title>Mirror Talk Partner Intelligence</title>
   <link rel="icon" href="/static/mirror-talk-logo.png" type="image/png">
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
-  <link rel="stylesheet" href="/static/styles.css?v=20261217.1">
+  <link rel="stylesheet" href="/static/styles.css?v=20261221.2">
 </head>
 <body>
 <main class="page-shell partner-page">
@@ -66,7 +66,10 @@
     <div class="partner-queue-heading">
       <div><p class="eyebrow">Priority workspace</p><h2 id="review-queue-title">Review queue</h2><p id="prospect-count" class="muted-copy"></p></div>
       <div class="partner-queue-tools">
-        <label>Find a partner<input id="partner-search" type="search" placeholder="Search organisation, type, or recipient"></label>
+        <label>Find a partner<input id="partner-search" type="search" placeholder="Search organisation, type, recipient, or candidate"></label>
+        <label>Sort by<select id="partner-sort"><option value="fit">Best fit first</option><option value="recent">Recently updated</option><option value="name">Name A–Z</option><option value="confidence">Highest confidence</option><option value="stage">Next step</option><option value="fit_asc">Lowest fit first</option></select></label>
+        <label>Partner type<select id="partner-type-filter"><option value="">All partner types</option></select></label>
+        <label>Recipient<select id="partner-recipient-filter"><option value="">All recipients</option><option value="has_recipient">Recipient chosen</option><option value="needs_recipient">Needs recipient</option><option value="has_candidates">Candidates found</option><option value="needs_candidates">Needs candidates</option></select></label>
         <button id="clear-partner-filters" class="secondary-button" type="button" hidden>Clear filters</button>
       </div>
     </div>
@@ -121,7 +124,7 @@
 </main>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
-<script src="/static/partners-workflow.js?v=20261213.1"></script>
-<script src="/static/partners.js?v=20261213.2"></script>
+<script src="/static/partners-workflow.js?v=20261221.2"></script>
+<script src="/static/partners.js?v=20261221.2"></script>
 </body>
 </html>

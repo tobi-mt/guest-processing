@@ -172,10 +172,10 @@ def test_amplification_worker_sends_queued_post_to_webhook(temp_db, monkeypatch)
     service.content_amplification.queue_auto_publish(
         [{
             "episode_id": episode["id"], "score": 90,
-            "drafts": {"linkedin": "Approved LinkedIn draft"},
-            "tracked_links": {"linkedin": "https://example.com/worker?utm_source=linkedin"},
+            "drafts": {"bluesky": "Approved Bluesky draft"},
+            "tracked_links": {"bluesky": "https://example.com/worker?utm_source=bluesky"},
         }],
-        allowed_platforms=["linkedin"], min_score=85, daily_limit=1,
+        allowed_platforms=["bluesky"], min_score=85, daily_limit=1,
     )
     calls = []
 
@@ -190,8 +190,9 @@ def test_amplification_worker_sends_queued_post_to_webhook(temp_db, monkeypatch)
     monkeypatch.setattr("guest_database_manager.web_interface.requests.post", fake_post)
     monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "true")
     monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", "https://hooks.example/amplify")
-    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "linkedin")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "bluesky")
     monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "1")
+    monkeypatch.setenv("MIRROR_TALK_BUNDLE_SOCIAL_ENABLED", "false")
 
     service.start_amplification_publish_worker(interval_seconds=60)
     for _ in range(60):
@@ -201,9 +202,9 @@ def test_amplification_worker_sends_queued_post_to_webhook(temp_db, monkeypatch)
     service.stop_amplification_publish_worker()
 
     assert calls
-    assert calls[0]["json"]["platform"] == "linkedin"
-    assert calls[0]["json"]["text"] == "Approved LinkedIn draft"
-    assert calls[0]["json"]["idempotency_key"].startswith(f"amplify:{episode['id']}:linkedin:")
+    assert calls[0]["json"]["platform"] == "bluesky"
+    assert calls[0]["json"]["text"] == "Approved Bluesky draft"
+    assert calls[0]["json"]["idempotency_key"].startswith(f"amplify:{episode['id']}:bluesky:")
     assert service.content_amplification.publish_status()["counts"]["sent"] == 1
 
 
@@ -336,6 +337,29 @@ def test_social_copy_is_platform_native_and_avoids_internal_metrics(temp_db):
         assert "Category median" not in value
     assert len(drafts["x"]) <= 280
     assert len(drafts["bluesky"]) <= 300
+
+    subscriber_drafts = service.content_amplification._drafts(
+        {"id": episode["id"]},
+        {
+            "summary": "A conversation about giving love without losing yourself.",
+            "social_caption": "A conversation about giving love without losing yourself.",
+            "quote_pull": "What does it mean to give love without losing yourself?",
+        },
+        title="All The Love You Give",
+        guest_name="Confessions Series",
+        category="Personal Development",
+        activity=690,
+        median_activity=100,
+        links={platform: f"https://example.com/r/amplify?episode={episode['id']}&platform={platform}" for platform in
+               ("linkedin", "instagram", "facebook", "threads", "bluesky", "x", "youtube", "guest")},
+        cta_arm="subscribe_alerts",
+    )
+    assert "subscribe" in subscriber_drafts["instagram"].lower()
+    assert "episode alerts" in subscriber_drafts["instagram"].lower()
+    assert "episode alerts" in subscriber_drafts["linkedin"].lower()
+    assert f"/l/{episode['id']}/linkedin?cta_arm=subscribe_alerts" in subscriber_drafts["linkedin"]
+    assert len(subscriber_drafts["x"]) <= 280
+    assert len(subscriber_drafts["bluesky"]) <= 300
 
 
 def test_social_drafts_and_graphics_strip_html_markup(temp_db):

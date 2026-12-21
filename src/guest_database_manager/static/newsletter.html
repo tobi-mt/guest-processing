@@ -7,7 +7,7 @@
   <link rel="icon" href="/static/mirror-talk-logo.png" type="image/png">
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261221.1">
-  <link rel="stylesheet" href="/static/newsletter.css?v=20261221.2">
+  <link rel="stylesheet" href="/static/newsletter.css?v=20261221.3">
 </head>
 <body>
 <main class="page-shell newsletter-page">
@@ -92,6 +92,11 @@
         <button id="nl-preview-weekly" class="secondary-button" type="button">Preview weekly HTML</button>
         <button id="nl-preview-monthly" class="secondary-button" type="button">Preview monthly HTML</button>
       </div>
+      <div class="newsletter-test-row">
+        <label>Test email address<input id="nl-test-email" type="email" placeholder="you@example.com" autocomplete="email"></label>
+        <button id="nl-send-test" class="secondary-button" type="button">Send test email</button>
+      </div>
+      <p class="field-hint">Sends the current weekly issue to this address only. No campaign is saved and no subscribers are emailed.</p>
       <p class="field-hint">Enabling autopilot schedules real email sends. Monthly replaces the weekly issue on the first scheduled weekday of each month. Unsubscribes are checked again immediately before every send.</p>
     </form>
     <h3>Issue history</h3>
@@ -169,6 +174,6 @@
     <div id="nl-campaigns" class="newsletter-list" aria-live="polite"></div>
   </section>
 </main>
-<script src="/static/newsletter.js?v=20261221.2" defer></script>
+<script src="/static/newsletter.js?v=20261221.3" defer></script>
 </body>
 </html>

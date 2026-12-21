@@ -1,6 +1,8 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from guest_database_manager.social_studio import SocialStudio
+import pytest
+
+from guest_database_manager.social_studio import SocialStudio, SocialStudioError
 
 
 def _episode(temp_db):
@@ -213,6 +215,84 @@ def test_completed_clips_lists_only_fully_published_clips(temp_db):
     completed = studio.completed_clips()
 
     assert [row["source_filename"] for row in completed] == ["GD - Done.mp4"]
+
+
+def test_linkedin_hold_release_and_requeue_failed_post(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [{
+            "source_filename": "GD - Hold.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Hold topic",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_hold",
+        }],
+        actor="test",
+    )
+    clip_id = studio.library()["clips"][0]["id"]
+    studio.schedule_clip(
+        clip_id, platforms=["linkedin"],
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1), actor="test",
+    )
+    claimed = studio.claim_due_posts(limit=5)
+    assert len(claimed) == 1
+    post_id = int(claimed[0]["id"])
+    with connect_database(temp_db.db_path) as conn:
+        assert conn.execute(
+            "SELECT attempts FROM social_clip_posts WHERE id=?", (post_id,)
+        ).fetchone()[0] == 1
+
+    studio.hold_post(
+        post_id,
+        error="Holding LinkedIn post until LinkedIn is connected in Social Studio.",
+        retry_minutes=60,
+    )
+    with connect_database(temp_db.db_path) as conn:
+        row = conn.execute(
+            "SELECT status, attempts, last_error, next_attempt_at FROM social_clip_posts WHERE id=?",
+            (post_id,),
+        ).fetchone()
+    assert row[0] == "scheduled"
+    assert row[1] == 0
+    assert row[2].startswith("Holding LinkedIn")
+    assert row[3]
+
+    assert studio.release_holds("linkedin") == 1
+    with connect_database(temp_db.db_path) as conn:
+        row = conn.execute(
+            "SELECT last_error, next_attempt_at FROM social_clip_posts WHERE id=?",
+            (post_id,),
+        ).fetchone()
+    assert row[0] == ""
+    assert row[1] is None
+
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            "UPDATE social_clip_posts SET status='failed', attempts=3, last_error='old failure' WHERE id=?",
+            (post_id,),
+        )
+        conn.commit()
+    requeued = studio.requeue_failed_post(post_id, actor="tester")
+    assert requeued["status"] == "scheduled"
+    assert requeued["platform"] == "linkedin"
+    with connect_database(temp_db.db_path) as conn:
+        row = conn.execute(
+            "SELECT status, attempts, last_error, provider_post_id, provider_permalink FROM social_clip_posts WHERE id=?",
+            (post_id,),
+        ).fetchone()
+        audits = conn.execute(
+            "SELECT event_type FROM audit_events WHERE entity_type='social_clip_post' AND entity_id=?",
+            (str(post_id),),
+        ).fetchall()
+    assert tuple(row) == ("scheduled", 0, "", "", "")
+    assert [audit[0] for audit in audits] == ["requeued"]
+    with pytest.raises(SocialStudioError, match="Only failed posts"):
+        studio.requeue_failed_post(post_id, actor="tester")
 
 
 def test_schedule_assigns_a_copy_experiment_arm(temp_db):

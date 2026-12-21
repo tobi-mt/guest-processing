@@ -1032,11 +1032,15 @@ p {
 
 .partner-queue-tools {
   display: grid;
-  grid-template-columns: minmax(260px, 1fr) auto;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 0.75rem;
-  flex: 1 1 520px;
+  flex: 1 1 640px;
   align-items: end;
 }
+.partner-queue-tools label { min-width: 0; }
+.partner-queue-tools select,
+.partner-queue-tools input { width: 100%; }
+.partner-queue-tools #clear-partner-filters { align-self: end; justify-self: start; }
 
 .partner-list { display: grid; gap: 0.85rem; }
 .partner-card { margin: 0; border-left: 4px solid var(--accent); }

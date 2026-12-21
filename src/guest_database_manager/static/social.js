@@ -690,12 +690,16 @@ async function loadAmpCarousel(container) {
   }
 }
 
-function renderAmplification(payload) {
+function renderAmplification(payload, failedPayload = {}) {
   const target = document.getElementById("amplification-opportunities");
   if (!target) return;
   const items = payload?.opportunities || [];
+  const failedPosts = failedPayload?.posts || [];
+  const failedHtml = failedPosts.length
+    ? `<details class="amplification-failed" open><summary><strong>${failedPosts.length} failed post${failedPosts.length === 1 ? "" : "s"}</strong><span class="field-hint"> Retrying keeps the queue reliable; fix the connection if the reason says Reconnect.</span></summary><div class="amp-failed-actions"><button type="button" class="secondary-button" data-retry-all-failed>Retry all failed</button></div><div class="amp-failed-list">${failedPosts.map((post) => `<article class="amp-failed-row"><div><strong>#${Number(post.id)} · Episode ${Number(post.episode_id)} · ${escape(post.platform)}</strong><p class="field-hint">${escape(String(post.failure_kind || "unknown"))} · attempts ${Number(post.attempts || 0)} · ${escape(plainText(post.last_error) || "No provider message")}</p></div><button type="button" class="ghost-button" data-retry-failed="${Number(post.id)}">Retry</button></article>`).join("")}</div></details>`
+    : "";
   if (!items.length) {
-    target.innerHTML = '<div class="insights-empty"><strong>No opportunities yet</strong><p>Episode-level reach evidence is still being collected.</p></div>';
+    target.innerHTML = `${failedHtml}<div class="insights-empty"><strong>No opportunities yet</strong><p>Episode-level reach evidence is still being collected.</p></div>`;
     return;
   }
   amplificationDrafts = Object.fromEntries(items.map((item) => {
@@ -733,7 +737,7 @@ function renderAmplification(payload) {
     const error = item.last_error ? ` — ${escape(plainText(item.last_error))}` : "";
     return `<span>${escape(label)}${link}${error}</span>`;
   }).join(" · ");
-  target.innerHTML = `<div class="amplification-status"><span class="status-chip ${auto.enabled ? (auto.publishing_configured ? "success" : "warning") : "neutral"}">${escape(autoLabel)}</span><span class="field-hint">${escape(queueLabel)}</span>${recentPosts ? `<p class="field-hint">${recentPosts}</p>` : ""}</div><div class="amplification-grid">${items.map((item) => {
+  target.innerHTML = `${failedHtml}<div class="amplification-status"><span class="status-chip ${auto.enabled ? (auto.publishing_configured ? "success" : "warning") : "neutral"}">${escape(autoLabel)}</span><span class="field-hint">${escape(queueLabel)}</span>${recentPosts ? `<p class="field-hint">${recentPosts}</p>` : ""}</div><div class="amplification-grid">${items.map((item) => {
     const episodeId = Number(item.episode_id);
     const drafts = amplificationDrafts[String(item.episode_id)] || {};
     const clicks = Object.entries(item.clicks || {}).map(([platform, count]) => `${platform}: ${count}`).join(" · ");
@@ -807,11 +811,57 @@ function renderAmplification(payload) {
   });
 }
 
+function bindFailedPostActions(target) {
+  target.querySelectorAll("[data-retry-failed]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const postId = Number(button.dataset.retryFailed);
+      if (!window.confirm(`Retry failed post #${postId}?`)) return;
+      button.disabled = true;
+      button.textContent = "Queuing…";
+      try {
+        const result = await request("/api/amplification/retry", {
+          method: "POST",
+          body: JSON.stringify({ post_ids: [postId] }),
+        });
+        message(result.counts?.requeued ? `Post #${postId} queued again.` : "Post was not requeued.", "success");
+        await loadAmplification();
+      } catch (error) {
+        message(error.message, "error");
+        button.disabled = false;
+        button.textContent = "Retry";
+      }
+    });
+  });
+  target.querySelector("[data-retry-all-failed]")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    if (!window.confirm("Retry every failed post? Duplicates and already-published posts are cancelled automatically.")) return;
+    button.disabled = true;
+    button.textContent = "Queuing…";
+    try {
+      const result = await request("/api/amplification/retry", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      message(`Requeued ${Number(result.counts?.requeued || 0)} · cancelled ${Number(result.counts?.cancelled || 0)}`, "success");
+      await loadAmplification();
+    } catch (error) {
+      message(error.message, "error");
+      button.disabled = false;
+      button.textContent = "Retry all failed";
+    }
+  });
+}
+
 async function loadAmplification() {
   const target = document.getElementById("amplification-opportunities");
   if (!target) return;
   try {
-    renderAmplification(await request("/api/amplification/opportunities?limit=8"));
+    const [payload, failed] = await Promise.all([
+      request("/api/amplification/opportunities?limit=8"),
+      request("/api/amplification/failed?limit=50"),
+    ]);
+    renderAmplification(payload, failed);
+    bindFailedPostActions(target);
   } catch (error) {
     target.textContent = error.message;
   }

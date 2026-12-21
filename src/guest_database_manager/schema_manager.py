@@ -2672,6 +2672,58 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_067_newsletter_engagement(conn: sqlite3.Connection) -> None:
+        """Track first-party newsletter open/click engagement and Resend delivery events."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_email_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER,
+                recipient_id INTEGER,
+                subscriber_id INTEGER,
+                event_type TEXT NOT NULL
+                    CHECK(event_type IN ('open', 'click', 'bounce', 'complaint')),
+                target_url TEXT NOT NULL DEFAULT '',
+                provider_message_id TEXT NOT NULL DEFAULT '',
+                provider_event_id TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (campaign_id) REFERENCES newsletter_campaigns(id) ON DELETE CASCADE,
+                FOREIGN KEY (recipient_id) REFERENCES newsletter_campaign_recipients(id) ON DELETE SET NULL,
+                FOREIGN KEY (subscriber_id) REFERENCES newsletter_subscribers(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_newsletter_events_campaign "
+            "ON newsletter_email_events(campaign_id, event_type)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_newsletter_events_recipient "
+            "ON newsletter_email_events(recipient_id, event_type)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_newsletter_events_provider_event "
+            "ON newsletter_email_events(provider_event_id) WHERE provider_event_id != ''"
+        )
+
+    @staticmethod
+    def _migration_068_social_cta_experiment(conn: sqlite3.Connection) -> None:
+        """Store the CTA wording experiment arm alongside other social arms."""
+        SchemaManager._add_column_if_missing(
+            conn, "amplification_posts", "cta_arm", "TEXT NOT NULL DEFAULT ''"
+        )
+
+    @staticmethod
+    def _migration_069_delivery_retries(conn: sqlite3.Connection) -> None:
+        """Track bounded retries for per-account delivery failures."""
+        for name, declaration in (
+            ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("next_attempt_at", "TIMESTAMP"),
+        ):
+            SchemaManager._add_column_if_missing(
+                conn, "amplification_post_deliveries", name, declaration
+            )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2743,6 +2795,9 @@ class SchemaManager:
             (64, "newsletter_delivery", SchemaManager._migration_064_newsletter_delivery),
             (65, "newsletter_autopilot", SchemaManager._migration_065_newsletter_autopilot),
             (66, "multi_account_deliveries", SchemaManager._migration_066_multi_account_deliveries),
+            (67, "newsletter_engagement", SchemaManager._migration_067_newsletter_engagement),
+            (68, "social_cta_experiment", SchemaManager._migration_068_social_cta_experiment),
+            (69, "delivery_retries", SchemaManager._migration_069_delivery_retries),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

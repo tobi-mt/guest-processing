@@ -1,6 +1,9 @@
 """Tests for newsletter imports, permanent suppression and approved campaigns."""
 
+import re
 import sqlite3
+from html import unescape
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -204,6 +207,163 @@ def test_newsletter_analytics_overview_reports_audience_delivery_and_guest_cover
     assert campaigns["recent"][0]["delivery_rate_pct"] == 100.0
     assert "funnel" in analytics
     assert "email_signup" in analytics["funnel"]["events"]
+
+
+def test_campaign_engagement_tracking_records_opens_clicks_and_skips_unsubscribe(temp_db):
+    manager = FakeEmailManager()
+    service = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    service.import_wordpress_csv(
+        _csv([("reader@example.com", "Reader", "Subscribed")]), actor="tester"
+    )
+    created = service.create_campaign(
+        subject="Tracked note",
+        body_text="Hello {{first_name}},\n\nListen: https://example.com/episode\n\nThank you.",
+        actor="tester",
+    )
+    campaign_id = created["campaign"]["id"]
+    service.approve_campaign(campaign_id, actor="tester")
+    service.send_campaign(campaign_id, actor="tester", confirm=True, batch_limit=5)
+
+    html = manager.sent[0]["html_body"]
+    assert "/api/newsletter/track/open?" in html
+    assert "/api/newsletter/track/click?" in html
+    assert "/newsletter/unsubscribe?token=" in html
+    click_urls = re.findall(r'href="([^"]*/api/newsletter/track/click\?[^"]*)"', html)
+    assert click_urls
+    click_query = parse_qs(urlsplit(unescape(click_urls[0])).query)
+    assert click_query["u"] == ["https://example.com/episode"]
+    campaign_value = int(click_query["c"][0])
+    recipient_value = int(click_query["r"][0])
+    signature = click_query["s"][0]
+    assert service.verify_tracking_signature(
+        "click", campaign_value, recipient_value, signature, "https://example.com/episode"
+    )
+    assert not service.verify_tracking_signature(
+        "click", campaign_value, recipient_value, signature + "x", "https://example.com/episode"
+    )
+    for url in click_urls:
+        assert "/newsletter/unsubscribe" not in parse_qs(urlsplit(unescape(url)).query)["u"][0]
+
+    click = service.record_tracking_event(
+        "click", campaign_value, recipient_value,
+        target="https://example.com/episode",
+        user_agent="Mozilla/5.0 (Macintosh) Chrome/124 Safari/537.36",
+    )
+    assert click["recorded"] is True
+    bot = service.record_tracking_event(
+        "click", campaign_value, recipient_value,
+        target="https://example.com/episode",
+        user_agent="Googlebot/2.1 (+http://www.google.com/bot.html)",
+    )
+    assert bot == {"recorded": False, "reason": "bot"}
+
+    open_match = re.search(r'src="([^"]*/api/newsletter/track/open\?[^"]*)"', html)
+    assert open_match
+    open_query = parse_qs(urlsplit(unescape(open_match.group(1))).query)
+    open_c = int(open_query["c"][0])
+    open_r = int(open_query["r"][0])
+    assert service.verify_tracking_signature("open", open_c, open_r, open_query["s"][0])
+    assert service.record_tracking_event("open", open_c, open_r)["recorded"] is True
+
+    analytics = service.analytics()
+    engagement = analytics["campaigns"]["engagement"]
+    assert engagement["unique_opens"] == 1
+    assert engagement["total_opens"] == 1
+    assert engagement["unique_clicks"] == 1
+    assert engagement["total_clicks"] == 1
+    assert engagement["open_rate_pct"] == 100.0
+    assert engagement["click_rate_pct"] == 100.0
+    recent = analytics["campaigns"]["recent"][0]
+    assert recent["unique_opens"] == 1
+    assert recent["unique_clicks"] == 1
+    assert "Email open tracking is not enabled" not in analytics["notes"]
+
+
+def test_send_test_issue_does_not_create_campaign_or_touch_subscribers(temp_db):
+    from guest_database_manager.web_interface import GuestWebService
+
+    manager = FakeEmailManager()
+    service = GuestWebService(temp_db.db_path)
+    service.newsletter = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    _seed_editorial_episode(
+        service, temp_db, n=1, title="Test Send Episode",
+        release_date="2026-12-17T04:00:00Z",
+    )
+    result = service.newsletter.send_test_issue(
+        "weekly", to_email="tester@example.com", actor="tester"
+    )
+    assert result["status"] == "sent"
+    assert result["to_email"] == "tester@example.com"
+    assert result["subject"].startswith("[TEST] ")
+    assert len(manager.sent) == 1
+    assert manager.sent[0]["to"] == "tester@example.com"
+    assert "{{" not in manager.sent[0]["body"]
+    assert "{{" not in manager.sent[0]["html_body"]
+    assert service.newsletter.list_campaigns() == []
+    assert service.newsletter.summary()["subscribers_active"] == 0
+    with pytest.raises(NewsletterError, match="valid email"):
+        service.newsletter.send_test_issue("weekly", to_email="nope", actor="tester")
+
+
+def test_resend_bounce_and_complaint_webhooks_auto_suppress_newsletter_subscribers(temp_db):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    service.newsletter.import_wordpress_csv(
+        _csv([
+            ("bounced@example.com", "Bounced", "Subscribed"),
+            ("complained@example.com", "Complained", "Subscribed"),
+            ("safe@example.com", "Safe", "Subscribed"),
+        ]),
+        actor="tester",
+    )
+    bounce_payload = {
+        "type": "email.bounced",
+        "created_at": "2026-12-21T12:00:00Z",
+        "data": {
+            "email_id": "resend-bounce-1",
+            "to": ["bounced@example.com"],
+            "bounce": {"message": "Mailbox not found"},
+        },
+    }
+    bounced = service.record_resend_webhook(bounce_payload, provider_event_id="evt-bounce-1")
+    assert bounced["duplicate"] is False
+    assert bounced["newsletter_suppressed"] == 1
+    assert bounced["newsletter_events_recorded"] == 1
+    summary = service.newsletter.summary()
+    assert summary["subscribers_active"] == 2
+    assert summary["suppression_reasons"]["resend_bounced"] == 1
+    assert summary["suppression_reasons"].get("resend_complaint", 0) == 0
+
+    complaint_payload = {
+        "type": "email.complained",
+        "created_at": "2026-12-21T12:05:00Z",
+        "data": {"email_id": "resend-complaint-1", "to": ["complained@example.com"]},
+    }
+    complained = service.record_resend_webhook(complaint_payload, provider_event_id="evt-complaint-1")
+    assert complained["duplicate"] is False
+    assert complained["newsletter_suppressed"] == 1
+    summary = service.newsletter.summary()
+    assert summary["subscribers_active"] == 1
+    assert summary["suppression_reasons"]["resend_complaint"] == 1
+    suppressed = {row["email"]: row["reason"] for row in service.newsletter.list_suppressions()}
+    assert suppressed["bounced@example.com"] == "resend_bounced"
+    assert suppressed["complained@example.com"] == "resend_complaint"
+    assert "safe@example.com" not in suppressed
+
+    duplicate = service.record_resend_webhook(bounce_payload, provider_event_id="evt-bounce-1")
+    assert duplicate["duplicate"] is True
+    assert "newsletter_suppressed" not in duplicate
 
 
 def test_unsubscribe_is_prefetch_safe_and_permanent_across_reimports(temp_db):

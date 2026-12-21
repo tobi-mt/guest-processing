@@ -26,6 +26,14 @@ from PIL import ImageDraw
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.episode_planner import build_episode_copy_assist
 from guest_database_manager.podcast_insights import PodcastInsights
+from guest_database_manager.publish_reliability import (
+    MAX_PUBLISH_ATTEMPTS,
+    classify_publish_error,
+    fit_platform_text,
+    is_retryable_failure,
+    max_attempts_for_failure,
+    next_retry_at,
+)
 from guest_database_manager.social_artwork import (
     PLATFORM_SIZES,
     THEMES,
@@ -350,9 +358,27 @@ def _redirect_link(base_url: str, *, episode_id: int, platform: str) -> str:
 EXPERIMENT_COPY_ARMS = ("editorial", "curiosity")
 EXPERIMENT_ART_ARMS = ("framed", "immersive")
 EXPERIMENT_TIMING_ARMS = ("evening", "morning")
+EXPERIMENT_CTA_ARMS = ("listen_only", "subscribe_alerts")
 BUNDLE_QUOTA_ENV = "MIRROR_TALK_BUNDLE_MONTHLY_LIMIT"
 BUNDLE_RESERVED_ENV = "MIRROR_TALK_BUNDLE_RESERVED_PLATFORMS"
 TIMING_EXPERIMENT_ENV = "MIRROR_TALK_SOCIAL_TIMING_EXPERIMENT_ENABLED"
+
+
+def _with_cta_arm(url: str, cta_arm: str) -> str:
+    """Attach the CTA experiment arm to first-party redirect links."""
+    base = _text(url)
+    arm = plain_line(cta_arm).lower()
+    if not base or arm not in EXPERIMENT_CTA_ARMS:
+        return base
+    try:
+        parts = urlsplit(base)
+    except ValueError:
+        return base
+    if not parts.scheme or not parts.netloc:
+        return base
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["cta_arm"] = arm
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
 class ContentAmplification:
@@ -999,11 +1025,13 @@ class ContentAmplification:
             self._choose_arm("timing_arm", EXPERIMENT_TIMING_ARMS, int(episode_id), day)
             if timing_enabled else "immediate"
         )
+        cta_arm = self._choose_arm("cta_arm", EXPERIMENT_CTA_ARMS, int(episode_id), day)
         return {
             "copy_arm": copy_arm,
             "art_arm": art_arm,
             "timing_arm": timing_arm,
-            "experiment_arm": f"copy:{copy_arm}|art:{art_arm}|timing:{timing_arm}",
+            "cta_arm": cta_arm,
+            "experiment_arm": f"copy:{copy_arm}|art:{art_arm}|timing:{timing_arm}|cta:{cta_arm}",
         }
 
     @staticmethod
@@ -1208,7 +1236,7 @@ class ContentAmplification:
                     continue
                 campaign = f"amplify_episode_{episode_id}"
                 rows = conn.execute(
-                    """SELECT platform, created_at, copy_arm, art_arm, timing_arm, experiment_arm
+                    """SELECT platform, created_at, copy_arm, art_arm, timing_arm, cta_arm, experiment_arm
                        FROM amplification_posts
                        WHERE episode_id = ? AND campaign = ? AND status != 'cancelled'""",
                     (episode_id, campaign),
@@ -1217,11 +1245,12 @@ class ContentAmplification:
                 arms: Dict[str, str] = {}
                 for row in rows:
                     by_platform.setdefault(str(row["platform"]), []).append(str(row["created_at"] or ""))
-                    if not arms and (row["copy_arm"] or row["art_arm"] or row["timing_arm"]):
+                    if not arms and (row["copy_arm"] or row["art_arm"] or row["timing_arm"] or row["cta_arm"]):
                         arms = {
                             "copy_arm": str(row["copy_arm"] or ""),
                             "art_arm": str(row["art_arm"] or ""),
                             "timing_arm": str(row["timing_arm"] or ""),
+                            "cta_arm": str(row["cta_arm"] or ""),
                             "experiment_arm": str(row["experiment_arm"] or ""),
                         }
                 existing[episode_id] = by_platform
@@ -1249,11 +1278,23 @@ class ContentAmplification:
                     continue
                 campaign = f"amplify_episode_{episode_id}"
                 by_platform = existing.get(episode_id, {})
+                arms = existing_arms.get(episode_id)
+                if not arms:
+                    arms = self.assign_experiment_arms(
+                        episode_id, today, timing_experiment=timing_enabled
+                    )
+                if not arms.get("cta_arm"):
+                    arms["cta_arm"] = self._choose_arm(
+                        "cta_arm", EXPERIMENT_CTA_ARMS, episode_id, today
+                    )
+                cta_arm = arms.get("cta_arm") or "listen_only"
+                variants = item.get("cta_variants") or {}
+                variant_texts = variants.get(cta_arm) if isinstance(variants.get(cta_arm), dict) else {}
                 text_by_platform = item.get("drafts") or {}
                 links = item.get("tracked_links") or {}
                 pending: list[tuple[str, str, str, str]] = []
                 for platform in allowed:
-                    text = clean_post_text(text_by_platform.get(platform))
+                    text = clean_post_text(variant_texts.get(platform) or text_by_platform.get(platform))
                     if not text:
                         skipped += 1
                         continue
@@ -1264,7 +1305,7 @@ class ContentAmplification:
                         key = f"amplify:{episode_id}:{platform}:{campaign}:cycle:{today}"
                     else:
                         continue
-                    tracked_link = _text(links.get(platform))
+                    tracked_link = _with_cta_arm(_text(links.get(platform)), cta_arm)
                     pending.append((platform, text, tracked_link, key))
                 if not pending:
                     continue
@@ -1272,16 +1313,6 @@ class ContentAmplification:
                 if is_new_pack and remaining_packs <= 0:
                     skipped += len(pending)
                     continue
-                arms = existing_arms.get(episode_id)
-                if not arms:
-                    if timing_enabled:
-                        arms = self.assign_experiment_arms(
-                            episode_id, today, timing_experiment=True
-                        )
-                    else:
-                        arms = self.assign_experiment_arms(
-                            episode_id, today, timing_experiment=False
-                        )
                 scheduled_for: Optional[str] = None
                 if timing_enabled:
                     moment = now + timedelta(minutes=5)
@@ -1301,12 +1332,13 @@ class ContentAmplification:
                     cursor = conn.execute(
                         """INSERT OR IGNORE INTO amplification_posts
                            (episode_id, platform, campaign, text, tracked_link, idempotency_key,
-                            status, scheduled_for, copy_arm, art_arm, timing_arm, experiment_arm)
-                           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                            status, scheduled_for, copy_arm, art_arm, timing_arm, cta_arm, experiment_arm)
+                           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
                         (
                             episode_id, platform, campaign, text, tracked_link, idempotency_key,
                             scheduled_for, arms.get("copy_arm") or "",
                             arms.get("art_arm") or "", arms.get("timing_arm") or "",
+                            arms.get("cta_arm") or "",
                             arms.get("experiment_arm") or "",
                         ),
                     )
@@ -1382,13 +1414,51 @@ class ContentAmplification:
             ).fetchall()
             for row in rows:
                 cursor = conn.execute(
-                    "UPDATE amplification_posts SET status = 'sending' WHERE id = ? AND status = 'queued'",
+                    """UPDATE amplification_posts
+                       SET status = 'sending', next_attempt_at = datetime('now', '+15 minutes')
+                       WHERE id = ? AND status = 'queued'""",
                     (int(row["id"]),),
                 )
                 if cursor.rowcount:
                     claimed.append(dict(row))
             conn.commit()
         return claimed
+
+    def recover_stale_sending_posts(self, *, limit: int = 50) -> int:
+        """Requeue posts whose worker lease expired without a confirmed outcome."""
+        recovered = 0
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT id, attempts FROM amplification_posts
+                   WHERE status = 'sending'
+                     AND (next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)
+                   ORDER BY id LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+            for row in rows:
+                attempts = int(row["attempts"] or 0) + 1
+                if attempts >= MAX_PUBLISH_ATTEMPTS:
+                    conn.execute(
+                        """UPDATE amplification_posts
+                           SET status = 'failed', attempts = ?, next_attempt_at = NULL,
+                               provider_status = 'INTERRUPTED',
+                               last_error = 'Publishing was interrupted before the provider confirmed the result. Check the channel, then retry this post.'
+                           WHERE id = ? AND status = 'sending'""",
+                        (attempts, int(row["id"])),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE amplification_posts
+                           SET status = 'queued', attempts = ?, next_attempt_at = CURRENT_TIMESTAMP,
+                               provider_status = 'RETRYING',
+                               last_error = 'Publishing was interrupted; retrying safely.'
+                           WHERE id = ? AND status = 'sending'""",
+                        (attempts, int(row["id"])),
+                    )
+                recovered += 1
+            conn.commit()
+        return recovered
 
     def record_external_post(
         self,
@@ -1482,6 +1552,59 @@ class ContentAmplification:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def due_failed_deliveries(self, *, limit: int = 10) -> list[Dict[str, Any]]:
+        """Return failed per-account deliveries that are due for a retry."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT d.*, p.episode_id, p.text AS post_text, p.campaign AS post_campaign,
+                          p.copy_arm AS post_copy_arm, p.art_arm AS post_art_arm,
+                          p.timing_arm AS post_timing_arm, p.cta_arm AS post_cta_arm
+                   FROM amplification_post_deliveries d
+                   JOIN amplification_posts p ON p.id = d.post_id
+                   WHERE d.status = 'failed'
+                     AND p.status = 'sent'
+                     AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= CURRENT_TIMESTAMP)
+                   ORDER BY d.id LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def finish_post_delivery(
+        self,
+        delivery_id: int,
+        *,
+        status: str,
+        error: str = "",
+        attempts: int = 0,
+        next_attempt_at: Optional[str] = None,
+        provider_post_id: str = "",
+        provider_permalink: str = "",
+    ) -> None:
+        def write() -> None:
+            with connect_database(self.db_path) as conn:
+                conn.execute(
+                    """UPDATE amplification_post_deliveries
+                       SET status = ?, error = ?, attempts = ?, next_attempt_at = ?,
+                           provider_post_id = CASE WHEN ? != '' THEN ? ELSE provider_post_id END,
+                           provider_permalink = CASE WHEN ? != '' THEN ? ELSE provider_permalink END,
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (
+                        _text(status)[:20] or "failed",
+                        _text(error)[:500],
+                        int(attempts),
+                        next_attempt_at,
+                        _text(provider_post_id)[:200],
+                        _text(provider_post_id)[:200],
+                        _text(provider_permalink)[:1000],
+                        _text(provider_permalink)[:1000],
+                        int(delivery_id),
+                    ),
+                )
+                conn.commit()
+        _retry_locked(write)
+
     def mark_post_sent(
         self,
         post_id: int,
@@ -1496,6 +1619,7 @@ class ContentAmplification:
                 conn.execute(
                     """UPDATE amplification_posts
                        SET status = 'sent', sent_at = CURRENT_TIMESTAMP, last_error = '',
+                           next_attempt_at = NULL,
                            provider = ?, provider_status = ?, provider_post_id = ?, provider_permalink = ?
                        WHERE id = ?""",
                     (
@@ -1537,6 +1661,40 @@ class ContentAmplification:
                 conn.commit()
         _retry_locked(write)
 
+    def hold_post(self, post_id: int, *, error: str, retry_minutes: int = 60) -> None:
+        """Return a claimed post to the queue while its publisher is disconnected."""
+        next_attempt = (
+            datetime.now(timezone.utc) + timedelta(minutes=max(1, int(retry_minutes)))
+        ).replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+
+        def write() -> None:
+            with connect_database(self.db_path) as conn:
+                conn.execute(
+                    """UPDATE amplification_posts
+                       SET status = 'queued', last_error = ?, next_attempt_at = ?,
+                           provider_status = 'HELD'
+                       WHERE id = ? AND status = 'sending'""",
+                    (_text(error)[:500], next_attempt, int(post_id)),
+                )
+                conn.commit()
+        _retry_locked(write)
+
+    def release_holds(self, platform: str) -> int:
+        """Make held posts due immediately once the platform reconnects."""
+        def write() -> int:
+            with connect_database(self.db_path) as conn:
+                cursor = conn.execute(
+                    """UPDATE amplification_posts
+                       SET next_attempt_at = NULL, last_error = '',
+                           provider_status = CASE WHEN provider_status = 'HELD' THEN '' ELSE provider_status END
+                       WHERE platform = ? AND status = 'queued'
+                         AND (provider_status = 'HELD' OR last_error LIKE 'Holding %')""",
+                    (_text(platform).lower(),),
+                )
+                conn.commit()
+                return int(cursor.rowcount or 0)
+        return int(_retry_locked(write) or 0)
+
     def recent_posts_for_reconciliation(self, *, limit: int = 10) -> list[Dict[str, Any]]:
         """Return accepted posts whose provider outcome still needs confirmation."""
         with connect_database(self.db_path) as conn:
@@ -1563,18 +1721,44 @@ class ContentAmplification:
 
         def write() -> None:
             with connect_database(self.db_path) as conn:
+                conn.row_factory = __import__("sqlite3").Row
                 if status == "ERROR":
-                    conn.execute(
-                        """UPDATE amplification_posts
-                           SET status = 'failed', provider_status = 'ERROR', last_error = ?, provider_permalink = ''
-                           WHERE id = ?""",
-                        (_text(error)[:500], int(post_id)),
+                    row = conn.execute(
+                        "SELECT attempts FROM amplification_posts WHERE id = ?",
+                        (int(post_id),),
+                    ).fetchone()
+                    attempts = int((row["attempts"] if row else 0) or 0) + 1
+                    kind = classify_publish_error(error, provider_status="ERROR")
+                    retry = (
+                        is_retryable_failure(kind)
+                        and attempts < max_attempts_for_failure(kind)
                     )
+                    if retry:
+                        conn.execute(
+                            """UPDATE amplification_posts
+                               SET status = 'queued', attempts = ?, provider_status = 'RETRYING',
+                                   last_error = ?, next_attempt_at = ?, provider_permalink = ''
+                               WHERE id = ?""",
+                            (
+                                attempts,
+                                _text(error)[:500],
+                                next_retry_at(attempts),
+                                int(post_id),
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE amplification_posts
+                               SET status = 'failed', attempts = ?, provider_status = 'ERROR',
+                                   last_error = ?, next_attempt_at = NULL, provider_permalink = ''
+                               WHERE id = ?""",
+                            (attempts, _text(error)[:500], int(post_id)),
+                        )
                 elif status == "POSTED":
                     conn.execute(
                         """UPDATE amplification_posts
                            SET status = 'sent', provider_status = 'POSTED', provider_post_id = ?,
-                               provider_permalink = ?, last_error = ''
+                               provider_permalink = ?, last_error = '', next_attempt_at = NULL
                            WHERE id = ?""",
                         (_text(provider_post_id)[:200], _text(provider_permalink)[:1000], int(post_id)),
                     )
@@ -1585,6 +1769,143 @@ class ContentAmplification:
                     )
                 conn.commit()
         _retry_locked(write)
+
+    def list_failed_posts(self, *, limit: int = 100) -> list[Dict[str, Any]]:
+        """Return failed posts with their failure kind and retry guidance."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = [dict(row) for row in conn.execute(
+                """SELECT id, episode_id, platform, campaign, status, attempts,
+                          last_error, created_at, sent_at, provider, provider_status,
+                          provider_post_id, provider_permalink
+                   FROM amplification_posts
+                   WHERE status = 'failed'
+                   ORDER BY id DESC LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()]
+        for row in rows:
+            kind = classify_publish_error(
+                row.get("last_error"), provider_status=str(row.get("provider_status") or "")
+            )
+            row["failure_kind"] = kind
+            row["retryable"] = is_retryable_failure(kind)
+        return rows
+
+    def retry_failed_posts(
+        self,
+        *,
+        post_ids: Optional[list[int]] = None,
+        platforms: Optional[list[str]] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        """Requeue failed posts, cancelling duplicates and already-published ones."""
+        selected_ids = {
+            int(value) for value in (post_ids or []) if str(value).strip().lstrip("-").isdigit()
+        }
+        selected_platforms = {
+            _text(value).lower() for value in (platforms or []) if _text(value)
+        }
+        requeued: list[Dict[str, Any]] = []
+        cancelled: list[Dict[str, Any]] = []
+        skipped: list[Dict[str, Any]] = []
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            if selected_ids:
+                placeholders = ",".join("?" for _ in selected_ids)
+                rows = conn.execute(
+                    f"""SELECT * FROM amplification_posts
+                        WHERE status = 'failed' AND id IN ({placeholders})
+                        ORDER BY id ASC""",
+                    tuple(sorted(selected_ids)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM amplification_posts
+                       WHERE status = 'failed'
+                       ORDER BY id ASC LIMIT ?""",
+                    (max(1, int(limit)),),
+                ).fetchall()
+            failed = [dict(row) for row in rows]
+            if selected_platforms:
+                eligible = [row for row in failed if str(row["platform"]).lower() in selected_platforms]
+            else:
+                eligible = failed
+            canonical_by_pair: Dict[tuple, int] = {}
+            for row in eligible:
+                pair = (int(row["episode_id"]), str(row["platform"]).lower())
+                post_id = int(row["id"])
+                platform = str(row["platform"]).lower()
+                already = conn.execute(
+                    """SELECT id, status FROM amplification_posts
+                       WHERE episode_id = ? AND lower(platform) = ?
+                         AND id != ?
+                         AND status IN ('sent', 'queued', 'sending')
+                       ORDER BY CASE status WHEN 'sent' THEN 0 ELSE 1 END, id
+                       LIMIT 1""",
+                    (int(row["episode_id"]), platform, post_id),
+                ).fetchone()
+                if already is not None:
+                    reason = (
+                        f"Superseded: this episode is already published or queued to {platform} "
+                        f"in post #{int(already['id'])}."
+                    )
+                    conn.execute(
+                        """UPDATE amplification_posts
+                           SET status = 'cancelled', last_error = ?, next_attempt_at = NULL
+                           WHERE id = ? AND status = 'failed'""",
+                        (reason, post_id),
+                    )
+                    cancelled.append({"id": post_id, "reason": reason})
+                    continue
+                if pair in canonical_by_pair:
+                    reason = (
+                        f"Duplicate failed attempt; the canonical retry is post #{canonical_by_pair[pair]}."
+                    )
+                    conn.execute(
+                        """UPDATE amplification_posts
+                           SET status = 'cancelled', last_error = ?, next_attempt_at = NULL
+                           WHERE id = ? AND status = 'failed'""",
+                        (reason, post_id),
+                    )
+                    cancelled.append({"id": post_id, "reason": reason})
+                    continue
+                canonical_by_pair[pair] = post_id
+                fitted = fit_platform_text(platform, str(row.get("text") or ""))
+                cursor = conn.execute(
+                    """UPDATE amplification_posts
+                       SET status = 'queued', attempts = 0, next_attempt_at = CURRENT_TIMESTAMP,
+                           last_error = '', provider = '', provider_status = '',
+                           provider_post_id = '', provider_permalink = '', sent_at = NULL,
+                           scheduled_for = NULL, text = ?
+                       WHERE id = ? AND status = 'failed'""",
+                    (fitted, post_id),
+                )
+                if cursor.rowcount:
+                    requeued.append({
+                        "id": post_id,
+                        "episode_id": int(row["episode_id"]),
+                        "platform": platform,
+                    })
+                else:
+                    skipped.append({"id": post_id, "reason": "Post was no longer failed."})
+            conn.commit()
+        if selected_platforms:
+            for row in failed:
+                if str(row["platform"]).lower() not in selected_platforms:
+                    skipped.append({
+                        "id": int(row["id"]),
+                        "reason": f"Platform filter excluded {row['platform']}.",
+                    })
+        return {
+            "requeued": requeued,
+            "cancelled": cancelled,
+            "skipped": skipped,
+            "counts": {
+                "requeued": len(requeued),
+                "cancelled": len(cancelled),
+                "skipped": len(skipped),
+            },
+        }
 
     def publish_status(self) -> Dict[str, Any]:
         """Return queue counts and recent publishing attempts for operators."""
@@ -1599,7 +1920,7 @@ class ContentAmplification:
             recent = [dict(row) for row in conn.execute(
                 """SELECT id, episode_id, platform, status, attempts, last_error, created_at, sent_at,
                           provider, provider_status, provider_post_id, provider_permalink,
-                          scheduled_for, copy_arm, art_arm, timing_arm, experiment_arm
+                          scheduled_for, copy_arm, art_arm, timing_arm, cta_arm, experiment_arm
                    FROM amplification_posts ORDER BY id DESC LIMIT 15"""
             ).fetchall()]
             today_row = conn.execute(
@@ -1656,7 +1977,12 @@ class ContentAmplification:
         activity: Optional[float],
         median_activity: float,
         links: Dict[str, str],
+        cta_arm: str = "listen_only",
     ) -> Dict[str, str]:
+        normalized_cta = plain_line(cta_arm).lower()
+        if normalized_cta not in EXPERIMENT_CTA_ARMS:
+            normalized_cta = "listen_only"
+        subscribe_cta = normalized_cta == "subscribe_alerts"
         guest_raw = plain_line(guest_name)
         guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
         is_series = guest_key in cls.SERIES_GUEST_LABELS
@@ -1744,64 +2070,103 @@ class ContentAmplification:
                 return tracked.split("/r/amplify?", 1)[0].rstrip("/") + f"/l/{episode_id}/{platform}"
             return tracked or "https://mirrortalkpodcast.com"
 
-        link_linkedin = short_link("linkedin")
-        link_facebook = short_link("facebook")
-        link_wordpress = short_link("wordpress")
-        link_threads = short_link("threads")
-        link_bluesky = short_link("bluesky")
-        link_x = short_link("x")
-        link_youtube = short_link("youtube")
+        link_linkedin = _with_cta_arm(short_link("linkedin"), normalized_cta)
+        link_facebook = _with_cta_arm(short_link("facebook"), normalized_cta)
+        link_wordpress = _with_cta_arm(short_link("wordpress"), normalized_cta)
+        link_threads = _with_cta_arm(short_link("threads"), normalized_cta)
+        link_bluesky = _with_cta_arm(short_link("bluesky"), normalized_cta)
+        link_x = _with_cta_arm(short_link("x"), normalized_cta)
+        link_youtube = _with_cta_arm(short_link("youtube"), normalized_cta)
+        link_newsletter = _with_cta_arm(short_link("guest"), normalized_cta)
 
+        instagram_cta = (
+            "🎧 Listen to the full conversation and subscribe for episode alerts — link in bio."
+            if subscribe_cta else "🎧 Listen to the full conversation — link in bio."
+        )
         instagram_parts = [f"“{hook}”" if hook and not hook.startswith("“") else hook]
         identity_line = series_line if is_series else guest_line
         if identity_line:
             instagram_parts.append(identity_line)
         if body:
             instagram_parts.append(body)
-        instagram_parts.append("🎧 Listen to the full conversation — link in bio.")
+        instagram_parts.append(instagram_cta)
         instagram = "\n\n".join(part for part in instagram_parts if part) + f"\n\n{hashtags(4)}"
 
-        tiktok_parts = [hook, guest_line or series_line, "Full conversation — link in bio."]
+        tiktok_cta = (
+            "Listen + subscribe for episode alerts — link in bio."
+            if subscribe_cta else "Full conversation — link in bio."
+        )
+        tiktok_parts = [hook, guest_line or series_line, tiktok_cta]
         tiktok = "\n\n".join(part for part in tiktok_parts if part) + f"\n\n{hashtags(3)}"
 
         identity_line = series_line if is_series else guest_line
         linkedin_body = body or (
             f"A grounded conversation about {category_label.lower() if category_label else 'the human questions behind the work'}."
         )
+        linkedin_cta = (
+            f"If this topic is close to your work, listen here and subscribe for episode alerts: {link_linkedin}"
+            if subscribe_cta else f"If this topic is close to your work, listen here: {link_linkedin}"
+        )
         linkedin = (
             f"{hook}\n\n"
             + (f"{identity_line}\n\n" if identity_line else "")
             + f"{linkedin_body}\n\n"
-            f"If this topic is close to your work, listen here: {link_linkedin}\n\n"
+            f"{linkedin_cta}\n\n"
             f"{hashtags(3)}"
         )
-        facebook_parts = [hook, series_line or guest_line, body, f"Listen here: {link_facebook}"]
+        facebook_cta = (
+            f"Listen and subscribe for episode alerts: {link_facebook}"
+            if subscribe_cta else f"Listen here: {link_facebook}"
+        )
+        facebook_parts = [hook, series_line or guest_line, body, facebook_cta]
         facebook = "\n\n".join(part for part in facebook_parts if part) + f"\n\n{hashtags(3)}"
-        threads_parts = [hook, series_line or guest_line, body[:160] if body else "", f"Listen: {link_threads}"]
+        threads_cta = (
+            f"Listen + subscribe for episode alerts: {link_threads}"
+            if subscribe_cta else f"Listen: {link_threads}"
+        )
+        threads_parts = [hook, series_line or guest_line, body[:160] if body else "", threads_cta]
         threads = "\n\n".join(part for part in threads_parts if part) + f"\n\n{hashtags(2)}"
-        bluesky_suffix = f" Listen: {link_bluesky} #MirrorTalk"
+        bluesky_suffix = (
+            f" Listen + subscribe for alerts: {link_bluesky} #MirrorTalk"
+            if subscribe_cta else f" Listen: {link_bluesky} #MirrorTalk"
+        )
         bluesky_prefix = " ".join(f"{hook} {series_line or guest_line} {body[:70] if body else ''}".split())
         bluesky = (bluesky_prefix[: max(0, 300 - len(bluesky_suffix))].rstrip() + bluesky_suffix)[:300]
-        x_suffix = f" Listen: {link_x}"
+        x_suffix = (
+            f" Listen + subscribe for alerts: {link_x}"
+            if subscribe_cta else f" Listen: {link_x}"
+        )
         x_thread = (hook[: max(0, 280 - len(x_suffix))].rstrip() + x_suffix)[:280]
+        youtube_cta = (
+            f"Listen or watch, and subscribe for episode alerts: {link_youtube}"
+            if subscribe_cta else f"Listen or watch: {link_youtube}"
+        )
         youtube = (
             f"{title}\n\n"
             f"{body or summary or hook}\n\n"
             f"{series_line + ' ' if series_line else ''}"
-            f"Listen or watch: {link_youtube}\n\n"
+            f"{youtube_cta}\n\n"
             "Mirror Talk: Soulful Conversations explores faith, resilience, purpose, relationships, "
             "healing, and personal growth through honest, human conversations."
+        )
+        newsletter_cta = (
+            f"Listen and subscribe for episode alerts: {link_newsletter}"
+            if subscribe_cta else f"Listen: {link_newsletter}"
         )
         newsletter = (
             f"{hook}\n\n"
             f"{body or summary}\n\n"
-            f"Listen: {short_link('guest')}"
+            f"{newsletter_cta}"
+        )
+        wordpress_cta = (
+            f"Listen to the full conversation with {guest or 'our guest'} and subscribe for episode alerts: {link_wordpress}"
+            if subscribe_cta else f"Listen to the full conversation with {guest or 'our guest'}: {link_wordpress}"
         )
         wordpress = (
             f"{hook}\n\n"
             f"{body or summary}\n\n"
             f"{series_line + ' ' if series_line else ''}"
-            f"Listen to the full conversation with {guest or 'our guest'}: {link_wordpress}"
+            f"{wordpress_cta}"
         ).strip()
         guest_kit = (
             f"Guest co-promotion kit for {guest or guest_raw or 'our guest'}:\n\n"
@@ -1927,6 +2292,20 @@ class ContentAmplification:
                 )
             }
             click_by_platform = click_performance["by_episode"].get(episode_id, {})
+            cta_variants = {
+                arm: self._drafts(
+                    record,
+                    copy_assist,
+                    title=title,
+                    guest_name=guest_name,
+                    category=category,
+                    activity=activity,
+                    median_activity=category_median,
+                    links=tracked_links,
+                    cta_arm=arm,
+                )
+                for arm in EXPERIMENT_CTA_ARMS
+            }
             opportunities.append({
                 "episode_id": episode_id,
                 "title": title,
@@ -1946,16 +2325,8 @@ class ContentAmplification:
                 "tracked_links": tracked_links,
                 "clicks": click_by_platform,
                 "click_total": sum(click_by_platform.values()),
-                "drafts": self._drafts(
-                    record,
-                    copy_assist,
-                    title=title,
-                    guest_name=guest_name,
-                    category=category,
-                    activity=activity,
-                    median_activity=category_median,
-                    links=tracked_links,
-                ),
+                "drafts": cta_variants["listen_only"],
+                "cta_variants": cta_variants,
             })
         opportunities.sort(key=lambda item: (-item["score"], item["title"]))
         return {

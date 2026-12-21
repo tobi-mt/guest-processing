@@ -7,6 +7,7 @@ date through the following Monday, across the connected platforms.
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -524,6 +525,73 @@ class SocialStudio:
                 ),
             )
             conn.commit()
+
+    def hold_post(self, post_id: int, *, error: str, retry_minutes: int = 60) -> None:
+        """Return a claimed post to the queue without burning retry attempts."""
+        next_attempt = (
+            datetime.now(timezone.utc) + timedelta(minutes=max(1, int(retry_minutes)))
+        ).replace(microsecond=0).isoformat()
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE social_clip_posts
+                   SET status='scheduled',
+                       attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                       last_error=?, next_attempt_at=?
+                   WHERE id=? AND status='sending'""",
+                (_clean(error)[:500], next_attempt, int(post_id)),
+            )
+            conn.commit()
+
+    def release_holds(self, platform: str) -> int:
+        """Make held posts due immediately once the platform reconnects."""
+        with connect_database(self.db_path) as conn:
+            cursor = conn.execute(
+                """UPDATE social_clip_posts
+                   SET next_attempt_at=NULL, last_error=''
+                   WHERE platform=? AND status='scheduled'
+                     AND last_error LIKE 'Holding %'""",
+                (_clean(platform).lower(),),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0)
+
+    def requeue_failed_post(self, post_id: int, *, actor: str) -> Dict[str, Any]:
+        """Requeue one failed post with fresh attempts and an audit trail."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            row = conn.execute(
+                "SELECT * FROM social_clip_posts WHERE id=?", (int(post_id),)
+            ).fetchone()
+            if not row:
+                raise SocialStudioError("Post not found.")
+            if str(row["status"]) != "failed":
+                raise SocialStudioError("Only failed posts can be requeued.")
+            now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            conn.execute(
+                """UPDATE social_clip_posts
+                   SET status='scheduled', attempts=0, next_attempt_at=NULL, last_error='',
+                       provider_post_id='', provider_permalink='', scheduled_for=?
+                   WHERE id=? AND status='failed'""",
+                (now, int(post_id)),
+            )
+            conn.execute(
+                """INSERT INTO audit_events
+                   (entity_type, entity_id, event_type, actor, source, reason, before_json, after_json)
+                   VALUES ('social_clip_post', ?, 'requeued', ?, 'social_studio', ?, ?, ?)""",
+                (
+                    str(int(post_id)), str(actor or "operator")[:120],
+                    "Manual requeue of failed post",
+                    json.dumps(dict(row), ensure_ascii=False, sort_keys=True, default=str),
+                    json.dumps({"status": "scheduled", "scheduled_for": now}, ensure_ascii=False, sort_keys=True),
+                ),
+            )
+            conn.commit()
+        return {
+            "id": int(post_id),
+            "status": "scheduled",
+            "platform": str(row["platform"]),
+            "scheduled_for": now,
+        }
 
     def recent_posted(self, *, limit: int = 20) -> list[Dict[str, Any]]:
         with connect_database(self.db_path) as conn:

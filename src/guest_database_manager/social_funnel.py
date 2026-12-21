@@ -162,6 +162,7 @@ class FunnelStore:
     def subscribe(
         self, *, email: Any, name: Any = "", episode_id: int = 0,
         source: str = "listen-page", visitor_hash: str = "", is_bot: bool = False,
+        campaign: str = "newsletter", cta_arm: str = "",
     ) -> Dict[str, Any]:
         if is_bot:
             return {"status": "ignored"}
@@ -170,6 +171,10 @@ class FunnelStore:
             raise ValueError("Enter a valid email address.")
         normalized = normalize_email(address)
         subscriber_name = plain_line(name)[:160]
+        resolved_campaign = plain_line(campaign)[:120] or "newsletter"
+        resolved_cta_arm = plain_line(cta_arm).lower()
+        if resolved_cta_arm not in {"listen_only", "subscribe_alerts"}:
+            resolved_cta_arm = ""
         created = False
         with connect_database(self.db_path) as conn:
             existing = conn.execute(
@@ -196,19 +201,23 @@ class FunnelStore:
                     ),
                 )
                 created = True
+            signup_meta = {
+                "source": plain_line(source)[:80],
+                "subscriber_new": created,
+                "email_domain": normalized.split("@", 1)[-1],
+            }
+            if resolved_cta_arm:
+                signup_meta["cta_arm"] = resolved_cta_arm
             conn.execute(
                 """INSERT INTO funnel_events
                    (event_type, episode_id, platform, campaign, target, visitor_hash,
                     is_bot, is_unique, metadata_json)
-                   VALUES ('email_signup', ?, 'email', 'newsletter', 'listen-page', ?, 0, ?, ?)""",
+                   VALUES ('email_signup', ?, 'email', ?, 'listen-page', ?, 0, ?, ?)""",
                 (
                     int(episode_id) if episode_id else None,
+                    resolved_campaign,
                     plain_line(visitor_hash)[:64], 1 if created else 0,
-                    json.dumps({
-                        "source": plain_line(source)[:80],
-                        "subscriber_new": created,
-                        "email_domain": normalized.split("@", 1)[-1],
-                    }, ensure_ascii=False),
+                    json.dumps(signup_meta, ensure_ascii=False),
                 ),
             )
             count = int(conn.execute(
@@ -292,9 +301,14 @@ class FunnelStore:
 
 def render_listen_page(
     record: Dict[str, Any], *, platform_links: Dict[str, str], subscribed: bool = False,
+    cta_arm: str = "", campaign: str = "",
 ) -> str:
     """Render the lightweight owned-audience listen/landing page."""
     episode_id = int(record.get("id") or 0)
+    resolved_cta_arm = plain_line(cta_arm).lower()
+    if resolved_cta_arm not in {"listen_only", "subscribe_alerts"}:
+        resolved_cta_arm = ""
+    resolved_campaign = plain_line(campaign)[:120]
     title = plain_line(
         record.get("published_title") or record.get("episode_title") or "Mirror Talk"
     ) or "Mirror Talk"
@@ -389,6 +403,8 @@ footer {{ margin-top:32px; color:#b9a9a0; font-size:13px; }}
     <form method="post" action="/api/newsletter/subscribe">
       <input type="hidden" name="episode_id" value="{episode_id}">
       <input type="hidden" name="source" value="listen-page">
+      {f'<input type="hidden" name="cta_arm" value="{html_escape(resolved_cta_arm, quote=True)}">' if resolved_cta_arm else ''}
+      {f'<input type="hidden" name="campaign" value="{html_escape(resolved_campaign, quote=True)}">' if resolved_campaign else ''}
       <input type="text" name="name" placeholder="First name (optional)" autocomplete="given-name" maxlength="160">
       <input type="email" name="email" placeholder="Your email address" autocomplete="email" required maxlength="254">
       <button class="button" type="submit">Subscribe by email</button>

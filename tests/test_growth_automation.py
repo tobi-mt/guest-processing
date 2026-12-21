@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from threading import Thread
 import sqlite3
 import time
@@ -235,6 +236,7 @@ def test_pack_queue_assigns_copy_art_and_timing_arms(temp_db, monkeypatch):
     assert rows[0]["copy_arm"] in {"editorial", "curiosity"}
     assert rows[0]["art_arm"] in {"framed", "immersive"}
     assert rows[0]["timing_arm"] == "immediate"
+    assert rows[0]["cta_arm"] in {"listen_only", "subscribe_alerts"}
     assert all(row["experiment_arm"] for row in rows)
     assert all(row["scheduled_for"] is None for row in rows)
     assert len(amplifier.claim_due_posts(limit=4)) == 4
@@ -256,6 +258,135 @@ def test_pack_queue_assigns_copy_art_and_timing_arms(temp_db, monkeypatch):
         ).fetchall()]
     assert timed_rows[0]["timing_arm"] in {"evening", "morning"}
     assert all(row["scheduled_for"] for row in timed_rows)
+
+
+def test_cta_experiment_arm_applies_variant_and_attributes_email_signup(temp_db, monkeypatch):
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(service)
+    amplifier = service.content_amplification
+    arm = amplifier.assign_experiment_arms(episode["id"])["cta_arm"]
+    assert arm in {"listen_only", "subscribe_alerts"}
+    other_arm = "subscribe_alerts" if arm == "listen_only" else "listen_only"
+
+    with running_server(temp_db.db_path) as base_url:
+        links = {
+            platform: f"{base_url}/l/{episode['id']}/{platform}"
+            for platform in ("linkedin", "x")
+        }
+        drafts = {platform: f"Base {platform}" for platform in links}
+        cta_variants = {
+            arm: {platform: f"{arm} variant {platform}" for platform in links},
+            other_arm: {platform: f"{other_arm} variant {platform}" for platform in links},
+        }
+        queued = amplifier.queue_auto_publish(
+            [{
+                "episode_id": episode["id"], "score": 95,
+                "drafts": drafts, "cta_variants": cta_variants, "tracked_links": links,
+            }],
+            allowed_platforms=list(links), min_score=85, daily_limit=1,
+        )
+        assert queued["queued"] == 2
+        with temp_db._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(row) for row in conn.execute(
+                "SELECT platform, text, tracked_link, cta_arm FROM amplification_posts WHERE episode_id=?",
+                (episode["id"],),
+            ).fetchall()]
+        assert {row["cta_arm"] for row in rows} == {arm}
+        assert all(arm in row["text"] for row in rows)
+        assert all(f"cta_arm={arm}" in row["tracked_link"] for row in rows)
+
+        browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36"
+        session = requests.Session()
+        session.headers["User-Agent"] = browser
+        short = session.get(
+            f"{base_url}/l/{episode['id']}/linkedin",
+            params={"cta_arm": "subscribe_alerts"},
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert short.status_code == 302
+        assert "cta_arm=subscribe_alerts" in short.headers["Location"]
+        click = session.get(base_url + short.headers["Location"], allow_redirects=False, timeout=10)
+        assert click.status_code == 302
+        assert "cta_arm=subscribe_alerts" in click.headers["Location"]
+        landing = session.get(base_url + click.headers["Location"], timeout=10)
+        assert landing.status_code == 200
+        assert 'name="cta_arm" value="subscribe_alerts"' in landing.text
+        signup = session.post(
+            f"{base_url}/api/newsletter/subscribe",
+            data={
+                "email": "cta-listener@example.com",
+                "name": "CTA Listener",
+                "episode_id": episode["id"],
+                "source": "listen-page",
+                "campaign": f"amplify_episode_{episode['id']}",
+                "cta_arm": "subscribe_alerts",
+            },
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert signup.status_code == 302
+        assert "subscribed=1" in signup.headers["Location"]
+
+    with temp_db._connect() as conn:
+        conn.row_factory = sqlite3.Row
+        signal = conn.execute(
+            """SELECT metric, value, arm, meta_json FROM growth_signals
+               WHERE entity_type='newsletter_signup' ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        funnel = conn.execute(
+            """SELECT campaign, metadata_json FROM funnel_events
+               WHERE event_type='email_signup' ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+    assert signal is not None
+    assert signal["metric"] == "email_subscribers_gained"
+    assert signal["value"] == 1.0
+    assert signal["arm"] == "subscribe_alerts"
+    assert '"cta_arm": "subscribe_alerts"' in signal["meta_json"]
+    assert funnel["campaign"] == f"amplify_episode_{episode['id']}"
+    assert '"cta_arm": "subscribe_alerts"' in funnel["metadata_json"]
+
+
+def test_amplification_worker_holds_linkedin_when_disconnected(temp_db, monkeypatch):
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "true")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "linkedin")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "1")
+    monkeypatch.setenv("BUNDLE_SOCIAL_API_KEY", "key")
+    monkeypatch.setenv("BUNDLE_SOCIAL_TEAM_ID", "team")
+    monkeypatch.delenv("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", raising=False)
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(service)
+    service.content_amplification.queue_auto_publish(
+        [{
+            "episode_id": episode["id"], "score": 95,
+            "drafts": {"linkedin": "Held LinkedIn draft"},
+            "tracked_links": {"linkedin": "https://example.com/held?utm_source=linkedin"},
+        }],
+        allowed_platforms=["linkedin"], min_score=85, daily_limit=1,
+    )
+    service.start_amplification_publish_worker(interval_seconds=60)
+    try:
+        row = None
+        for _ in range(80):
+            with temp_db._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT status, provider_status, attempts, last_error, next_attempt_at FROM amplification_posts WHERE episode_id=?",
+                    (episode["id"],),
+                ).fetchone()
+            if row and row["provider_status"] == "HELD":
+                break
+            time.sleep(0.05)
+    finally:
+        service.stop_amplification_publish_worker()
+    assert row is not None
+    assert row["status"] == "queued"
+    assert row["provider_status"] == "HELD"
+    assert row["attempts"] == 0
+    assert row["last_error"].startswith("Holding LinkedIn")
+    assert row["next_attempt_at"]
+    assert service.content_amplification.release_holds("linkedin") == 1
 
 
 def test_catalog_reconciliation_and_metadata_hygiene_repair_safe_gaps(temp_db):

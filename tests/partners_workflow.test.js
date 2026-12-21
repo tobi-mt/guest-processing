@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {stageFor, matchesFilters, nextStepFor} = require('../src/guest_database_manager/static/partners-workflow.js');
+const {stageFor, matchesFilters, nextStepFor, sortProspects} = require('../src/guest_database_manager/static/partners-workflow.js');
 
 const base = {
   organisation_name: 'Hope Press',
@@ -57,4 +57,33 @@ test('next best action matches the stage and never skips approval', () => {
     nextStepFor({...base, contact_name: 'Ava', contact_research: [{}], readiness: {needs_independent_source: false}, drafts: [{status: 'draft'}]}, {hasTemplates: true}),
     {action: 'open', label: 'Review pitch'},
   );
+});
+
+test('advanced filters combine partner type, recipient state, and searchable candidates', () => {
+  const prospect = {
+    ...base,
+    partner_type: 'wellbeing',
+    contact_candidates: [{contact_name: 'Jordan Lee', contact_email: 'jordan@hope.example', role_title: 'Programme Director'}],
+  };
+  assert.equal(matchesFilters(prospect, '', 'all', {partner_type: 'wellbeing'}), true);
+  assert.equal(matchesFilters(prospect, '', 'all', {partner_type: 'charity'}), false);
+  assert.equal(matchesFilters(prospect, '', 'all', {recipient: 'has_candidates'}), true);
+  assert.equal(matchesFilters(prospect, '', 'all', {recipient: 'needs_recipient'}), true);
+  assert.equal(matchesFilters(prospect, 'jordan', 'all'), true);
+  assert.equal(matchesFilters({...prospect, contact_name: 'Ava'}, '', 'all', {recipient: 'has_recipient'}), true);
+  assert.equal(matchesFilters(prospect, '', 'all', {recipient: 'has_recipient'}), false);
+});
+
+test('sortProspects orders by fit, recency, name, confidence, and next step', () => {
+  const items = [
+    {id: 1, organisation_name: 'Zeta', partner_type: 'other', fit_score: 72, confidence: 'high', updated_at: '2026-12-01', contact_name: 'Ava', contact_research: [{}], readiness: {needs_independent_source: false}},
+    {id: 2, organisation_name: 'Alpha', partner_type: 'wellbeing', fit_score: 88, confidence: 'low', updated_at: '2026-12-03', contact_name: ''},
+    {id: 3, organisation_name: 'Mid', partner_type: 'charity', fit_score: 88, confidence: 'medium', updated_at: '2026-12-02', contact_name: 'Ben'},
+  ];
+  assert.deepEqual(sortProspects(items, 'fit').map((item) => item.id), [2, 3, 1]);
+  assert.deepEqual(sortProspects(items, 'recent').map((item) => item.id), [2, 3, 1]);
+  assert.deepEqual(sortProspects(items, 'name').map((item) => item.id), [2, 3, 1]);
+  assert.deepEqual(sortProspects(items, 'confidence').map((item) => item.id), [1, 3, 2]);
+  assert.deepEqual(sortProspects(items, 'stage').map((item) => item.id), [2, 3, 1]);
+  assert.deepEqual(sortProspects(items, 'fit_asc').map((item) => item.id), [1, 3, 2]);
 });

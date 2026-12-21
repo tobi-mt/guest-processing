@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import json
 import os
+import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
-from html import escape
+from html import escape, unescape
 from io import StringIO
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlsplit
 
 from guest_database_manager.db_connection import connect_database
-from guest_database_manager.social_funnel import FunnelStore, is_valid_subscriber_email, normalize_email
+from guest_database_manager.social_funnel import (
+    FunnelStore,
+    is_bot_user_agent,
+    is_valid_subscriber_email,
+    normalize_email,
+)
 from guest_database_manager.social_text import plain_line
 from guest_database_manager.newsletter_editorial import (
     build_issue_plan,
@@ -29,6 +37,10 @@ MAX_CAMPAIGN_BODY = 50_000
 PUBLIC_URL_ENV = "MIRROR_TALK_PUBLIC_URL"
 DEFAULT_PUBLIC_URL = "https://guest-processing-production.up.railway.app"
 SEND_DELAY_ENV = "MIRROR_TALK_NEWSLETTER_SEND_DELAY_SECONDS"
+TRACKING_SECRET_ENV = "MIRROR_TALK_NEWSLETTER_TRACKING_SECRET"
+RESEND_WEBHOOK_SECRET_ENV = "MIRROR_TALK_RESEND_WEBHOOK_SECRET"
+_LINK_HREF_RE = re.compile(r'(<a\b[^>]*?\bhref\s*=\s*)(["\'])(.*?)\2', re.IGNORECASE | re.DOTALL)
+_URL_RE = re.compile(r'https?://[^\s<>"\']+')
 
 WORDPRESS_ACTIVE_STATUSES = {"subscribed", "subscriber", "active"}
 WORDPRESS_SUPPRESSION_STATUSES = {
@@ -445,16 +457,20 @@ class NewsletterService:
         stats["guest_sync"] = self.sync_guest_opt_ins(actor=actor)
         return stats
 
-    def suppress_email(self, email: str, *, reason: str = "manual_do_not_send", actor: str = "operator") -> Dict[str, Any]:
+    def suppress_email(
+        self, email: str, *, reason: str = "manual_do_not_send",
+        actor: str = "operator", source: str = "dashboard",
+    ) -> Dict[str, Any]:
         address = str(email or "").strip()
         if not is_valid_subscriber_email(address):
             raise NewsletterError("Enter a valid email address to suppress.")
         normalized = normalize_email(address)
         safe_reason = plain_line(reason)[:120] or "manual_do_not_send"
+        safe_source = plain_line(source)[:80] or "dashboard"
         with connect_database(self.db_path) as conn:
             created = self._suppress_conn(
                 conn, email=address, normalized=normalized,
-                reason=safe_reason, source="dashboard", actor=actor,
+                reason=safe_reason, source=safe_source, actor=actor,
             )
             self._audit(
                 conn, entity_type="newsletter_suppression", entity_id=normalized,
@@ -735,6 +751,37 @@ class NewsletterService:
                     return None
                 return round(numerator * 100.0 / denominator, 1)
 
+            event_totals = {
+                "open": {"total": 0, "unique": 0},
+                "click": {"total": 0, "unique": 0},
+                "bounce": {"total": 0, "unique": 0},
+                "complaint": {"total": 0, "unique": 0},
+            }
+            for row in conn.execute(
+                """SELECT event_type, COUNT(*) AS total,
+                          COUNT(DISTINCT recipient_id) AS unique_recipients
+                   FROM newsletter_email_events GROUP BY event_type"""
+            ):
+                key = str(row["event_type"])
+                if key in event_totals:
+                    event_totals[key] = {
+                        "total": int(row["total"] or 0),
+                        "unique": int(row["unique_recipients"] or 0),
+                    }
+            campaign_events: Dict[int, Dict[str, Dict[str, int]]] = {}
+            for row in conn.execute(
+                """SELECT campaign_id, event_type, COUNT(*) AS total,
+                          COUNT(DISTINCT recipient_id) AS unique_recipients
+                   FROM newsletter_email_events
+                   WHERE campaign_id IS NOT NULL
+                   GROUP BY campaign_id, event_type"""
+            ):
+                campaign_id_value = int(row["campaign_id"])
+                campaign_events.setdefault(campaign_id_value, {})[str(row["event_type"])] = {
+                    "total": int(row["total"] or 0),
+                    "unique": int(row["unique_recipients"] or 0),
+                }
+
             recent_campaigns = []
             for row in conn.execute(
                 """SELECT id, name, subject, status, kind, issue_key, total_recipients,
@@ -742,8 +789,18 @@ class NewsletterService:
                    FROM newsletter_campaigns ORDER BY id DESC LIMIT 10"""
             ).fetchall():
                 item = dict(row)
-                campaign_attempted = int(item.get("sent_count") or 0) + int(item.get("failed_count") or 0)
-                item["delivery_rate_pct"] = rate(int(item.get("sent_count") or 0), campaign_attempted)
+                sent_count = int(item.get("sent_count") or 0)
+                campaign_attempted = sent_count + int(item.get("failed_count") or 0)
+                item["delivery_rate_pct"] = rate(sent_count, campaign_attempted)
+                events = campaign_events.get(int(item["id"]), {})
+                opens_unique = int((events.get("open") or {}).get("unique", 0))
+                clicks_unique = int((events.get("click") or {}).get("unique", 0))
+                item["unique_opens"] = opens_unique
+                item["unique_clicks"] = clicks_unique
+                item["bounces"] = int((events.get("bounce") or {}).get("total", 0))
+                item["complaints"] = int((events.get("complaint") or {}).get("total", 0))
+                item["open_rate_pct"] = rate(opens_unique, sent_count)
+                item["click_rate_pct"] = rate(clicks_unique, sent_count)
                 recent_campaigns.append(item)
 
             issue_by_type: Dict[str, int] = {}
@@ -790,6 +847,17 @@ class NewsletterService:
                 "recipients": recipient_counts,
                 "delivery_rate_pct": rate(recipient_counts["sent"], attempted),
                 "failure_rate_pct": rate(recipient_counts["failed"], attempted),
+                "engagement": {
+                    "unique_opens": event_totals["open"]["unique"],
+                    "total_opens": event_totals["open"]["total"],
+                    "unique_clicks": event_totals["click"]["unique"],
+                    "total_clicks": event_totals["click"]["total"],
+                    "bounces": event_totals["bounce"]["total"],
+                    "complaints": event_totals["complaint"]["total"],
+                    "open_rate_pct": rate(event_totals["open"]["unique"], recipient_counts["sent"]),
+                    "click_rate_pct": rate(event_totals["click"]["unique"], recipient_counts["sent"]),
+                    "click_to_open_rate_pct": rate(event_totals["click"]["unique"], event_totals["open"]["unique"]),
+                },
                 "recent": recent_campaigns,
             },
             "issues": {
@@ -798,10 +866,14 @@ class NewsletterService:
                 "by_status": issue_by_status,
             },
             "funnel": funnel,
+            "tracking": {
+                "resend_webhook_configured": self.resend_webhook_configured(),
+            },
             "notes": (
                 "Audience and delivery metrics are aggregate only; no subscriber email addresses are "
-                "included. Funnel events are unique, first-party, and bot-filtered. Email open tracking "
-                "is not enabled."
+                "included. Funnel events are unique, first-party, and bot-filtered. Newsletter opens "
+                "and clicks are first-party; image-blocking or prefetching clients can affect open counts. "
+                "Bounces and complaints are recorded from verified Resend webhooks."
             ),
         }
 
@@ -1036,6 +1108,63 @@ class NewsletterService:
             "body_html": preview_html,
         }
 
+    def send_test_issue(
+        self, issue_type: str = "weekly", *, to_email: str, actor: str = "operator",
+    ) -> Dict[str, Any]:
+        """Send one rendered test issue to an operator address without creating a campaign."""
+        address = str(to_email or "").strip()
+        if not is_valid_subscriber_email(address):
+            raise NewsletterError("Enter a valid email address for the test send.")
+        issue_type = str(issue_type or "weekly").strip().casefold()
+        if issue_type not in {"weekly", "monthly"}:
+            raise NewsletterError("Test issue type must be weekly or monthly.")
+        manager = self._email_manager()
+        if not manager or not manager.is_configured():
+            raise NewsletterError("Email delivery is not configured on the server.")
+        manager.cc_email = None
+        manager.bcc_email = None
+        preview = self.preview_issue(issue_type)
+        subject = "[TEST] " + self._clean_subject(preview.get("subject") or "Mirror Talk newsletter")[:190]
+        try:
+            sent = bool(manager.send_email(
+                address,
+                subject,
+                str(preview.get("body_text") or ""),
+                html_body=str(preview.get("body_html") or "") or None,
+                idempotency_key=f"newsletter-test:{issue_type}:{secrets.token_hex(8)}",
+            ))
+            error = "" if sent else str(getattr(manager, "last_error", "") or "Provider rejected the test email.")
+            provider_message_id = str(getattr(manager, "last_provider_message_id", "") or "") if sent else ""
+        except Exception as exc:  # noqa: BLE001 - provider errors are reported safely
+            sent = False
+            provider_message_id = ""
+            error = str(exc).strip()[:300] or exc.__class__.__name__
+        local, _, domain = address.partition("@")
+        masked = f"{local[:1]}***@{domain}" if domain else "***"
+        with connect_database(self.db_path) as conn:
+            self._audit(
+                conn, entity_type="newsletter_automation", entity_id=1,
+                event_type="test_issue_sent" if sent else "test_issue_failed",
+                actor=actor, reason=error,
+                after={
+                    "issue_type": issue_type,
+                    "issue_key": preview.get("issue_key"),
+                    "to_email": masked,
+                    "provider_message_id": provider_message_id,
+                },
+            )
+            conn.commit()
+        if not sent:
+            raise NewsletterError(error or "The test email could not be sent.")
+        return {
+            "status": "sent",
+            "to_email": address,
+            "issue_type": issue_type,
+            "issue_key": preview.get("issue_key"),
+            "subject": subject,
+            "provider_message_id": provider_message_id,
+        }
+
     def _create_autonomous_issue(
         self, conn, *, plan: Dict[str, Any], rendered: Dict[str, str], now: datetime, actor: str,
     ) -> int:
@@ -1256,6 +1385,238 @@ class NewsletterService:
             .replace("{{unsubscribe_url}}", unsubscribe_url)
         )
 
+    @staticmethod
+    def _tracking_secret() -> str:
+        for name in (
+            TRACKING_SECRET_ENV,
+            "MIRROR_TALK_SOCIAL_TOKEN_KEY",
+            "MIRROR_TALK_DASHBOARD_SESSION_SECRET",
+        ):
+            value = str(os.environ.get(name, "")).strip()
+            if value:
+                return value
+        return "mirror-talk-newsletter-tracking-v1"
+
+    def tracking_signature(
+        self, kind: str, campaign_id: int, recipient_id: int, target: str = "",
+    ) -> str:
+        message = f"{kind}|{int(campaign_id)}|{int(recipient_id)}|{str(target or '')}"
+        return hmac.new(
+            self._tracking_secret().encode("utf-8"),
+            message.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:40]
+
+    def tracking_url(
+        self, kind: str, campaign_id: int, recipient_id: int, target: str = "",
+    ) -> str:
+        params: Dict[str, str] = {
+            "c": str(int(campaign_id)),
+            "r": str(int(recipient_id)),
+        }
+        if target:
+            params["u"] = str(target)
+        params["s"] = self.tracking_signature(kind, campaign_id, recipient_id, target)
+        return f"{self._base_url()}/api/newsletter/track/{kind}?{urlencode(params)}"
+
+    def verify_tracking_signature(
+        self, kind: str, campaign_id: int, recipient_id: int, signature: str, target: str = "",
+    ) -> bool:
+        expected = self.tracking_signature(kind, campaign_id, recipient_id, target)
+        return bool(signature) and hmac.compare_digest(expected, str(signature))
+
+    def _manual_html(self, plain_body: str, manager: Any) -> str:
+        builder = getattr(manager, "_build_html_body", None)
+        if callable(builder):
+            try:
+                candidate = str(builder(plain_body) or "")
+                if candidate.strip():
+                    return candidate
+            except Exception:
+                pass
+        paragraphs = []
+        for block in str(plain_body or "").split("\n\n"):
+            if not block.strip():
+                continue
+            pieces: list[str] = []
+            cursor = 0
+            for match in _URL_RE.finditer(block):
+                raw = match.group(0)
+                href = raw.rstrip(".,;:!?)]}")
+                trailing = raw[len(href):]
+                pieces.append(escape(block[cursor:match.start()]))
+                if href:
+                    pieces.append(
+                        f'<a href="{escape(href, quote=True)}" style="color:#b45309;">{escape(href)}</a>'
+                    )
+                pieces.append(escape(trailing))
+                cursor = match.end()
+            pieces.append(escape(block[cursor:]))
+            paragraphs.append(
+                '<p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#3f302a;">'
+                + "".join(pieces).replace("\n", "<br>")
+                + "</p>"
+            )
+        return (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
+            '<body style="margin:0;padding:24px;background:#f4efe9;">'
+            '<div style="max-width:620px;margin:0 auto;background:#fffaf3;border:1px solid #e5d9cd;'
+            'border-radius:16px;padding:24px;font-family:Arial,sans-serif;">'
+            + "".join(paragraphs)
+            + "</div></body></html>"
+        )
+
+    def _instrument_html(
+        self, html_body: str, *, campaign_id: int, recipient_id: int,
+    ) -> str:
+        """Rewrite HTML links and append a 1x1 open pixel for first-party tracking."""
+        source = str(html_body or "")
+        if not source.strip():
+            return ""
+
+        def rewrite_link(match: re.Match[str]) -> str:
+            prefix, quote_char, raw_href = match.groups()
+            href = unescape(raw_href).strip()
+            if not href or href.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
+                return match.group(0)
+            try:
+                parts = urlsplit(href)
+            except ValueError:
+                return match.group(0)
+            if parts.scheme not in {"http", "https"} or not parts.netloc:
+                return match.group(0)
+            if (
+                "/newsletter/unsubscribe" in parts.path
+                or "/api/newsletter/track/" in parts.path
+            ):
+                return match.group(0)
+            tracked = self.tracking_url("click", campaign_id, recipient_id, target=href)
+            return f"{prefix}{quote_char}{escape(tracked, quote=True)}{quote_char}"
+
+        rewritten = _LINK_HREF_RE.sub(rewrite_link, source)
+        pixel_url = self.tracking_url("open", campaign_id, recipient_id)
+        pixel = (
+            f'<img src="{escape(pixel_url, quote=True)}" width="1" height="1" alt="" '
+            'style="display:block;width:1px;height:1px;border:0;" />'
+        )
+        lower = rewritten.lower()
+        insert_at = lower.rfind("</body>")
+        if insert_at >= 0:
+            return rewritten[:insert_at] + pixel + rewritten[insert_at:]
+        return rewritten + pixel
+
+    def record_tracking_event(
+        self, kind: str, campaign_id: int, recipient_id: int, *,
+        target: str = "", user_agent: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Record an open or click for a campaign recipient without storing personal data."""
+        if kind not in {"open", "click"}:
+            return None
+        clean_target = str(target or "").strip()
+        if kind == "click":
+            try:
+                parts = urlsplit(clean_target)
+            except ValueError:
+                return None
+            if parts.scheme not in {"http", "https"} or not parts.netloc:
+                return None
+            if is_bot_user_agent(user_agent):
+                return {"recorded": False, "reason": "bot"}
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            recipient = conn.execute(
+                """SELECT r.id, r.campaign_id, r.subscriber_id, s.email
+                   FROM newsletter_campaign_recipients r
+                   JOIN newsletter_subscribers s ON s.id = r.subscriber_id
+                   WHERE r.id = ? AND r.campaign_id = ?""",
+                (int(recipient_id), int(campaign_id)),
+            ).fetchone()
+            if not recipient:
+                return None
+            conn.execute(
+                """INSERT INTO newsletter_email_events
+                   (campaign_id, recipient_id, subscriber_id, event_type, target_url)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    int(campaign_id), int(recipient_id),
+                    int(recipient["subscriber_id"]), kind,
+                    clean_target[:2000] if kind == "click" else "",
+                ),
+            )
+            conn.commit()
+        return {
+            "recorded": True,
+            "kind": kind,
+            "campaign_id": int(campaign_id),
+            "recipient_id": int(recipient_id),
+        }
+
+    def record_delivery_event(
+        self, *, event_type: str, email: str, provider_message_id: str = "",
+        provider_event_id: str = "", detail: str = "", event_at: str = "",
+    ) -> Dict[str, Any]:
+        """Attach a verified Resend bounce/complaint to a newsletter campaign when present."""
+        kind = {"email.bounced": "bounce", "email.complained": "complaint"}.get(event_type)
+        if not kind:
+            return {"recorded": False}
+        address = str(email or "").strip()
+        normalized = normalize_email(address)
+        if not normalized:
+            return {"recorded": False}
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            recipient = None
+            if provider_message_id:
+                recipient = conn.execute(
+                    """SELECT id, campaign_id, subscriber_id
+                       FROM newsletter_campaign_recipients
+                       WHERE provider_message_id = ?
+                       ORDER BY id DESC LIMIT 1""",
+                    (provider_message_id[:200],),
+                ).fetchone()
+            if not recipient:
+                recipient = conn.execute(
+                    """SELECT id, campaign_id, subscriber_id
+                       FROM newsletter_campaign_recipients
+                       WHERE normalized_email = ?
+                       ORDER BY id DESC LIMIT 1""",
+                    (normalized,),
+                ).fetchone()
+            subscriber = conn.execute(
+                "SELECT id FROM newsletter_subscribers WHERE normalized_email = ?",
+                (normalized,),
+            ).fetchone()
+            subscriber_id = (
+                int(recipient["subscriber_id"]) if recipient
+                else (int(subscriber["id"]) if subscriber else None)
+            )
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO newsletter_email_events
+                   (campaign_id, recipient_id, subscriber_id, event_type, target_url,
+                    provider_message_id, provider_event_id, metadata_json)
+                   VALUES (?, ?, ?, ?, '', ?, ?, ?)""",
+                (
+                    int(recipient["campaign_id"]) if recipient else None,
+                    int(recipient["id"]) if recipient else None,
+                    subscriber_id,
+                    kind,
+                    str(provider_message_id or "")[:200],
+                    str(provider_event_id or "")[:200],
+                    json.dumps(
+                        {"detail": str(detail or "")[:300], "event_at": str(event_at or "")[:80]},
+                        ensure_ascii=False,
+                    ),
+                ),
+            )
+            conn.commit()
+        return {
+            "recorded": cursor.rowcount > 0,
+            "campaign_id": int(recipient["campaign_id"]) if recipient else None,
+        }
+
+    def resend_webhook_configured(self) -> bool:
+        return bool(str(os.environ.get(RESEND_WEBHOOK_SECRET_ENV, "")).strip())
+
     def preview_campaign(self, campaign_id: int) -> Dict[str, Any]:
         with connect_database(self.db_path) as conn:
             campaign = self._campaign_row(conn, campaign_id)
@@ -1440,8 +1801,15 @@ class NewsletterService:
             body = self._render_body(
                 str(campaign["body_text"]), name=name, unsubscribe_url=unsubscribe_url
             )
-            html_body = self._render_html(
+            rendered_html = self._render_html(
                 str(campaign.get("body_html") or ""), name=name, unsubscribe_url=unsubscribe_url
+            )
+            if not rendered_html:
+                rendered_html = self._manual_html(body, manager)
+            html_body = self._instrument_html(
+                rendered_html,
+                campaign_id=int(campaign_id),
+                recipient_id=int(recipient["id"]),
             ) or None
             headers = {
                 "List-Unsubscribe": f"<{unsubscribe_url}>",

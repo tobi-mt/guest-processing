@@ -497,7 +497,7 @@ class SocialEngagementCollector:
                     """SELECT s.amplification_post_id, s.episode_id, s.platform, s.source,
                               s.impressions, s.impressions_unique, s.views, s.likes,
                               s.comments, s.shares, s.saves, s.captured_date,
-                              p.sent_at, p.copy_arm, p.art_arm, p.timing_arm, p.experiment_arm
+                              p.sent_at, p.copy_arm, p.art_arm, p.timing_arm, p.cta_arm, p.experiment_arm
                        FROM social_post_engagement s
                        JOIN amplification_posts p ON p.id = s.amplification_post_id
                        WHERE s.captured_date = ? AND s.error_code = ''
@@ -555,6 +555,7 @@ class SocialEngagementCollector:
                     "copy_arm": row["copy_arm"] or "",
                     "art_arm": row["art_arm"] or "",
                     "timing_arm": row["timing_arm"] or "",
+                    "cta_arm": row["cta_arm"] or "",
                     "experiment_arm": row["experiment_arm"] or "",
                     "style": row["copy_arm"] or "default",
                     "engagement": engagement,

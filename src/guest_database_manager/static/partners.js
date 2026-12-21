@@ -2,7 +2,7 @@
   const $ = (selector) => document.querySelector(selector);
   const csrf = () => (document.cookie.split(';').map((v) => v.trim()).find((v) => v.startsWith('dashboard_csrf=')) || '').split('=').slice(1).join('=');
   const escape = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
-  const {stageFor, nextStepFor} = window.PartnerWorkflow;
+  const {stageFor, nextStepFor, matchesFilters, sortProspects} = window.PartnerWorkflow;
   const stageLabel = {contact:'Needs recipient', research:'Needs verification', sources:'Needs evidence', pitch:'Ready to pitch'};
   const stageHelp = {
     contact:'Select the person this partnership should reach.',
@@ -23,22 +23,72 @@
       button.setAttribute('aria-pressed', String(active));
     });
   }
+  function activePartnerFilters() {
+    return {
+      query: $('#partner-search')?.value.trim() || '',
+      stage: activeStage,
+      partner_type: $('#partner-type-filter')?.value || '',
+      recipient: $('#partner-recipient-filter')?.value || '',
+      sort: $('#partner-sort')?.value || 'fit',
+    };
+  }
+  function populatePartnerTypeFilter(options) {
+    const select = $('#partner-type-filter');
+    if (!select) return;
+    const current = select.value;
+    const values = (options && options.length ? options : [])
+      .map((item) => ({value: item.value, label: `${item.label || item.value} (${item.count ?? 0})`}));
+    select.innerHTML = '<option value="">All partner types</option>' + values.map((item) => `<option value="${escape(item.value)}">${escape(item.label)}</option>`).join('');
+    select.value = values.some((item) => item.value === current) ? current : '';
+  }
   function filterProspects({revealStage = false} = {}) {
-    const query = $('#partner-search').value.trim().toLowerCase();
+    const filters = activePartnerFilters();
+    const container = $('#prospects');
     const cards = [...document.querySelectorAll('.partner-card')];
-    let visible = 0;
-    cards.forEach((card) => {
-      const show = (!query || card.dataset.search.includes(query)) && (activeStage === 'all' || card.dataset.stage === activeStage);
-      card.hidden = !show;
-      if (revealStage && show && activeStage !== 'all') card.querySelector('.partner-workflow').open = true;
-      if (show) visible += 1;
+    const cardsById = new Map(cards.map((card) => [String(card.dataset.prospectId), card]));
+    const sorted = sortProspects(latestProspects, filters.sort);
+    sorted.forEach((item) => {
+      const card = cardsById.get(String(item.id));
+      if (card) container.appendChild(card);
     });
-    $('#prospect-count').textContent = `${visible} of ${cards.length} partners shown`;
-    $('#partner-filter-empty').hidden = cards.length === 0 || visible !== 0;
-    $('#clear-partner-filters').hidden = !query && activeStage === 'all';
+    let visible = 0;
+    const filteredIds = new Set();
+    sorted.forEach((item) => {
+      const card = cardsById.get(String(item.id));
+      if (!card) return;
+      const show = matchesFilters(item, filters.query, filters.stage, filters);
+      card.hidden = !show;
+      if (show) {
+        visible += 1;
+        filteredIds.add(String(item.id));
+      }
+      if (revealStage && show && filters.stage !== 'all') card.querySelector('.partner-workflow').open = true;
+    });
+    cards.forEach((card) => {
+      if (!filteredIds.has(String(card.dataset.prospectId))) card.hidden = true;
+    });
+    const activeLabels = [];
+    if (filters.query) activeLabels.push(`search “${filters.query}”`);
+    if (filters.stage !== 'all') activeLabels.push(stageLabel[filters.stage]);
+    if (filters.partner_type) activeLabels.push(filters.partner_type.replaceAll('_', ' '));
+    if (filters.recipient) activeLabels.push(filters.recipient.replaceAll('_', ' '));
+    const sortLabel = $('#partner-sort')?.selectedOptions?.[0]?.textContent || '';
+    $('#prospect-count').textContent = `${visible} of ${latestProspects.length} partners shown${activeLabels.length ? ` · ${activeLabels.join(' · ')}` : ''}${sortLabel ? ` · sorted by ${sortLabel.toLowerCase()}` : ''}`;
+    $('#partner-filter-empty').hidden = latestProspects.length === 0 || visible !== 0;
+    const hasFilters = Boolean(
+      filters.query
+      || filters.stage !== 'all'
+      || filters.partner_type
+      || filters.recipient
+      || filters.sort !== 'fit'
+    );
+    $('#clear-partner-filters').hidden = !hasFilters;
   }
   function showAllPartners() {
     $('#partner-search').value = '';
+    if ($('#partner-type-filter')) $('#partner-type-filter').value = '';
+    if ($('#partner-recipient-filter')) $('#partner-recipient-filter').value = '';
+    if ($('#partner-sort')) $('#partner-sort').value = 'fit';
     setActiveStage('all');
     filterProspects();
   }
@@ -146,6 +196,14 @@
     const [data, suggestionData, engine] = await Promise.all([request('/api/partners'), request('/api/partners/suggestions'), request('/api/partners/engine/status')]);
     latestProspects = data.prospects || [];
     latestTemplates = data.pitch_templates || [];
+    populatePartnerTypeFilter(
+      data.available_partner_types
+      || Object.entries(latestProspects.reduce((counts, item) => {
+        const key = String(item.partner_type || '').toLowerCase();
+        if (key) counts[key] = (counts[key] || 0) + 1;
+        return counts;
+      }, {})).map(([value, count]) => ({value, label: value.replaceAll('_', ' '), count}))
+    );
     renderEngineStatus(engine);
     const reach = data.reach_proof || {};
     const formatCount = (value) => Number(value || 0).toLocaleString();
@@ -213,6 +271,9 @@
   $('#prospects').addEventListener('click', async (event) => { const button = event.target.closest('[data-next-step], [data-review], [data-outcome], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-best-contact], [data-select-draft], [data-approve-handoff], [data-handoff]'); if (!button) return; const prospectId = button.closest('.partner-card')?.dataset.prospectId; if (button.dataset.nextStep) { await runNextStep(button, button.dataset.nextStep, button.dataset.nextAction); return; } try { button.disabled = true; if (button.dataset.review) await request(`/api/partner-pitches/${button.dataset.review}/review`, {method:'POST', body:JSON.stringify({decision:button.dataset.decision})}); else if (button.dataset.researchContact) await request(`/api/partners/${button.dataset.researchContact}/research-contact`, {method:'POST', body:'{}'}); else if (button.dataset.automate) await request(`/api/partners/${button.dataset.automate}/automate`, {method:'POST', body:'{}'}); else if (button.dataset.analyze) await request(`/api/partners/${button.dataset.analyze}/analyze`, {method:'POST', body:'{}'}); else if (button.dataset.selectContact) await request(`/api/partners/${button.dataset.selectContact}/select-contact`, {method:'POST', body:JSON.stringify({candidate_id:Number(button.dataset.candidate)})}); else if (button.dataset.selectBestContact) await request(`/api/partners/${button.dataset.selectBestContact}/select-best-contact`, {method:'POST', body:'{}'}); else if (button.dataset.selectDraft) await request(`/api/partner-pitches/${button.dataset.selectDraft}/select`, {method:'POST', body:'{}'}); else if (button.dataset.approveHandoff) await request(`/api/partner-pitches/${button.dataset.approveHandoff}/approve-handoff`, {method:'POST', body:'{}'}); else if (button.dataset.handoff) await request(`/api/partner-pitches/${button.dataset.handoff}/handoff`, {method:'POST', body:'{}'}); else { const outcome = $(`[data-outcome-select="${button.dataset.outcome}"]`).value; await request(`/api/partners/${button.dataset.outcome}/outcomes`, {method:'POST', body:JSON.stringify({outcome, pitch_draft_id:Number(button.dataset.pitch)})}); } $('#message').textContent = 'Partner workflow updated.'; const changesStage = button.dataset.selectContact || button.dataset.selectBestContact || button.dataset.researchContact || button.dataset.selectDraft || button.dataset.approveHandoff || button.dataset.handoff; await reloadAndReveal(prospectId, {clearFilters:Boolean(changesStage)}); } catch (error) { $('#message').textContent = error.message; button.disabled = false; } });
   $('#prospect-form').addEventListener('submit', async (event) => { event.preventDefault(); const target = event.currentTarget; const form = new FormData(target); try { const result = await request('/api/partners', {method:'POST', body:JSON.stringify(Object.fromEntries(form))}); $('#message').textContent = 'Research record created.'; target.reset(); await reloadAndReveal(result.id, {clearFilters:true}); } catch (error) { $('#message').textContent = error.message; } });
   $('#partner-search').addEventListener('input', filterProspects);
+  $('#partner-sort')?.addEventListener('change', () => filterProspects());
+  $('#partner-type-filter')?.addEventListener('change', () => filterProspects());
+  $('#partner-recipient-filter')?.addEventListener('change', () => filterProspects());
   $('#partner-engine-run')?.addEventListener('click', async () => {
     const button = $('#partner-engine-run');
     button.disabled = true;

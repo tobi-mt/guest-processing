@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import base64
+import hashlib
+import hmac
 import json
 from threading import Thread
+import time
 from unittest.mock import patch
 
 import requests
@@ -157,6 +161,82 @@ def test_newsletter_dashboard_and_prefetch_safe_unsubscribe_http(monkeypatch, te
         assert conn.execute(
             "SELECT status FROM newsletter_subscribers WHERE normalized_email = 'reader@example.com'"
         ).fetchone()[0] == "unsubscribed"
+
+
+def test_newsletter_tracking_and_resend_webhook_http(monkeypatch, temp_db):
+    service = GuestWebService(temp_db.db_path)
+    service.newsletter.import_wordpress_csv(
+        "Email,Name,Email subscription\nreader@example.com,Reader,Subscribed\n",
+        actor="tester",
+    )
+    with temp_db._connect() as conn:
+        subscriber_id = conn.execute(
+            "SELECT id FROM newsletter_subscribers WHERE normalized_email='reader@example.com'"
+        ).fetchone()[0]
+        cursor = conn.execute(
+            "INSERT INTO newsletter_campaigns (subject, body_text, status) VALUES ('Tracked', 'Body', 'sent')"
+        )
+        campaign_id = int(cursor.lastrowid)
+        cursor = conn.execute(
+            """INSERT INTO newsletter_campaign_recipients
+               (campaign_id, subscriber_id, email, normalized_email, name, status)
+               VALUES (?, ?, 'reader@example.com', 'reader@example.com', 'Reader', 'sent')""",
+            (campaign_id, subscriber_id),
+        )
+        recipient_id = int(cursor.lastrowid)
+        conn.commit()
+    click_url = service.newsletter.tracking_url(
+        "click", campaign_id, recipient_id, "https://example.com/episode?utm_source=newsletter"
+    )
+    open_url = service.newsletter.tracking_url("open", campaign_id, recipient_id)
+    secret_bytes = b"webhook-secret"
+    webhook_secret = "whsec_" + base64.b64encode(secret_bytes).decode()
+    monkeypatch.setenv("MIRROR_TALK_RESEND_WEBHOOK_SECRET", webhook_secret)
+    payload = json.dumps({
+        "type": "email.bounced",
+        "created_at": "2026-12-21T12:00:00Z",
+        "data": {"email_id": "resend-http-bounce-1", "to": ["reader@example.com"]},
+    }, separators=(",", ":")).encode()
+    timestamp = int(time.time())
+    message_id = "msg_bounce_http_1"
+    signature = base64.b64encode(hmac.new(
+        secret_bytes, f"{message_id}.{timestamp}.".encode() + payload, hashlib.sha256
+    ).digest()).decode()
+    headers = {
+        "svix-id": message_id,
+        "svix-timestamp": str(timestamp),
+        "svix-signature": f"v1,{signature}",
+        "Content-Type": "application/json",
+    }
+    browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36"
+    with running_server(temp_db.db_path) as base_url:
+        local_click_url = click_url.replace(
+            "https://guest-processing-production.up.railway.app", base_url
+        )
+        local_open_url = open_url.replace(
+            "https://guest-processing-production.up.railway.app", base_url
+        )
+        click = requests.get(
+            local_click_url, headers={"User-Agent": browser}, allow_redirects=False, timeout=5
+        )
+        assert click.status_code == 302
+        assert click.headers["Location"] == "https://example.com/episode?utm_source=newsletter"
+        pixel = requests.get(local_open_url, headers={"User-Agent": browser}, timeout=5)
+        assert pixel.status_code == 200
+        assert pixel.headers["Content-Type"] == "image/gif"
+        bad = requests.get(local_click_url.replace("&s=", "&s=bad"), allow_redirects=False, timeout=5)
+        assert bad.status_code == 400
+        webhook = requests.post(
+            f"{base_url}/api/webhooks/resend", data=payload, headers=headers, timeout=5
+        )
+        assert webhook.status_code == 200
+        assert webhook.json()["newsletter_suppressed"] == 1
+    assert service.newsletter.summary()["subscribers_active"] == 0
+    assert service.newsletter.summary()["suppression_reasons"]["resend_bounced"] == 1
+    analytics = service.newsletter.analytics()
+    assert analytics["campaigns"]["engagement"]["unique_clicks"] == 1
+    assert analytics["campaigns"]["engagement"]["unique_opens"] == 1
+    assert analytics["tracking"]["resend_webhook_configured"] is True
 
 
 def test_backup_failure_does_not_expose_internal_exception(monkeypatch, temp_db):

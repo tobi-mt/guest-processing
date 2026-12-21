@@ -123,6 +123,7 @@ function renderAnalytics(analytics) {
   const audience = analytics.audience || {};
   const guests = analytics.guest_profiles || {};
   const campaigns = analytics.campaigns || {};
+  const engagement = campaigns.engagement || {};
   const issues = analytics.issues || {};
   const funnel = analytics.funnel || {};
   const recipients = campaigns.recipients || {};
@@ -131,6 +132,8 @@ function renderAnalytics(analytics) {
   cards.replaceChildren(
     analyticsCard('New subscribers · 30 days', String(audience.new_last_30_days ?? 0), `${audience.new_last_7_days ?? 0} in the last 7 days`),
     analyticsCard('Campaign delivery rate', formatPct(campaigns.delivery_rate_pct), `${recipients.sent ?? 0} sent · ${recipients.failed ?? 0} failed`),
+    analyticsCard('Open rate', formatPct(engagement.open_rate_pct), `${engagement.unique_opens ?? 0} unique opens · ${engagement.total_opens ?? 0} total`),
+    analyticsCard('Click rate', formatPct(engagement.click_rate_pct), `${engagement.unique_clicks ?? 0} unique clicks · ${engagement.total_clicks ?? 0} total`),
     analyticsCard('Guest profiles enrolled', String(guests.enrolled_active ?? 0), `${guests.unique_valid_emails ?? 0} unique valid guest emails`),
     analyticsCard('Unsubscribed', String(audience.unsubscribed_subscribers ?? 0), `${audience.suppressed_total ?? 0} total on do-not-send list`),
   );
@@ -167,6 +170,8 @@ function renderAnalytics(analytics) {
     `${recipients.skipped_suppressed ?? 0} skipped as suppressed`,
     `${recipients.pending ?? 0} pending`,
     `failure rate ${formatPct(campaigns.failure_rate_pct)}`,
+    `${engagement.bounces ?? 0} bounces`,
+    `${engagement.complaints ?? 0} complaints`,
   ];
   $('nl-campaign-summary').textContent = campaignSummary.join(' · ');
   const recentRows = (campaigns.recent || []).map((campaign) => [
@@ -178,10 +183,12 @@ function renderAnalytics(analytics) {
     campaign.failed_count ?? 0,
     campaign.skipped_count ?? 0,
     formatPct(campaign.delivery_rate_pct),
+    campaign.unique_opens ?? 0,
+    campaign.unique_clicks ?? 0,
     shortDate(campaign.updated_at || campaign.created_at),
   ]);
   $('nl-campaign-analytics').replaceChildren(table(
-    ['Campaign', 'Type', 'Status', 'Recipients', 'Sent', 'Failed', 'Skipped', 'Delivery', 'Updated'],
+    ['Campaign', 'Type', 'Status', 'Recipients', 'Sent', 'Failed', 'Skipped', 'Delivery', 'Opens', 'Clicks', 'Updated'],
     recentRows,
     'No campaigns yet. The first autonomous issue will appear here when sent.',
   ));
@@ -209,7 +216,10 @@ function renderAnalytics(analytics) {
     `Landing → listen click ${formatPct(rates.landing_to_listen_click)}`,
     `Landing → follow click ${formatPct(rates.landing_to_follow_click)}`,
   ].join(' · ');
-  $('nl-analytics-note').textContent = `${analytics.notes || ''} Updated ${shortDate(analytics.generated_at)}.`.trim();
+  const webhookStatus = (analytics.tracking || {}).resend_webhook_configured
+    ? 'Resend bounce/complaint webhook: configured.'
+    : 'Resend bounce/complaint webhook: not configured yet.';
+  $('nl-analytics-note').textContent = `${analytics.notes || ''} ${webhookStatus} Updated ${shortDate(analytics.generated_at)}.`.trim();
 }
 
 function renderDashboard(data) {
@@ -516,5 +526,30 @@ function openIssuePreview(type) {
 }
 $('nl-preview-weekly').addEventListener('click', () => openIssuePreview('weekly'));
 $('nl-preview-monthly').addEventListener('click', () => openIssuePreview('monthly'));
+
+const testEmailInput = $('nl-test-email');
+if (testEmailInput) {
+  try { testEmailInput.value = window.localStorage.getItem('mtNewsletterTestEmail') || ''; } catch (_) { /* ignore */ }
+}
+$('nl-send-test').addEventListener('click', async () => {
+  const toEmail = $('nl-test-email').value.trim();
+  if (!toEmail) {
+    setMessage('Enter an email address to receive the test issue.', true);
+    $('nl-test-email').focus();
+    return;
+  }
+  const button = $('nl-send-test');
+  button.disabled = true;
+  try {
+    setMessage('Sending test email…');
+    const data = await api('/api/newsletter/automation/test', {
+      method: 'POST',
+      body: { to_email: toEmail, issue_type: 'weekly' },
+    });
+    try { window.localStorage.setItem('mtNewsletterTestEmail', toEmail); } catch (_) { /* ignore */ }
+    setMessage(`Test email sent to ${data.to_email} · ${data.subject}${data.provider_message_id ? ` · ${data.provider_message_id}` : ''}`);
+  } catch (error) { setMessage(error.message, true); }
+  finally { button.disabled = false; }
+});
 
 refresh();

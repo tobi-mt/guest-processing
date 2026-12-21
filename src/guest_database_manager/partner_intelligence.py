@@ -11,8 +11,9 @@ import json
 import re
 import sqlite3
 from datetime import datetime, timezone
+from html import unescape as html_unescape
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from guest_database_manager.database import GuestDatabase
@@ -381,54 +382,198 @@ class PartnerIntelligence:
         prospect = self.get_prospect(prospect_id)
         if not prospect:
             raise PartnerIntelligenceError("Prospect not found.")
+        errors: List[str] = []
         try:
             research = research_guest_from_google_search({
                 "full_name": prospect["organisation_name"], "website": prospect.get("website", "")
             })
-        except ValueError as exc:
-            raise PartnerIntelligenceError(f"Public research could not find reliable sources: {exc}") from exc
-        existing = {item["source_hash"] for item in prospect["evidence"]}
-        for source in research.get("sources", []):
-            fact = _text(source.get("description")) or _text((source.get("evidence") or [""])[0])
-            url = _text(source.get("url"))
-            digest = hashlib.sha256(f"{url}|{fact}".encode()).hexdigest()
-            if url and len(fact) >= 20 and digest not in existing:
-                try:
-                    self.add_evidence(prospect_id, {
-                        "source_url": url, "source_title": source.get("title") or url, "fact_text": fact
-                    }, actor=actor)
-                    existing.add(digest)
-                except PartnerIntelligenceError:
-                    pass
+            existing = {item["source_hash"] for item in prospect["evidence"]}
+            for source in research.get("sources", []):
+                fact = _text(source.get("description")) or _text((source.get("evidence") or [""])[0])
+                url = _text(source.get("url"))
+                digest = hashlib.sha256(f"{url}|{fact}".encode()).hexdigest()
+                if url and len(fact) >= 20 and digest not in existing:
+                    try:
+                        self.add_evidence(prospect_id, {
+                            "source_url": url, "source_title": source.get("title") or url, "fact_text": fact
+                        }, actor=actor)
+                        existing.add(digest)
+                    except PartnerIntelligenceError:
+                        pass
+        except Exception as exc:
+            errors.append(str(exc))
         website = _text(prospect.get("website"))
         if website:
-            self._discover_public_contacts(prospect_id, website, actor=actor)
-        return self.get_prospect(prospect_id) or {}
+            try:
+                self._discover_public_contacts(prospect_id, website, actor=actor)
+            except Exception as exc:
+                errors.append(str(exc))
+        updated = self.get_prospect(prospect_id) or {}
+        if errors and not updated.get("evidence") and not updated.get("contact_candidates"):
+            raise PartnerIntelligenceError(
+                "Public research could not find reliable sources: " + "; ".join(errors)
+            )
+        return updated
 
-    def _discover_public_contacts(self, prospect_id: int, website: str, *, actor: str) -> None:
+    @staticmethod
+    def _decode_cloudflare_email(encoded: str) -> str:
+        value = _text(encoded)
+        if len(value) < 4 or len(value) % 2:
+            return ""
+        try:
+            raw = bytes.fromhex(value)
+        except ValueError:
+            return ""
+        if len(raw) < 2:
+            return ""
+        key = raw[0]
+        return "".join(chr(byte ^ key) for byte in raw[1:])
+
+    @staticmethod
+    def _published_contact_emails(html: str) -> Dict[str, str]:
+        """Extract published contact emails, including mailto and Cloudflare-protected ones."""
+        page = html_unescape(str(html or ""))
+        found: Dict[str, str] = {}
+        for encoded in re.findall(r"data-cfemail=[\"']([0-9a-fA-F]+)[\"']", page):
+            decoded = PartnerIntelligence._decode_cloudflare_email(encoded).strip()
+            if "@" in decoded:
+                found[decoded.casefold()] = decoded
+        for encoded in re.findall(r"/cdn-cgi/l/email-protection#([0-9a-fA-F]+)", page):
+            decoded = PartnerIntelligence._decode_cloudflare_email(encoded).strip()
+            if "@" in decoded:
+                found[decoded.casefold()] = decoded
+        mailto_values = re.findall(r"href=[\"']mailto:([^\"']+)[\"']", page, re.I)
+        for value in mailto_values:
+            target = unquote(value).split("?", 1)[0]
+            for email in re.split(r"[,;\s]+", target):
+                if "@" in email:
+                    found[email.strip("<>()[]\"'.,;: ").casefold()] = email.strip("<>()[]\"'.,;: ")
+        for email in re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", page, re.I):
+            found[email.casefold()] = email
+        query = parse_qs(urlparse(page).query)
+        for values in query.values():
+            for value in values:
+                if "@" in value and "." in value.rsplit("@", 1)[-1]:
+                    found[value.casefold()] = value
+        return found
+
+    def _discover_public_contacts(self, prospect_id: int, website: str, *, actor: str) -> int:
         """Find published role inboxes; never guess or manufacture addresses."""
         parsed = urlparse(website)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return 0
         origin = f"{parsed.scheme}://{parsed.netloc}"
-        for url in dict.fromkeys((website, f"{origin}/contact", f"{origin}/about", f"{origin}/team")):
+        host = (parsed.hostname or "").casefold().removeprefix("www.")
+        seeds = (
+            website,
+            f"{origin}/contact",
+            f"{origin}/contact-us",
+            f"{origin}/about",
+            f"{origin}/about-us",
+            f"{origin}/team",
+            f"{origin}/our-team",
+            f"{origin}/people",
+            f"{origin}/leadership",
+            f"{origin}/partnerships",
+            f"{origin}/press",
+            f"{origin}/work-with-us",
+            f"{origin}/get-in-touch",
+        )
+        queue: List[str] = list(dict.fromkeys(seeds))
+        visited: set[str] = set()
+        pages: List[tuple[str, str]] = []
+        link_terms = (
+            "contact", "about", "team", "people", "leadership", "staff", "partner",
+            "press", "media", "who-we-are", "get-in-touch", "work-with-us",
+        )
+        while queue and len(visited) < 8:
+            url = queue.pop(0)
+            key = url.split("#", 1)[0].rstrip("/")
+            if key.casefold() in visited:
+                continue
+            visited.add(key.casefold())
+            clean_url = key
             try:
-                with urlopen(Request(url, headers={"User-Agent": "MirrorTalkPartnerResearch/1.0"}), timeout=6) as response:
-                    html = response.read(250_000).decode("utf-8", errors="ignore")
+                request = Request(
+                    clean_url,
+                    headers={
+                        "User-Agent": "MirrorTalkPartnerResearch/1.0",
+                        "Accept": "text/html,application/xhtml+xml",
+                    },
+                )
+                with urlopen(request, timeout=5) as response:
+                    raw = response.read(250_000)
+                    final_url = str(getattr(response, "geturl", lambda: clean_url)() or clean_url)
+                page_html = raw.decode("utf-8", errors="ignore")
             except Exception:
                 continue
-            emails = {email for email in re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", html, re.I) if is_plausible_contact_email(email)}
-            for email in emails:
-                if email.casefold().endswith(("@example.com", "@example.org")):
+            pages.append((final_url, page_html))
+            for href in re.findall(r"href=[\"']([^\"']+)[\"']", page_html, re.I):
+                value = html_unescape(href).strip()
+                if not value or value.startswith(("mailto:", "tel:", "javascript:", "#")):
                     continue
-                confidence = "high" if email.casefold().split("@", 1)[1] == parsed.netloc.casefold().removeprefix("www.") else "medium"
-                with self.database._connect() as conn:
-                    conn.execute(
-                        """INSERT OR IGNORE INTO partner_contact_candidates
-                           (prospect_id, contact_email, role_title, confidence, source_url, evidence_text)
-                           VALUES (?, ?, ?, ?, ?, ?)""",
-                        (prospect_id, email, "Published organisation contact", confidence, url,
-                         f"The organisation publicly lists {email} on this page."),
-                    )
-                    conn.commit()
+                link = urljoin(final_url, value).split("#", 1)[0]
+                parsed_link = urlparse(link)
+                if parsed_link.scheme not in {"http", "https"}:
+                    continue
+                link_host = (parsed_link.hostname or "").casefold().removeprefix("www.")
+                if link_host != host:
+                    continue
+                path = parsed_link.path.casefold()
+                if any(term in path for term in link_terms) and link not in queue and len(queue) < 12:
+                    queue.append(link)
+
+        skipped_local_parts = {
+            "noreply", "no-reply", "donotreply", "do-not-reply", "postmaster", "mailer-daemon",
+            "abuse", "privacy", "dmca", "unsubscribe", "bounce", "bounces", "webmaster", "support",
+        }
+        email_sources: Dict[str, tuple[str, str]] = {}
+        for page_url, page_html in pages:
+            for email in self._published_contact_emails(page_html).values():
+                email = email.strip().strip("<>()[]\"'.,;: ")
+                if not email or not is_plausible_contact_email(email):
+                    continue
+                local, domain = email.casefold().rsplit("@", 1)
+                if local in skipped_local_parts or local.startswith(("noreply", "no-reply", "bounce")):
+                    continue
+                if domain in {"example.com", "example.org", "example.net"}:
+                    continue
+                allowed_domain = domain == host or domain.endswith(f".{host}") or host.endswith(f".{domain}")
+                if not allowed_domain:
+                    continue
+                current = email_sources.get(email.casefold())
+                priority = 0 if any(term in urlparse(page_url).path.casefold() for term in ("contact", "partner", "team", "people", "leadership")) else 1
+                if current is None:
+                    email_sources[email.casefold()] = (email, page_url)
+                elif priority == 0 and current:
+                    email_sources[email.casefold()] = (email, page_url)
+        added = 0
+        for email, page_url in email_sources.values():
+            local, domain = email.casefold().rsplit("@", 1)
+            confidence = "high" if domain == host or domain.endswith(f".{host}") else "medium"
+            if local in {"partnerships", "partners", "partnership", "connect", "hello", "info", "contact", "team"}:
+                role_title = "Partnerships / organisation inbox"
+            else:
+                role_title = "Published organisation contact"
+            with self.database._connect() as conn:
+                if conn.execute(
+                    "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",
+                    (_normalise_contact(email),),
+                ).fetchone():
+                    continue
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO partner_contact_candidates
+                       (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                        evidence_text, provider, verification_status)
+                       VALUES (?, '', ?, ?, ?, ?, ?, 'public_web', 'published')""",
+                    (
+                        prospect_id, email, role_title, confidence, page_url,
+                        f"The organisation publicly lists {email} on this page.",
+                    ),
+                )
+                added += int(bool(cursor.rowcount))
+                conn.commit()
+        return added
 
     def discover_contacts_with_apollo(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
         """Find a bounded shortlist of real decision-makers for the organisation domain."""
