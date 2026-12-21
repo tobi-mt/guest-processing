@@ -1238,7 +1238,7 @@ class NewsletterService:
             return rendered.rstrip() + "\n"
         return (
             rendered.rstrip() + "\n\n---\n"
-            "You are receiving this because you subscribed to Mirror Talk updates or opted in for newsletter updates.\n"
+            "You are receiving this because you subscribed to Mirror Talk updates, opted in for newsletter updates, or shared your email with Mirror Talk through our guest or listener forms. You can unsubscribe at any time.\n"
             f"Unsubscribe: {unsubscribe_url}"
         )
 

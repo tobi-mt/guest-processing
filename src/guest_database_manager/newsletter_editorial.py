@@ -323,7 +323,7 @@ def render_issue_text(plan: Dict[str, Any]) -> str:
         "The Mirror Talk team",
         "",
         "---",
-        "You are receiving this letter because you subscribed to Mirror Talk updates or opted in for newsletter updates.",
+        "You are receiving this because you subscribed to Mirror Talk updates, opted in for newsletter updates, or shared your email with Mirror Talk through our guest or listener forms. You can unsubscribe at any time.",
         "Unsubscribe: {{unsubscribe_url}}",
     ])
     return "\n".join(sections).strip() + "\n"
@@ -457,7 +457,7 @@ def render_issue_html(plan: Dict[str, Any], *, base_url: str) -> str:
           <tr>
             <td style="background:#211a22;padding:24px 32px;color:#cbbeb4;font-size:12px;line-height:1.65;">
               <p style="margin:0 0 8px;color:#fff8ef;font-family:Georgia,'Times New Roman',serif;font-size:17px;">Mirror Talk · Soulful Conversations</p>
-              <p style="margin:0 0 10px;">You are receiving this because you subscribed to Mirror Talk updates or opted in for newsletter updates.</p>
+              <p style="margin:0 0 10px;">You are receiving this because you subscribed to Mirror Talk updates, opted in for newsletter updates, or shared your email with Mirror Talk through our guest or listener forms. You can unsubscribe at any time.</p>
               <p style="margin:0;"><a href="{{{{unsubscribe_url}}}}" style="color:#ff9a6b;text-decoration:underline;">Unsubscribe</a> · <a href="https://mirrortalkpodcast.com/" style="color:#ff9a6b;text-decoration:underline;">Visit Mirror Talk</a></p>
             </td>
           </tr>
