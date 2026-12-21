@@ -335,3 +335,17 @@ def test_bundle_social_can_be_switched_off_for_direct_api_publishing(temp_db, mo
     status = service.amplification_publish_status()
     assert status["bundle_social"]["configured"] is False
     assert status["settings"]["bundle_social_configured"] is False
+
+
+def test_auto_publish_worker_starts_for_direct_only_accounts_when_bundle_disabled(temp_db, monkeypatch):
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "true")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "bluesky,instagram")
+    monkeypatch.setenv("MIRROR_TALK_BUNDLE_SOCIAL_ENABLED", "false")
+    monkeypatch.delenv("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", raising=False)
+    service = GuestWebService(temp_db.db_path)
+    service.start_amplification_publish_worker(interval_seconds=60)
+    try:
+        assert service._amplification_worker_thread is not None
+        assert service._amplification_worker_thread.is_alive()
+    finally:
+        service.stop_amplification_publish_worker()

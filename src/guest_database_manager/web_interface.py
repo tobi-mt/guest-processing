@@ -1438,8 +1438,10 @@ class GuestWebService:
         if not settings.get("enabled"):
             return
         if not settings.get("publishing_configured"):
-            logger.warning("Amplification auto-publish is enabled but no publishing connector is configured")
-            return
+            logger.warning(
+                "Amplification auto-publish is enabled without Bundle/webhook; "
+                "the worker will use connected first-party accounts when available"
+            )
         if self._amplification_worker_thread and self._amplification_worker_thread.is_alive():
             return
         self._amplification_worker_stop = Event()
