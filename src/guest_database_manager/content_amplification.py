@@ -1401,7 +1401,7 @@ class ContentAmplification:
         provider_status: str,
         provider_post_id: str = "",
         provider_permalink: str = "",
-    ) -> None:
+    ) -> int:
         """Persist a human-approved post so engagement can be tracked later."""
         with connect_database(self.db_path) as conn:
             # A manual approval supersedes any still-pending automatic pack row
@@ -1431,7 +1431,56 @@ class ContentAmplification:
                     _text(provider_permalink)[:1000],
                 ),
             )
+            row = conn.execute(
+                "SELECT id FROM amplification_posts WHERE idempotency_key = ?",
+                (_text(idempotency_key)[:200],),
+            ).fetchone()
             conn.commit()
+            return int(row[0]) if row else 0
+
+    def record_post_deliveries(self, post_id: int, deliveries: list[Dict[str, Any]]) -> None:
+        """Persist per-account delivery outcomes for a multi-account post."""
+        if not deliveries:
+            return
+        with connect_database(self.db_path) as conn:
+            for item in deliveries:
+                account_id = item.get("account_id")
+                conn.execute(
+                    """INSERT INTO amplification_post_deliveries
+                       (post_id, account_id, platform, account_label, provider,
+                        provider_post_id, provider_permalink, status, error, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                       ON CONFLICT(post_id, account_id) DO UPDATE SET
+                         platform=excluded.platform,
+                         account_label=excluded.account_label,
+                         provider=excluded.provider,
+                         provider_post_id=excluded.provider_post_id,
+                         provider_permalink=excluded.provider_permalink,
+                         status=excluded.status,
+                         error=excluded.error,
+                         updated_at=CURRENT_TIMESTAMP""",
+                    (
+                        int(post_id),
+                        int(account_id) if account_id is not None else None,
+                        _text(item.get("platform"))[:40],
+                        _text(item.get("account_label"))[:120],
+                        _text(item.get("provider"))[:80],
+                        _text(item.get("provider_post_id"))[:200],
+                        _text(item.get("provider_permalink"))[:1000],
+                        _text(item.get("status"))[:20] or "posted",
+                        _text(item.get("error"))[:500],
+                    ),
+                )
+            conn.commit()
+
+    def list_post_deliveries(self, post_id: int) -> list[Dict[str, Any]]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                "SELECT * FROM amplification_post_deliveries WHERE post_id = ? ORDER BY id",
+                (int(post_id),),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def mark_post_sent(
         self,

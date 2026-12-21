@@ -24,7 +24,7 @@ def test_release_readiness_fails_closed_when_collection_is_not_configured(temp_d
 
 def test_release_readiness_reports_outdated_schema_without_querying_new_contract(temp_db):
     with connect_database(temp_db.db_path) as conn:
-        conn.execute("DELETE FROM schema_migrations WHERE version=65")
+        conn.execute("DELETE FROM schema_migrations WHERE version=66")
         conn.commit()
 
     report = PodcastReachReleaseReadiness(temp_db.db_path).report()
@@ -32,9 +32,9 @@ def test_release_readiness_reports_outdated_schema_without_querying_new_contract
     assert report["status"] == "not_ready"
     assert report["blockers"] == [{
         "code": "schema_outdated",
-        "message": "Database migration 65 has not been applied.",
+        "message": "Database migration 66 has not been applied.",
     }]
-    assert report["checks"]["schema"]["current_version"] == 64
+    assert report["checks"]["schema"]["current_version"] == 65
 
 
 # A partial Spotify run saved its core reports; missing breakdowns must not demand a reconnect.

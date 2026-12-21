@@ -1256,24 +1256,36 @@ class GuestWebService:
             slides.append(item)
         return slides
 
-    def _first_party_account_credentials(self, platform: str) -> Optional[Dict[str, Any]]:
-        """Return decrypted first-party credentials for a connected platform."""
+    def _connected_first_party_accounts(self, platform: str) -> list[Dict[str, Any]]:
+        """Return every connected account and decrypted credentials for one platform."""
         accounts = [
             account for account in self.social_accounts.list()
             if account["platform"] == platform and account["status"] == "connected"
         ]
-        if not accounts:
-            return None
 
         def brand_rank(account: Dict[str, Any]) -> tuple:
             text = f"{account.get('account_label', '')} {account.get('username', '')}".casefold().replace(" ", "")
             return (0 if "mirrortalk" in text else 1, str(account.get("account_label") or ""))
 
         accounts.sort(key=brand_rank)
-        try:
-            return self.social_accounts.credentials(int(accounts[0]["id"]))
-        except Exception:
-            return None
+        connected: list[Dict[str, Any]] = []
+        for account in accounts:
+            try:
+                credentials = self.social_accounts.credentials(int(account["id"]))
+            except Exception:
+                continue
+            connected.append({
+                "id": int(account["id"]),
+                "account_label": str(account.get("account_label") or ""),
+                "username": str(account.get("username") or ""),
+                "credentials": credentials,
+            })
+        return connected
+
+    def _first_party_account_credentials(self, platform: str) -> Optional[Dict[str, Any]]:
+        """Return decrypted first-party credentials for a connected platform."""
+        connected = self._connected_first_party_accounts(platform)
+        return connected[0]["credentials"] if connected else None
 
     def _first_party_bluesky_credentials(self) -> Optional[Dict[str, Any]]:
         """Return decrypted first-party Bluesky credentials when connected."""
@@ -1289,77 +1301,129 @@ class GuestWebService:
         actor: str,
         experiment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Publish images through a connected first-party platform, free of Bundle quotas."""
+        """Publish artwork through every connected target account for the platform."""
         artwork_platform = "instagram" if platform in {"wordpress", "youtube"} else platform
         slides = self.content_amplification.publish_slides(
             episode_id, artwork_platform, experiment=experiment
         )
         alt_texts = [slide["alt_text"] for slide in slides]
-        if platform == "bluesky":
-            result = BlueskyPublisher(credentials).publish_images(
-                text=body, images=[slide["png"] for slide in slides], alt_texts=alt_texts
-            )
-        elif platform == "facebook":
-            result = FacebookPublisher(credentials).publish_images(
-                images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
-            )
-        elif platform == "instagram":
-            urls = [
-                f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
-                for slide in slides
-            ]
-            result = InstagramPublisher(credentials).publish_images(
-                image_urls=urls, caption=body, alt_texts=alt_texts
-            )
-        elif platform == "threads":
-            urls = [
-                f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
-                for slide in slides
-            ]
-            result = ThreadsPublisher(credentials).publish_images(
-                image_urls=urls, caption=body, alt_texts=alt_texts
-            )
-        elif platform == "linkedin":
-            result = LinkedInPublisher(credentials).publish_images(
-                images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
-            )
-        elif platform == "wordpress":
-            record = self.content_amplification.episode_record(episode_id) or {}
-            title = plain_line(
-                record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-            ) or "Mirror Talk"
-            link_url = f"{self._public_base_url()}/l/{int(episode_id)}/wordpress"
-            result = WordPressPublisher(credentials).publish_gallery(
-                title=title,
-                body=body,
-                images=[slide["png"] for slide in slides],
-                alt_texts=alt_texts,
-                link_url=link_url,
-            )
-        elif platform == "youtube":
-            app = self.provider_apps.get("youtube")
-            if not app:
-                raise PublisherError("YouTube app credentials are not configured.")
-            record = self.content_amplification.episode_record(episode_id) or {}
-            title = plain_line(
-                record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-            ) or "Mirror Talk"
-            if len(title) > 88:
-                title = title[:87].rsplit(" ", 1)[0].rstrip(" ,;:—-") + "…"
-            title = f"{title} #Shorts"
-            video = render_pack_short(slides)
-            result = YouTubePublisher(credentials, app=app).upload(
-                video=video,
-                title=title,
-                description=body,
-                tags=["Mirror Talk", "Soulful Conversations", "Shorts"],
-            )
+        connected = self._connected_first_party_accounts(platform)
+        if platform in {"youtube", "instagram"} and connected:
+            targets = connected
+        elif connected:
+            targets = connected[:1]
         else:
-            raise PublisherError("This platform has no direct image publisher.")
+            targets = [{
+                "id": None, "account_label": "", "username": "",
+                "credentials": credentials,
+            }]
+
+        record = self.content_amplification.episode_record(episode_id) or {}
+        instagram_urls = (
+            [
+                f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
+                for slide in slides
+            ] if platform == "instagram" else []
+        )
+        youtube_video = render_pack_short(slides) if platform == "youtube" else b""
+        youtube_app = self.provider_apps.get("youtube") if platform == "youtube" else None
+        youtube_title = ""
+        if platform == "youtube":
+            if not youtube_app:
+                raise PublisherError("YouTube app credentials are not configured.")
+            youtube_title = plain_line(
+                record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+            ) or "Mirror Talk"
+            if len(youtube_title) > 88:
+                youtube_title = youtube_title[:87].rsplit(" ", 1)[0].rstrip(" ,;:—-") + "…"
+            youtube_title = f"{youtube_title} #Shorts"
+
+        deliveries: list[Dict[str, Any]] = []
+        successes: list[Dict[str, Any]] = []
+        for target in targets:
+            creds = target["credentials"]
+            try:
+                if platform == "bluesky":
+                    result = BlueskyPublisher(creds).publish_images(
+                        text=body, images=[slide["png"] for slide in slides], alt_texts=alt_texts
+                    )
+                elif platform == "facebook":
+                    result = FacebookPublisher(creds).publish_images(
+                        images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
+                    )
+                elif platform == "instagram":
+                    result = InstagramPublisher(creds).publish_images(
+                        image_urls=instagram_urls, caption=body, alt_texts=alt_texts
+                    )
+                elif platform == "threads":
+                    urls = [
+                        f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
+                        for slide in slides
+                    ]
+                    result = ThreadsPublisher(creds).publish_images(
+                        image_urls=urls, caption=body, alt_texts=alt_texts
+                    )
+                elif platform == "linkedin":
+                    result = LinkedInPublisher(creds).publish_images(
+                        images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
+                    )
+                elif platform == "wordpress":
+                    title = plain_line(
+                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+                    ) or "Mirror Talk"
+                    link_url = f"{self._public_base_url()}/l/{int(episode_id)}/wordpress"
+                    result = WordPressPublisher(creds).publish_gallery(
+                        title=title,
+                        body=body,
+                        images=[slide["png"] for slide in slides],
+                        alt_texts=alt_texts,
+                        link_url=link_url,
+                    )
+                elif platform == "youtube":
+                    result = YouTubePublisher(creds, app=youtube_app).upload(
+                        video=youtube_video,
+                        title=youtube_title,
+                        description=body,
+                        tags=["Mirror Talk", "Soulful Conversations", "Shorts"],
+                    )
+                else:
+                    raise PublisherError("This platform has no direct image publisher.")
+                delivery = {
+                    "account_id": target.get("id"),
+                    "platform": platform,
+                    "account_label": str(target.get("account_label") or ""),
+                    "provider": platform,
+                    "provider_post_id": str(result.get("provider_post_id") or ""),
+                    "provider_permalink": str(result.get("provider_permalink") or ""),
+                    "status": "posted",
+                    "error": "",
+                }
+                deliveries.append(delivery)
+                successes.append(delivery)
+            except (PublisherError, ValueError) as exc:
+                deliveries.append({
+                    "account_id": target.get("id"),
+                    "platform": platform,
+                    "account_label": str(target.get("account_label") or ""),
+                    "provider": platform,
+                    "provider_post_id": "",
+                    "provider_permalink": "",
+                    "status": "failed",
+                    "error": str(exc)[:500],
+                })
+        if not successes:
+            if len(deliveries) == 1:
+                raise PublisherError(deliveries[0]["error"])
+            raise PublisherError(
+                f"All {platform} accounts failed: "
+                + "; ".join(f"{item['account_label'] or 'account'}: {item['error']}" for item in deliveries)
+            )
+        primary = successes[0]
         return {
             "provider": platform,
-            "provider_post_id": str(result.get("provider_post_id") or ""),
-            "provider_permalink": str(result.get("provider_permalink") or ""),
+            "provider_post_id": primary["provider_post_id"],
+            "provider_permalink": primary["provider_permalink"],
+            "deliveries": deliveries,
         }
 
     def publish_amplification_draft(
@@ -1400,7 +1464,7 @@ class GuestWebService:
                 except (PublisherError, ValueError) as exc:
                     raise WebInterfaceError(str(exc)) from exc
                 try:
-                    self.content_amplification.record_external_post(
+                    root_post_id = self.content_amplification.record_external_post(
                         episode_id=episode_id,
                         platform=normalized,
                         text=body,
@@ -1410,6 +1474,10 @@ class GuestWebService:
                         provider_post_id=result["provider_post_id"],
                         provider_permalink=result["provider_permalink"],
                     )
+                    if root_post_id and result.get("deliveries"):
+                        self.content_amplification.record_post_deliveries(
+                            root_post_id, result["deliveries"]
+                        )
                 except Exception:
                     logger.warning("Published %s post could not be added to engagement tracking", normalized)
                 return {
@@ -1778,6 +1846,10 @@ class GuestWebService:
                                     provider_post_id=provider_post_id,
                                     provider_permalink=provider_permalink,
                                 )
+                                if result.get("deliveries"):
+                                    self.content_amplification.record_post_deliveries(
+                                        int(post["id"]), result["deliveries"]
+                                    )
                                 if provider == "bundle.social":
                                     self.content_amplification.record_bundle_usage()
                         if buffer_client:
@@ -11435,6 +11507,14 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 pages = MetaOAuth(app).pages(user_token)
                 if not pages:
                     raise PublisherError("No Facebook Page is available for this account.")
+                allowed_instagram = {
+                    item.strip().casefold()
+                    for item in os.environ.get(
+                        "MIRROR_TALK_META_ALLOWED_INSTAGRAM",
+                        "mirrortalk.podcast,thereelconvos",
+                    ).split(",")
+                    if item.strip()
+                }
                 brand_pages = []
                 for page in pages:
                     page_name = str(page.get("name") or "")
@@ -11442,24 +11522,32 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     ig = page.get("instagram_business_account") or {}
                     ig_username = str(ig.get("username") or "")
                     brand_key = f"{page_name} {ig_username}".casefold().replace(" ", "")
-                    if "mirrortalk" not in brand_key and page_id != "361357070638383":
+                    is_brand_page = (
+                        "mirrortalk" in brand_key
+                        or "mtsoulful" in brand_key
+                        or page_id == "361357070638383"
+                    )
+                    eligible_ig = ig_username.casefold() in allowed_instagram
+                    if not is_brand_page and not eligible_ig:
                         continue
-                    brand_pages.append(page)
+                    brand_pages.append((page, is_brand_page, eligible_ig))
                 if not brand_pages:
                     raise PublisherError("No Mirror Talk Facebook Page is available for this account.")
-                for page in brand_pages:
+                for page, is_brand_page, eligible_ig in brand_pages:
                     page_id = str(page.get("id") or "")
                     page_token = str(page.get("access_token") or "")
                     if not page_id or not page_token:
                         continue
-                    self.service.social_accounts.save(
-                        platform="facebook",
-                        account_label=str(page.get("name") or "Facebook Page")[:120],
-                        username=page_id,
-                        credentials={"page_id": page_id, "page_token": page_token, "user_token": user_token},
-                    )
+                    if is_brand_page:
+                        self.service.social_accounts.save(
+                            platform="facebook",
+                            account_label=str(page.get("name") or "Facebook Page")[:120],
+                            username=page_id,
+                            credentials={"page_id": page_id, "page_token": page_token, "user_token": user_token},
+                        )
                     ig = page.get("instagram_business_account") or {}
-                    if ig.get("id"):
+                    ig_username = str(ig.get("username") or "")
+                    if ig.get("id") and (eligible_ig or is_brand_page):
                         self.service.social_accounts.save(
                             platform="instagram",
                             account_label="@" + str(ig.get("username") or ig.get("id")),

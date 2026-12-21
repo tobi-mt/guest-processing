@@ -162,3 +162,106 @@ def test_manual_publish_cancels_pending_automatic_row_for_same_platform(temp_db)
         ).fetchall()
     assert rows[0][0] == "cancelled"
     assert rows[1] == ("sent", "buffer", "buf-1")
+
+
+def test_direct_publish_fans_out_to_all_connected_instagram_accounts(temp_db, monkeypatch):
+    from guest_database_manager.social_providers import InstagramPublisher
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "multi-account-test-key")
+    service = GuestWebService(temp_db.db_path)
+    for label, ig_id, token in (
+        ("@mirrortalk.podcast", "17841400001", "token-one"),
+        ("@thereelconvos", "17841400002", "token-two"),
+    ):
+        service.social_accounts.save(
+            platform="instagram", account_label=label, username=ig_id,
+            credentials={"ig_user_id": ig_id, "page_id": "page", "page_token": token},
+        )
+    episode = service.create_episode({"guest_name": "Guest", "episode_title": "Episode"})
+    episode_id = episode["id"] if isinstance(episode, dict) else int(episode)
+    monkeypatch.setattr(
+        service.content_amplification, "publish_slides",
+        lambda *args, **kwargs: [{"index": 0, "alt_text": "Slide alt", "png": b"png"}],
+    )
+    monkeypatch.setattr(
+        service.social_media, "signed_carousel_path",
+        lambda *args, **kwargs: "/signed-slide.jpg",
+    )
+    calls = []
+
+    def fake_publish(self, *, image_urls, caption, alt_texts=None):
+        calls.append((self.ig_id, image_urls, caption))
+        return {
+            "provider": "instagram",
+            "provider_post_id": f"media-{len(calls)}",
+            "provider_permalink": f"https://instagram.com/p/test{len(calls)}/",
+        }
+
+    monkeypatch.setattr(InstagramPublisher, "publish_images", fake_publish)
+    first_credentials = service._first_party_account_credentials("instagram")
+    result = service._direct_social_publish(
+        int(episode_id), "instagram", "Two-account caption", first_credentials, actor="tester"
+    )
+    assert len(calls) == 2
+    assert len(result["deliveries"]) == 2
+    assert {item["account_label"] for item in result["deliveries"]} == {
+        "@mirrortalk.podcast", "@thereelconvos",
+    }
+    assert all(item["status"] == "posted" for item in result["deliveries"])
+    assert result["provider_post_id"] == "media-1"
+
+
+def test_direct_publish_fans_out_to_all_connected_youtube_channels(temp_db, monkeypatch):
+    from guest_database_manager.social_providers import YouTubePublisher
+    from guest_database_manager import web_interface
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "multi-youtube-test-key")
+    service = GuestWebService(temp_db.db_path)
+    service.provider_apps.save("youtube", client_id="google-client", client_secret="google-secret")
+    for label, channel_id, refresh in (
+        ("Mirror Talk: Soulful Conversations", "UCmain", "refresh-main"),
+        ("Mirror Talk: Short Soulful Conversations Videos", "UCshorts", "refresh-shorts"),
+    ):
+        service.social_accounts.save(
+            platform="youtube", account_label=label, username=channel_id,
+            credentials={"refresh_token": refresh},
+        )
+    episode = service.create_episode({"guest_name": "Guest", "episode_title": "Video Episode"})
+    episode_id = episode["id"] if isinstance(episode, dict) else int(episode)
+    monkeypatch.setattr(
+        service.content_amplification, "publish_slides",
+        lambda *args, **kwargs: [
+            {"index": 0, "alt_text": "One", "png": b"one"},
+            {"index": 1, "alt_text": "Two", "png": b"two"},
+        ],
+    )
+    render_calls = []
+    monkeypatch.setattr(
+        web_interface, "render_pack_short",
+        lambda slides: render_calls.append(len(slides)) or b"mp4-bytes",
+    )
+    uploads = []
+
+    def fake_upload(self, *, video, title, description, tags=None, privacy="public"):
+        uploads.append((self.refresh_token, video, title))
+        return {
+            "provider": "youtube",
+            "provider_post_id": f"vid-{len(uploads)}",
+            "provider_permalink": f"https://youtube.com/shorts/vid-{len(uploads)}",
+        }
+
+    monkeypatch.setattr(YouTubePublisher, "upload", fake_upload)
+    first_credentials = service._first_party_account_credentials("youtube")
+    result = service._direct_social_publish(
+        int(episode_id), "youtube", "Short description", first_credentials, actor="tester"
+    )
+    assert render_calls == [2]
+    assert len(uploads) == 2
+    assert {item[0] for item in uploads} == {"refresh-main", "refresh-shorts"}
+    assert len(result["deliveries"]) == 2
+    assert {item["account_label"] for item in result["deliveries"]} == {
+        "Mirror Talk: Soulful Conversations",
+        "Mirror Talk: Short Soulful Conversations Videos",
+    }

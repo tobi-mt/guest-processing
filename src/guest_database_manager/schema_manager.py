@@ -2645,6 +2645,33 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_066_multi_account_deliveries(conn: sqlite3.Connection) -> None:
+        """Track per-account deliveries when a platform has multiple connected accounts."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS amplification_post_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_id INTEGER NOT NULL,
+                account_id INTEGER,
+                platform TEXT NOT NULL DEFAULT '',
+                account_label TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                provider_post_id TEXT NOT NULL DEFAULT '',
+                provider_permalink TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'posted'
+                    CHECK(status IN ('posted', 'failed', 'skipped')),
+                error TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(post_id, account_id),
+                FOREIGN KEY (post_id) REFERENCES amplification_posts(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_amplification_deliveries_post "
+            "ON amplification_post_deliveries(post_id)"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2715,6 +2742,7 @@ class SchemaManager:
             (63, "growth_automation", SchemaManager._migration_063_growth_automation),
             (64, "newsletter_delivery", SchemaManager._migration_064_newsletter_delivery),
             (65, "newsletter_autopilot", SchemaManager._migration_065_newsletter_autopilot),
+            (66, "multi_account_deliveries", SchemaManager._migration_066_multi_account_deliveries),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:
