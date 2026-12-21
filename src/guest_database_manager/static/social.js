@@ -829,12 +829,13 @@ document.getElementById("amplification-refresh")?.addEventListener("click", asyn
   const connectedPlatform = connectResult.get('connect');
   if (connectedPlatform) {
     const state = connectResult.get('state');
+    const reason = connectResult.get('reason');
     const label = CONNECT_PLATFORMS[connectedPlatform]?.label || connectedPlatform;
     const tone = state === 'connected' ? 'success' : state === 'not_configured' || state === 'not_implemented' ? '' : 'error';
     message(
       state === 'connected' ? `${label} connected. Autopilot will include it from the next post.`
         : state === 'denied' ? `${label} authorization was cancelled.`
-        : state === 'error' ? `${label} could not be connected. Try again from the accounts panel.`
+        : state === 'error' ? `${label} could not be connected.${reason ? ` ${reason}` : ' Try again from the accounts panel.'}`
         : `${label} is not configured yet.`,
       tone,
     );

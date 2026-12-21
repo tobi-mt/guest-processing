@@ -11638,7 +11638,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 if not organization_urn.startswith("urn:li:organization:"):
                     raise PublisherError("LinkedIn did not return an approved Company Page.")
                 organization_label = (
-                    os.environ.get("MIRROR_TALK_LINKEDIN_ORGANIZATION_LABEL", "").strip()
+                    str(profile.get("name") or "").strip()
+                    or os.environ.get("MIRROR_TALK_LINKEDIN_ORGANIZATION_LABEL", "").strip()
                     or "Mirror Talk: Soulful Conversations"
                 )
                 self.service.social_accounts.save(
@@ -11655,7 +11656,11 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 )
             except PublisherError as exc:
                 logger.warning("LinkedIn connection failed: %s", exc)
-                target = "/social?connect=linkedin&state=error"
+                target = "/social?" + urlencode({
+                    "connect": "linkedin",
+                    "state": "error",
+                    "reason": str(exc)[:240],
+                })
             else:
                 target = "/social?connect=linkedin&state=connected"
             if not self._is_authorized_dashboard_request():
@@ -11784,7 +11789,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 rendered = (
                     str(preview["body_html"])
                     .replace("{{unsubscribe_url}}", "#preview-unsubscribe")
-                    .replace("{{first_name}}", "Friend")
+                    .replace("{{first_name}}", "there")
+                    .replace("/newsletter/unsubscribe?token=preview-token", "#preview-unsubscribe")
                 )
                 self._send_html(HTTPStatus.OK, rendered)
                 return
@@ -12703,6 +12709,17 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 if request_path == "/api/newsletter/sync-guests":
                     result = self.service.newsletter.sync_guest_opt_ins(actor=actor)
                     self._send_json(HTTPStatus.OK, {"result": result, "summary": self.service.newsletter.summary()})
+                    return
+                if request_path == "/api/newsletter/sync-guest-profiles":
+                    payload = self._read_json_payload(max_bytes=10_000)
+                    result = self.service.newsletter.sync_guest_profiles(
+                        actor=actor, confirm=bool(payload.get("confirm")),
+                    )
+                    self._send_json(HTTPStatus.OK, {
+                        "result": result,
+                        "summary": self.service.newsletter.summary(),
+                        "analytics": self.service.newsletter.analytics(),
+                    })
                     return
                 if request_path == "/api/newsletter/import/wordpress":
                     try:

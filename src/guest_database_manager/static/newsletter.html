@@ -7,7 +7,7 @@
   <link rel="icon" href="/static/mirror-talk-logo.png" type="image/png">
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261221.1">
-  <link rel="stylesheet" href="/static/newsletter.css?v=20261221.1">
+  <link rel="stylesheet" href="/static/newsletter.css?v=20261221.2">
 </head>
 <body>
 <main class="page-shell newsletter-page">
@@ -15,7 +15,7 @@
     <div>
       <p class="eyebrow">Owned audience</p>
       <h1>Newsletter</h1>
-      <p class="hero-copy">Import subscribers, protect opt-outs permanently, compose a campaign, and send only after explicit approval.</p>
+      <p class="hero-copy">Grow the audience, add guest profiles with permanent opt-outs, track delivery and signup analytics, compose campaigns, and send only after explicit approval.</p>
     </div>
     <nav class="newsletter-nav" aria-label="Newsletter navigation">
       <a class="dashboard-link" href="/dashboard">Dashboard</a>
@@ -33,6 +33,35 @@
   </section>
 
   <p id="newsletter-message" class="newsletter-message" role="status" aria-live="polite"></p>
+
+  <section class="newsletter-panel" id="newsletter-analytics" aria-labelledby="newsletter-analytics-title">
+    <div class="section-heading newsletter-analytics-head">
+      <div>
+        <p class="eyebrow">Performance overview</p>
+        <h2 id="newsletter-analytics-title">Newsletter analytics</h2>
+        <p class="tool-copy">Audience growth, guest profile coverage, campaign delivery, and the first-party signup funnel in one overview.</p>
+      </div>
+      <button id="nl-refresh" class="secondary-button" type="button">Refresh analytics</button>
+    </div>
+    <div id="nl-analytics-cards" class="newsletter-analytics-cards" aria-label="Newsletter analytics highlights"></div>
+    <div class="newsletter-analytics-grid">
+      <article class="newsletter-card">
+        <h3>Audience by source</h3>
+        <div id="nl-source-table" class="newsletter-table-wrap"></div>
+      </article>
+      <article class="newsletter-card">
+        <h3>Guest profile coverage</h3>
+        <div id="nl-guest-coverage"></div>
+      </article>
+    </div>
+    <h3>Campaign delivery</h3>
+    <p id="nl-campaign-summary" class="field-hint"></p>
+    <div id="nl-campaign-analytics" class="newsletter-table-wrap"></div>
+    <h3>First-party signup funnel</h3>
+    <p id="nl-funnel-summary" class="field-hint"></p>
+    <div id="nl-funnel-table" class="newsletter-table-wrap"></div>
+    <p id="nl-analytics-note" class="field-hint"></p>
+  </section>
 
   <section class="newsletter-panel" id="newsletter-autopilot" aria-labelledby="autopilot-title">
     <div class="section-heading">
@@ -73,8 +102,8 @@
     <div class="section-heading">
       <div>
         <p class="eyebrow">Audience</p>
-        <h2 id="audience-title">Subscribers, consent, and opt-outs</h2>
-        <p class="tool-copy">Only explicit subscribers are sendable. Unsubscribes, bounces, paused and unsubscribed WordPress rows are permanently suppressed even if a later CSV includes them again.</p>
+        <h2 id="audience-title">Subscribers, guest profiles, and opt-outs</h2>
+        <p class="tool-copy">Active subscribers and added guest profiles are sendable. Every email includes a one-click unsubscribe link; unsubscribes, bounces, paused and unsubscribed rows are permanently suppressed and never re-added by imports or guest sync.</p>
       </div>
     </div>
     <div class="newsletter-actions-grid">
@@ -85,10 +114,10 @@
         <button class="primary-button" type="submit">Import CSV</button>
       </form>
       <form id="nl-guest-sync-form" class="newsletter-card">
-        <h3>Guest opt-ins</h3>
-        <p class="field-hint">Adds only guests with an explicit newsletter opt-in. Guests without marketing consent are never enrolled automatically.</p>
+        <h3>Add guest profiles</h3>
+        <p class="field-hint">Adds all active guest profiles with valid email addresses to the newsletter audience under an opt-out model. Previously unsubscribed or suppressed addresses are never re-added, and invalid or missing addresses are skipped.</p>
         <p id="nl-guest-summary" class="field-hint"></p>
-        <button class="secondary-button" type="submit">Sync guest opt-ins</button>
+        <button class="secondary-button" type="submit">Add all guest profiles</button>
       </form>
       <form id="nl-suppress-form" class="newsletter-card">
         <h3>Add to do-not-send</h3>
@@ -140,6 +169,6 @@
     <div id="nl-campaigns" class="newsletter-list" aria-live="polite"></div>
   </section>
 </main>
-<script src="/static/newsletter.js?v=20261221.1" defer></script>
+<script src="/static/newsletter.js?v=20261221.2" defer></script>
 </body>
 </html>

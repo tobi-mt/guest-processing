@@ -109,6 +109,103 @@ def test_guest_opt_in_sync_only_enrolls_explicit_consent_and_respects_suppressio
     assert service.sync_guest_opt_ins(actor="tester")["added"] == 0
 
 
+def test_guest_profile_sync_adds_all_active_guests_and_never_overrides_opt_outs(temp_db):
+    service = NewsletterService(temp_db.db_path, send_delay_seconds=0)
+    active = temp_db.insert_guest({"full_name": "Active Guest", "email": "active@example.com"})
+    active_id = active["id"] if isinstance(active, dict) else int(active)
+    duplicate = temp_db.insert_guest({"full_name": "Duplicate Guest", "email": "ACTIVE@example.com"})
+    duplicate_id = duplicate["id"] if isinstance(duplicate, dict) else int(duplicate)
+    suppressed = temp_db.insert_guest({"full_name": "Suppressed Guest", "email": "suppressed@example.com"})
+    suppressed_id = suppressed["id"] if isinstance(suppressed, dict) else int(suppressed)
+    merged = temp_db.insert_guest({"full_name": "Merged Guest", "email": "merged@example.com"})
+    merged_id = merged["id"] if isinstance(merged, dict) else int(merged)
+    temp_db.insert_guest({"full_name": "Invalid Guest", "email": "not-an-email"})
+    temp_db.insert_guest({"full_name": "No Email Guest", "email": ""})
+    with sqlite3.connect(temp_db.db_path) as conn:
+        conn.execute("UPDATE guests SET identity_status = 'merged' WHERE id = ?", (merged_id,))
+        conn.commit()
+    service.suppress_email("suppressed@example.com", reason="manual_do_not_send", actor="tester")
+
+    with pytest.raises(NewsletterError, match="Confirm adding"):
+        service.sync_guest_profiles(actor="tester")
+    result = service.sync_guest_profiles(actor="tester", confirm=True)
+    assert result["added"] == 1
+    assert result["skipped_suppressed"] == 1
+    assert result["skipped_duplicate"] == 1
+    assert result["skipped_merged"] == 1
+    assert result["invalid"] == 2
+    assert result["unique_valid_guests"] == 2
+    assert result["import_id"]
+    summary = service.summary()
+    assert summary["subscribers_active"] == 1
+    assert summary["active_by_source"] == {"guest-profile": 1}
+    subscriber = service.list_subscribers()[0]
+    assert subscriber["email"] == "active@example.com"
+    assert subscriber["source"] == "guest-profile"
+    assert subscriber["consent_basis"] == "guest_relationship_opt_out"
+
+    repeated = service.sync_guest_profiles(actor="tester", confirm=True)
+    assert repeated["added"] == 0 and repeated["updated"] == 0
+
+    with sqlite3.connect(temp_db.db_path) as conn:
+        token = conn.execute(
+            "SELECT unsubscribe_token FROM newsletter_subscribers WHERE normalized_email = 'active@example.com'"
+        ).fetchone()[0]
+    service.unsubscribe_token(token)
+    after_unsubscribe = service.sync_guest_profiles(actor="tester", confirm=True)
+    assert after_unsubscribe["added"] == 0
+    assert after_unsubscribe["skipped_suppressed"] >= 1
+    assert service.summary()["subscribers_active"] == 0
+
+
+def test_newsletter_analytics_overview_reports_audience_delivery_and_guest_coverage(temp_db):
+    manager = FakeEmailManager()
+    service = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    temp_db.insert_guest({"full_name": "Guest One", "email": "guest1@example.com"})
+    temp_db.insert_guest({"full_name": "Guest Two", "email": "guest2@example.com"})
+    service.suppress_email("guest2@example.com", reason="manual_do_not_send", actor="tester")
+    sync = service.sync_guest_profiles(actor="tester", confirm=True)
+    assert sync["added"] == 1 and sync["skipped_suppressed"] == 1
+    service.import_wordpress_csv(_csv([("reader@example.com", "Reader", "Subscribed")]), actor="tester")
+
+    created = service.create_campaign(
+        subject="Analytics issue", body_text="Hello {{first_name}}, here is the update.", actor="tester"
+    )
+    campaign_id = created["campaign"]["id"]
+    service.approve_campaign(campaign_id, actor="tester")
+    sent = service.send_campaign(campaign_id, actor="tester", confirm=True, batch_limit=10)
+    assert sent["campaign"]["status"] == "sent"
+
+    analytics = service.dashboard()["analytics"]
+    audience = analytics["audience"]
+    assert audience["active_subscribers"] == 2
+    assert audience["eligible_recipients"] == 2
+    assert audience["new_last_7_days"] == 2
+    assert audience["active_by_source"]["guest-profile"] == 1
+    assert audience["active_by_source"]["wordpress-import"] == 1
+
+    guests = analytics["guest_profiles"]
+    assert guests["total_active"] == 2
+    assert guests["unique_valid_emails"] == 2
+    assert guests["enrolled_active"] == 1
+    assert guests["suppressed_or_unsubscribed"] == 1
+    assert guests["not_synced"] == 0
+
+    campaigns = analytics["campaigns"]
+    assert campaigns["completed"] == 1
+    assert campaigns["recipients"]["sent"] == 2
+    assert campaigns["delivery_rate_pct"] == 100.0
+    assert campaigns["failure_rate_pct"] == 0.0
+    assert campaigns["recent"][0]["delivery_rate_pct"] == 100.0
+    assert "funnel" in analytics
+    assert "email_signup" in analytics["funnel"]["events"]
+
+
 def test_unsubscribe_is_prefetch_safe_and_permanent_across_reimports(temp_db):
     service = NewsletterService(temp_db.db_path, send_delay_seconds=0)
     service.import_wordpress_csv(_csv([("reader@example.com", "Reader", "Subscribed")]), actor="tester")
@@ -252,8 +349,11 @@ def test_intelligent_editorial_issue_plan_renders_rich_animated_html(temp_db):
     assert len(picks["loved"]) >= 1
     assert "/static/newsletter-hero.gif" in preview["body_html"]
     assert "/l/" in preview["body_html"] and "/newsletter" in preview["body_html"]
-    assert "{{unsubscribe_url}}" in preview["body_html"]
-    assert "{{first_name}}" in preview["body_html"]
+    assert "{{" not in preview["body_text"]
+    assert "{{" not in preview["body_html"]
+    assert "Hello there," in preview["body_text"]
+    assert "Hello there," in preview["body_html"]
+    assert "/newsletter/unsubscribe?token=preview-token" in preview["body_html"]
     assert "<script" not in preview["body_html"].lower()
     monthly = service.newsletter.preview_issue("monthly", now=now)
     assert monthly["issue_type"] == "monthly"
@@ -300,7 +400,9 @@ def test_weekly_autopilot_sends_once_with_rich_html_and_respects_schedule(temp_d
     assert len(manager.sent) == 1
     message = manager.sent[0]
     assert "newsletter-hero.gif" in message["html_body"]
-    assert "{{unsubscribe_url}}" not in message["html_body"]
+    assert "{{" not in message["body"]
+    assert "{{" not in message["html_body"]
+    assert "Hello Reader," in message["html_body"]
     assert "/newsletter/unsubscribe?token=" in message["html_body"]
     assert "Autopilot Episode" in message["html_body"] or "Evergreen" in message["html_body"]
     issues = service.newsletter.list_issues()

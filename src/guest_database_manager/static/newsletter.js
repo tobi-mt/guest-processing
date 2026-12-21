@@ -80,19 +80,141 @@ function shortDate(value) {
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
 }
 
+function formatPct(value) {
+  return value == null ? '—' : `${value}%`;
+}
+
+const SOURCE_LABELS = {
+  'guest-opt-in': 'Guest opt-in',
+  'guest-profile': 'Guest profiles',
+  'wordpress-import': 'WordPress import',
+  'listen-page': 'Listen page',
+};
+
+function sourceLabel(value) {
+  return SOURCE_LABELS[value] || String(value || 'Unknown').replaceAll('_', ' ').replaceAll('-', ' ');
+}
+
 function renderSummary(summary) {
   $('nl-active').textContent = String(summary.subscribers_active ?? 0);
-  const sourceParts = Object.entries(summary.active_by_source || {}).map(([key, value]) => `${key}: ${value}`);
+  const sourceParts = Object.entries(summary.active_by_source || {}).map(([key, value]) => `${sourceLabel(key)}: ${value}`);
   $('nl-active-note').textContent = sourceParts.length ? sourceParts.join(' · ') : 'No active subscribers yet';
   $('nl-eligible').textContent = String(summary.eligible_recipients ?? 0);
   $('nl-suppressed').textContent = String(summary.suppressed_total ?? 0);
   $('nl-sender').textContent = summary.sender_configured ? 'Ready' : 'Not configured';
-  $('nl-guest-note').textContent = `${summary.guests_opted_in ?? 0} guest opt-ins · ${summary.guests_without_marketing_opt_in ?? 0} without marketing consent excluded`;
-  $('nl-guest-summary').textContent = `${summary.guests_opted_in ?? 0} guests explicitly opted in. Only those are eligible from the guest list.`;
+  $('nl-guest-note').textContent = `${summary.guests_opted_in ?? 0} explicit guest opt-ins on file`;
+}
+
+function analyticsCard(label, value, note) {
+  const card = document.createElement('article');
+  card.className = 'stat-card';
+  const title = document.createElement('span');
+  title.textContent = label;
+  const strong = document.createElement('strong');
+  strong.textContent = value;
+  const small = document.createElement('small');
+  small.textContent = note;
+  card.append(title, strong, small);
+  return card;
+}
+
+function renderAnalytics(analytics) {
+  if (!analytics) return;
+  const audience = analytics.audience || {};
+  const guests = analytics.guest_profiles || {};
+  const campaigns = analytics.campaigns || {};
+  const issues = analytics.issues || {};
+  const funnel = analytics.funnel || {};
+  const recipients = campaigns.recipients || {};
+
+  const cards = $('nl-analytics-cards');
+  cards.replaceChildren(
+    analyticsCard('New subscribers · 30 days', String(audience.new_last_30_days ?? 0), `${audience.new_last_7_days ?? 0} in the last 7 days`),
+    analyticsCard('Campaign delivery rate', formatPct(campaigns.delivery_rate_pct), `${recipients.sent ?? 0} sent · ${recipients.failed ?? 0} failed`),
+    analyticsCard('Guest profiles enrolled', String(guests.enrolled_active ?? 0), `${guests.unique_valid_emails ?? 0} unique valid guest emails`),
+    analyticsCard('Unsubscribed', String(audience.unsubscribed_subscribers ?? 0), `${audience.suppressed_total ?? 0} total on do-not-send list`),
+  );
+
+  const activeBySource = audience.active_by_source || {};
+  const totalActive = Math.max(1, Number(audience.active_subscribers || 0));
+  const sourceRows = Object.entries(activeBySource).map(([source, count]) => [
+    sourceLabel(source), count, formatPct(Math.round((Number(count) / totalActive) * 1000) / 10),
+  ]);
+  $('nl-source-table').replaceChildren(table(['Source', 'Active subscribers', 'Share'], sourceRows, 'No active subscribers yet.'));
+
+  $('nl-guest-coverage').replaceChildren(table(
+    ['Metric', 'Count'],
+    [
+      ['Active guest profiles', guests.total_active ?? 0],
+      ['Rows with valid email', guests.with_valid_email_rows ?? 0],
+      ['Unique valid emails', guests.unique_valid_emails ?? 0],
+      ['Enrolled and active', guests.enrolled_active ?? 0],
+      ['Suppressed or unsubscribed', guests.suppressed_or_unsubscribed ?? 0],
+      ['Invalid or missing email', guests.invalid_or_missing_email ?? 0],
+      ['Not yet synced', guests.not_synced ?? 0],
+    ],
+    'No guest profiles found.',
+  ));
+  $('nl-guest-summary').textContent = `${guests.enrolled_active ?? 0} of ${guests.unique_valid_emails ?? 0} unique valid guest emails enrolled · ${guests.suppressed_or_unsubscribed ?? 0} suppressed/unsubscribed · ${guests.not_synced ?? 0} not yet synced.`;
+  $('nl-guest-note').textContent = `${guests.enrolled_active ?? 0} of ${guests.unique_valid_emails ?? 0} guest emails enrolled`;
+
+  const campaignSummary = [
+    `${campaigns.total ?? 0} total campaigns`,
+    `${campaigns.completed ?? 0} completed`,
+    `${issues.total ?? 0} autonomous issues`,
+    `${recipients.sent ?? 0} emails sent`,
+    `${recipients.failed ?? 0} failed`,
+    `${recipients.skipped_suppressed ?? 0} skipped as suppressed`,
+    `${recipients.pending ?? 0} pending`,
+    `failure rate ${formatPct(campaigns.failure_rate_pct)}`,
+  ];
+  $('nl-campaign-summary').textContent = campaignSummary.join(' · ');
+  const recentRows = (campaigns.recent || []).map((campaign) => [
+    campaign.name || campaign.subject,
+    campaign.kind === 'autonomous' ? `Autonomous · ${campaign.issue_key || 'issue'}` : 'Manual',
+    String(campaign.status || '').replaceAll('_', ' '),
+    campaign.total_recipients ?? 0,
+    campaign.sent_count ?? 0,
+    campaign.failed_count ?? 0,
+    campaign.skipped_count ?? 0,
+    formatPct(campaign.delivery_rate_pct),
+    shortDate(campaign.updated_at || campaign.created_at),
+  ]);
+  $('nl-campaign-analytics').replaceChildren(table(
+    ['Campaign', 'Type', 'Status', 'Recipients', 'Sent', 'Failed', 'Skipped', 'Delivery', 'Updated'],
+    recentRows,
+    'No campaigns yet. The first autonomous issue will appear here when sent.',
+  ));
+
+  const events = funnel.events || {};
+  const eventOrder = ['click', 'landing_view', 'subscribe_click', 'email_signup', 'listen_click', 'follow_click'];
+  const eventLabels = {
+    click: 'Social / amplification clicks',
+    landing_view: 'Landing page views',
+    subscribe_click: 'Subscribe button clicks',
+    email_signup: 'Email signups',
+    listen_click: 'Listen clicks',
+    follow_click: 'Follow clicks',
+  };
+  const funnelRows = eventOrder.map((key) => [
+    eventLabels[key] || key,
+    Number((events[key] || {}).unique_valid || 0),
+    Number((events[key] || {}).raw || 0),
+  ]);
+  $('nl-funnel-table').replaceChildren(table(['Stage', 'Unique valid', 'Raw events'], funnelRows, 'No funnel events recorded yet.'));
+  const rates = funnel.conversion_rates_pct || {};
+  $('nl-funnel-summary').textContent = [
+    `Click → landing view ${formatPct(rates.click_to_landing_view)}`,
+    `Landing → email signup ${formatPct(rates.landing_to_email_signup)}`,
+    `Landing → listen click ${formatPct(rates.landing_to_listen_click)}`,
+    `Landing → follow click ${formatPct(rates.landing_to_follow_click)}`,
+  ].join(' · ');
+  $('nl-analytics-note').textContent = `${analytics.notes || ''} Updated ${shortDate(analytics.generated_at)}.`.trim();
 }
 
 function renderDashboard(data) {
   renderSummary(data.summary || {});
+  renderAnalytics(data.analytics || {});
   const subscribers = (data.subscribers || []).map((item) => [
     item.email, item.name, item.source, item.status, item.suppression_reason, shortDate(item.updated_at),
   ]);
@@ -319,10 +441,15 @@ $('nl-import-form').addEventListener('submit', async (event) => {
 
 $('nl-guest-sync-form').addEventListener('submit', async (event) => {
   event.preventDefault();
+  const confirmed = window.confirm(
+    'Add all active guest profiles with valid email addresses to the newsletter audience? They will receive future newsletter issues unless they unsubscribe. Every email includes a one-click unsubscribe link, and existing opt-outs are never overridden.'
+  );
+  if (!confirmed) return;
   try {
-    const data = await api('/api/newsletter/sync-guests', { method: 'POST', body: {} });
+    setMessage('Adding guest profiles…');
+    const data = await api('/api/newsletter/sync-guest-profiles', { method: 'POST', body: { confirm: true } });
     const r = data.result;
-    setMessage(`Guest opt-in sync: ${r.added} added, ${r.updated} updated, ${r.skipped_suppressed} already suppressed, ${r.skipped_unsubscribed} unsubscribed.`);
+    setMessage(`Guest profiles: ${r.added} added, ${r.updated} updated, ${r.skipped_suppressed} already suppressed, ${r.skipped_unsubscribed} unsubscribed, ${r.skipped_duplicate} duplicate, ${r.invalid} invalid.`);
     await refresh();
   } catch (error) { setMessage(error.message, true); }
 });
@@ -358,6 +485,11 @@ $('nl-campaign-form').addEventListener('submit', async (event) => {
 });
 
 $('nl-preview-close').addEventListener('click', () => { $('nl-preview').hidden = true; });
+$('nl-refresh').addEventListener('click', async () => {
+  setMessage('Refreshing newsletter analytics…');
+  await refresh();
+  setMessage('Newsletter analytics refreshed.');
+});
 
 $('nl-autopilot-form').addEventListener('submit', async (event) => {
   event.preventDefault();

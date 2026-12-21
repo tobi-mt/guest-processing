@@ -901,7 +901,7 @@ THREADS_SCOPES = "threads_basic,threads_content_publish,threads_manage_insights"
 LINKEDIN_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 LINKEDIN_API = "https://api.linkedin.com"
-LINKEDIN_SCOPES = "openid profile w_organization_social r_organization_social rw_organization_admin"
+LINKEDIN_SCOPES = "w_organization_social r_organization_social rw_organization_admin"
 LINKEDIN_VERSION = "202611"
 LINKEDIN_ORGANIZATION_URN_ENV = "MIRROR_TALK_LINKEDIN_ORGANIZATION_URN"
 
@@ -1174,7 +1174,7 @@ class ThreadsPublisher:
 
 
 class LinkedInOAuth:
-    """LinkedIn 3-legged OAuth for member posting."""
+    """LinkedIn 3-legged OAuth for Company Page publishing."""
 
     def __init__(self, app: Dict[str, str]):
         self.client_id = _text(app.get("client_id"))
@@ -1209,7 +1209,20 @@ class LinkedInOAuth:
         except requests.RequestException as exc:
             raise PublisherError("LinkedIn could not be reached.") from exc
         if not response.ok:
-            raise PublisherError(f"LinkedIn rejected the authorization (HTTP {response.status_code}).")
+            detail = ""
+            try:
+                payload = response.json() or {}
+                detail = _text(
+                    payload.get("error_description")
+                    or payload.get("error")
+                    or payload.get("message")
+                )
+            except ValueError:
+                detail = ""
+            suffix = f": {detail[:200]}" if detail else ""
+            raise PublisherError(
+                f"LinkedIn rejected the authorization (HTTP {response.status_code}){suffix}."
+            )
         payload = response.json() or {}
         token = _text(payload.get("access_token"))
         if not token:
@@ -1261,40 +1274,73 @@ class LinkedInPublisher:
                 organizations.append(urn)
         return organizations
 
-    def verify(self) -> Dict[str, Any]:
+    def organization_name(self, organization_urn: str) -> str:
+        target = _text(organization_urn)
+        if not target.startswith("urn:li:organization:"):
+            return ""
+        organization_id = target.rsplit(":", 1)[-1]
         try:
             response = requests.get(
-                f"{LINKEDIN_API}/v2/userinfo",
-                headers={"Authorization": f"Bearer {self.access_token}"},
+                f"{LINKEDIN_API}/rest/organizations/{quote(organization_id, safe='')}",
+                headers={**self._headers(), "Content-Type": "application/json"},
                 timeout=30,
             )
-        except requests.RequestException as exc:
-            raise PublisherError("LinkedIn could not be reached.") from exc
+        except requests.RequestException:
+            return ""
         if not response.ok:
-            raise PublisherError(f"LinkedIn rejected the credentials (HTTP {response.status_code}).")
-        payload = response.json() or {}
-        subject = _text(payload.get("sub"))
-        member_urn = f"urn:li:person:{subject}" if subject else ""
+            return ""
+        try:
+            payload = response.json() or {}
+        except ValueError:
+            return ""
+        localized = (payload.get("name") or {}).get("localized") or {}
+        return _text(
+            payload.get("localizedName")
+            or localized.get("en_US")
+            or next((value for value in localized.values() if value), "")
+        )
+
+    def verify(self) -> Dict[str, Any]:
         organization_urn = self.author_urn if self.author_urn.startswith("urn:li:organization:") else ""
         if not organization_urn:
             organization_urn = _text(os.environ.get(LINKEDIN_ORGANIZATION_URN_ENV))
+        organization_label = _text(os.environ.get("MIRROR_TALK_LINKEDIN_ORGANIZATION_LABEL"))
         if not organization_urn:
             organizations = self.organizations()
+            if not organizations:
+                raise PublisherError(
+                    "LinkedIn returned no Company Pages you administer. Sign in with a Company Page "
+                    "administrator account and confirm Community Management API access is approved."
+                )
             if len(organizations) == 1:
                 organization_urn = organizations[0]
+                organization_label = self.organization_name(organization_urn) or organization_label
+            else:
+                matches = []
+                for candidate in organizations:
+                    name = self.organization_name(candidate)
+                    searchable = name.casefold()
+                    if any(
+                        token in searchable
+                        for token in ("mirror talk", "mirrortalk", "mtsoulful", "soulful conversations")
+                    ):
+                        matches.append((candidate, name))
+                if len(matches) == 1:
+                    organization_urn, organization_label = matches[0]
         if not organization_urn.startswith("urn:li:organization:"):
             raise PublisherError(
                 "Connect a LinkedIn Company Page approved for the Community Management API; "
-                "personal-profile publishing is disabled."
+                "personal-profile publishing is disabled. If you administer multiple pages, set "
+                f"{LINKEDIN_ORGANIZATION_URN_ENV} to the Mirror Talk page URN and reconnect."
             )
         return {
             "id": organization_urn,
             "author_urn": organization_urn,
             "organization_urn": organization_urn,
-            "member_urn": member_urn,
-            "name": _text(payload.get("name")),
+            "member_urn": "",
+            "name": organization_label or "Mirror Talk: Soulful Conversations",
             "username": organization_urn.rsplit(":", 1)[-1],
-            "email": _text(payload.get("email")),
+            "email": "",
         }
 
     def _upload_image(self, content: bytes, index: int) -> str:

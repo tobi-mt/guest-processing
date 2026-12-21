@@ -129,9 +129,12 @@ def test_newsletter_dashboard_and_prefetch_safe_unsubscribe_http(monkeypatch, te
         page = session.get(f"{base_url}/newsletter", timeout=5)
         assert page.status_code == 200
         assert "Newsletter" in page.text
+        assert "Newsletter analytics" in page.text
         dashboard = session.get(f"{base_url}/api/newsletter/dashboard", timeout=5)
         assert dashboard.status_code == 200
         assert dashboard.json()["summary"]["subscribers_active"] == 1
+        assert dashboard.json()["analytics"]["audience"]["active_subscribers"] == 1
+        assert dashboard.json()["analytics"]["campaigns"]["delivery_rate_pct"] is None
 
         # Email scanners prefetch links with GET; that must not unsubscribe anyone.
         preview = requests.get(

@@ -351,8 +351,6 @@ def test_linkedin_oauth_publish_and_metrics(monkeypatch):
         return FakeResponse({})
 
     def fake_get(url, params=None, headers=None, timeout=None):
-        if url.endswith("/userinfo"):
-            return FakeResponse({"sub": "abc123", "name": "Mirror Talk", "preferred_username": "mirrortalk"})
         if "/socialActions/" in url:
             return FakeResponse({"likesSummary": {"totalLikes": 14}, "commentsSummary": {"totalFirstLevelComments": 2}})
         raise AssertionError(f"unexpected get {url}")
@@ -364,12 +362,14 @@ def test_linkedin_oauth_publish_and_metrics(monkeypatch):
     oauth = LinkedInOAuth({"client_id": "cid", "client_secret": "secret"})
     auth_url = oauth.authorize_url("https://example.com/cb", "state")
     assert "w_organization_social" in auth_url
+    assert "rw_organization_admin" in auth_url
+    assert "openid" not in auth_url and "profile" not in auth_url
     assert "w_member_social" not in auth_url
     assert oauth.exchange("code", "https://example.com/cb")["access_token"] == "li-token"
     publisher = LinkedInPublisher({"access_token": "li-token"})
     profile = publisher.verify()
     assert profile["author_urn"] == "urn:li:organization:77756357"
-    assert profile["member_urn"] == "urn:li:person:abc123"
+    assert profile["name"] == "Mirror Talk: Soulful Conversations"
     publisher = LinkedInPublisher({"access_token": "li-token", "author_urn": profile["author_urn"]})
     result = publisher.publish_images(images=[b"image-bytes"], caption="LinkedIn caption", alt_texts=["Cover"])
     assert result["provider"] == "linkedin"
@@ -398,7 +398,7 @@ def test_linkedin_publisher_refuses_personal_profile_and_can_discover_single_pag
     def fake_get(url, params=None, headers=None, timeout=None):
         calls.append((url, params))
         if url.endswith("/userinfo"):
-            return FakeResponse({"sub": "abc123", "name": "Personal Member", "preferred_username": "member"})
+            raise AssertionError("Community Management OAuth must not depend on OpenID userinfo")
         if url.endswith("/rest/organizationAcls"):
             assert params["q"] == "roleAssignee"
             assert params["role"] == "ADMINISTRATOR"
@@ -407,11 +407,14 @@ def test_linkedin_publisher_refuses_personal_profile_and_can_discover_single_pag
                 "state": "APPROVED", "role": "ADMINISTRATOR",
                 "organizationTarget": "urn:li:organization:77756357",
             }]})
+        if url.endswith("/rest/organizations/77756357"):
+            return FakeResponse({"localizedName": "Mirror Talk: Soulful Conversations", "vanityName": "mirror-talk"})
         raise AssertionError(f"unexpected url {url}")
 
     monkeypatch.setattr("guest_database_manager.social_providers.requests.get", fake_get)
     profile = LinkedInPublisher({"access_token": "token"}).verify()
     assert profile["organization_urn"] == "urn:li:organization:77756357"
+    assert profile["name"] == "Mirror Talk: Soulful Conversations"
     with pytest.raises(Exception, match="limited to the connected Mirror Talk Company Page"):
         LinkedInPublisher({"access_token": "token"}).publish_images(
             images=[b"image"], caption="Personal post should be refused"

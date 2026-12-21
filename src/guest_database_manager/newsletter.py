@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, Optional
 from urllib.parse import quote
 
 from guest_database_manager.db_connection import connect_database
-from guest_database_manager.social_funnel import is_valid_subscriber_email, normalize_email
+from guest_database_manager.social_funnel import FunnelStore, is_valid_subscriber_email, normalize_email
 from guest_database_manager.social_text import plain_line
 from guest_database_manager.newsletter_editorial import (
     build_issue_plan,
@@ -220,6 +220,106 @@ class NewsletterService:
             "skipped_unsubscribed": skipped_unsubscribed,
             "invalid": invalid,
         }
+
+    def sync_guest_profiles(
+        self, *, actor: str = "newsletter-sync", confirm: bool = False,
+    ) -> Dict[str, Any]:
+        """Add every active guest profile with a valid email to the audience.
+
+        Every newsletter already carries a one-click unsubscribe link and
+        List-Unsubscribe headers. Permanent suppressions and prior unsubscribes
+        are never overridden, invalid or missing addresses are skipped, and
+        merged duplicate identities are ignored.
+        """
+        if not confirm:
+            raise NewsletterError(
+                "Confirm adding all active guest profiles to the newsletter audience."
+            )
+        added = updated = skipped_suppressed = skipped_unsubscribed = 0
+        invalid = skipped_duplicate = skipped_merged = 0
+        seen: set[str] = set()
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            guests = conn.execute(
+                """SELECT id,
+                          COALESCE(NULLIF(TRIM(full_name), ''), TRIM(COALESCE(name, ''))) AS full_name,
+                          email, identity_status
+                   FROM guests
+                   ORDER BY id"""
+            ).fetchall()
+            for guest in guests:
+                identity_status = str(guest["identity_status"] or "active").strip().casefold()
+                if identity_status in {"merged", "deleted"}:
+                    skipped_merged += 1
+                    continue
+                email = str(guest["email"] or "").strip()
+                normalized = normalize_email(email)
+                if not is_valid_subscriber_email(email):
+                    invalid += 1
+                    continue
+                if normalized in seen:
+                    skipped_duplicate += 1
+                    continue
+                seen.add(normalized)
+                if self._suppression_reason(conn, normalized):
+                    skipped_suppressed += 1
+                    continue
+                existing = conn.execute(
+                    "SELECT id, email, status, unsubscribe_token, name FROM newsletter_subscribers WHERE normalized_email = ?",
+                    (normalized,),
+                ).fetchone()
+                name = plain_line(guest["full_name"])[:160]
+                if existing:
+                    if str(existing["status"]) != "subscribed":
+                        skipped_unsubscribed += 1
+                        continue
+                    self._ensure_subscriber_token(conn, int(existing["id"]), existing["unsubscribe_token"])
+                    next_name = name if name and not str(existing["name"] or "").strip() else str(existing["name"] or "")
+                    next_email = email[:254] if email[:254] != str(existing["email"] or "") else str(existing["email"] or "")
+                    if next_name != str(existing["name"] or "") or next_email != str(existing["email"] or ""):
+                        conn.execute(
+                            "UPDATE newsletter_subscribers SET email = ?, name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            (next_email, next_name, int(existing["id"])),
+                        )
+                        updated += 1
+                    continue
+                conn.execute(
+                    """INSERT INTO newsletter_subscribers
+                       (email, normalized_email, name, source, status, consent_basis, unsubscribe_token)
+                       VALUES (?, ?, ?, 'guest-profile', 'subscribed', 'guest_relationship_opt_out', ?)""",
+                    (email[:254], normalized, name, _new_unsubscribe_token()),
+                )
+                added += 1
+            result: Dict[str, Any] = {
+                "status": "ok",
+                "added": added,
+                "updated": updated,
+                "skipped_suppressed": skipped_suppressed,
+                "skipped_unsubscribed": skipped_unsubscribed,
+                "skipped_duplicate": skipped_duplicate,
+                "skipped_merged": skipped_merged,
+                "invalid": invalid,
+                "unique_valid_guests": len(seen),
+            }
+            if added or updated:
+                cursor = conn.execute(
+                    """INSERT INTO newsletter_imports
+                       (filename, list_kind, actor, total_rows, summary_json)
+                       VALUES ('Guest profiles', 'guest-profiles', ?, ?, ?)""",
+                    (
+                        actor[:120], len(guests),
+                        json.dumps(result, ensure_ascii=False, sort_keys=True),
+                    ),
+                )
+                import_id = int(cursor.lastrowid)
+                self._audit(
+                    conn, entity_type="newsletter_import", entity_id=import_id,
+                    event_type="guest_profiles_synced", actor=actor,
+                    after={**result, "import_id": import_id},
+                )
+                result["import_id"] = import_id
+            conn.commit()
+        return result
 
     def import_wordpress_csv(
         self, csv_text: str, *, filename: str = "", actor: str = "operator",
@@ -551,9 +651,164 @@ class NewsletterService:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def analytics(self) -> Dict[str, Any]:
+        """Return aggregate newsletter audience, delivery, and funnel analytics."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            subscriber_counts = {
+                str(row["status"]): int(row["count"])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS count FROM newsletter_subscribers GROUP BY status"
+                )
+            }
+            source_counts = {
+                str(row["source"]): int(row["count"])
+                for row in conn.execute(
+                    """SELECT source, COUNT(*) AS count FROM newsletter_subscribers
+                       WHERE status = 'subscribed' GROUP BY source ORDER BY count DESC"""
+                )
+            }
+            suppression_reasons = {
+                str(row["reason"]): int(row["count"])
+                for row in conn.execute(
+                    "SELECT reason, COUNT(*) AS count FROM newsletter_suppressions GROUP BY reason ORDER BY count DESC"
+                )
+            }
+            suppressed_emails = {
+                str(row[0] or "")
+                for row in conn.execute("SELECT normalized_email FROM newsletter_suppressions")
+            }
+            subscriber_status = {
+                str(row["normalized_email"]): str(row["status"] or "")
+                for row in conn.execute(
+                    "SELECT normalized_email, status FROM newsletter_subscribers"
+                )
+            }
+            new_7_days = int(conn.execute(
+                "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'subscribed' AND created_at >= datetime('now', '-7 days')"
+            ).fetchone()[0])
+            new_30_days = int(conn.execute(
+                "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'subscribed' AND created_at >= datetime('now', '-30 days')"
+            ).fetchone()[0])
+            eligible = len(self._eligible_emails_conn(conn))
+
+            guest_rows = conn.execute(
+                """SELECT email FROM guests
+                   WHERE COALESCE(NULLIF(TRIM(identity_status), ''), 'active') NOT IN ('merged', 'deleted')"""
+            ).fetchall()
+            active_guests = len(guest_rows)
+            valid_guest_rows = 0
+            valid_guest_emails: set[str] = set()
+            for row in guest_rows:
+                address = str(row["email"] or "").strip()
+                if not is_valid_subscriber_email(address):
+                    continue
+                valid_guest_rows += 1
+                valid_guest_emails.add(normalize_email(address))
+            enrolled_guests = 0
+            suppressed_guests = 0
+            for normalized in valid_guest_emails:
+                if normalized in suppressed_emails or subscriber_status.get(normalized) == "unsubscribed":
+                    suppressed_guests += 1
+                elif subscriber_status.get(normalized) == "subscribed":
+                    enrolled_guests += 1
+
+            campaign_status_counts = {
+                str(row["status"]): int(row["count"])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS count FROM newsletter_campaigns GROUP BY status"
+                )
+            }
+            recipient_counts = {
+                "pending": 0, "sent": 0, "failed": 0, "skipped_suppressed": 0,
+            }
+            for row in conn.execute(
+                "SELECT status, COUNT(*) AS count FROM newsletter_campaign_recipients GROUP BY status"
+            ):
+                key = str(row["status"])
+                if key in recipient_counts:
+                    recipient_counts[key] = int(row["count"])
+            attempted = recipient_counts["sent"] + recipient_counts["failed"]
+
+            def rate(numerator: int, denominator: int) -> Optional[float]:
+                if denominator <= 0:
+                    return None
+                return round(numerator * 100.0 / denominator, 1)
+
+            recent_campaigns = []
+            for row in conn.execute(
+                """SELECT id, name, subject, status, kind, issue_key, total_recipients,
+                          sent_count, failed_count, skipped_count, created_at, updated_at
+                   FROM newsletter_campaigns ORDER BY id DESC LIMIT 10"""
+            ).fetchall():
+                item = dict(row)
+                campaign_attempted = int(item.get("sent_count") or 0) + int(item.get("failed_count") or 0)
+                item["delivery_rate_pct"] = rate(int(item.get("sent_count") or 0), campaign_attempted)
+                recent_campaigns.append(item)
+
+            issue_by_type: Dict[str, int] = {}
+            issue_by_status: Dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT issue_type, status, COUNT(*) AS count FROM newsletter_issues GROUP BY issue_type, status"
+            ):
+                issue_type = str(row["issue_type"] or "")
+                status = str(row["status"] or "")
+                issue_by_type[issue_type] = issue_by_type.get(issue_type, 0) + int(row["count"])
+                issue_by_status[status] = issue_by_status.get(status, 0) + int(row["count"])
+            issue_total = sum(issue_by_type.values())
+
+        funnel = FunnelStore(self.db_path).summary()
+        active_subscribers = int(subscriber_counts.get("subscribed", 0))
+        unsubscribed = int(subscriber_counts.get("unsubscribed", 0))
+        suppressed_total = len(suppressed_emails)
+        return {
+            "generated_at": _stamp(),
+            "audience": {
+                "active_subscribers": active_subscribers,
+                "unsubscribed_subscribers": unsubscribed,
+                "suppressed_total": suppressed_total,
+                "eligible_recipients": eligible,
+                "active_by_source": source_counts,
+                "new_last_7_days": new_7_days,
+                "new_last_30_days": new_30_days,
+                "suppression_reasons": suppression_reasons,
+            },
+            "guest_profiles": {
+                "total_active": active_guests,
+                "with_valid_email_rows": valid_guest_rows,
+                "unique_valid_emails": len(valid_guest_emails),
+                "enrolled_active": enrolled_guests,
+                "suppressed_or_unsubscribed": suppressed_guests,
+                "invalid_or_missing_email": max(0, active_guests - valid_guest_rows),
+                "not_synced": max(0, len(valid_guest_emails) - enrolled_guests - suppressed_guests),
+            },
+            "campaigns": {
+                "status_counts": campaign_status_counts,
+                "total": sum(campaign_status_counts.values()),
+                "completed": int(campaign_status_counts.get("sent", 0))
+                + int(campaign_status_counts.get("completed_with_failures", 0)),
+                "recipients": recipient_counts,
+                "delivery_rate_pct": rate(recipient_counts["sent"], attempted),
+                "failure_rate_pct": rate(recipient_counts["failed"], attempted),
+                "recent": recent_campaigns,
+            },
+            "issues": {
+                "total": issue_total,
+                "by_type": issue_by_type,
+                "by_status": issue_by_status,
+            },
+            "funnel": funnel,
+            "notes": (
+                "Audience and delivery metrics are aggregate only; no subscriber email addresses are "
+                "included. Funnel events are unique, first-party, and bot-filtered. Email open tracking "
+                "is not enabled."
+            ),
+        }
+
     def dashboard(self) -> Dict[str, Any]:
         return {
             "summary": self.summary(),
+            "analytics": self.analytics(),
             "subscribers": self.list_subscribers(),
             "suppressions": self.list_suppressions(),
             "imports": self.list_imports(),
@@ -761,6 +1016,13 @@ class NewsletterService:
                 conn, issue_type=issue_type, issue_key=issue_key, now=current
             )
             recipient_count = len(self._eligible_emails_conn(conn))
+        preview_unsubscribe = f"{self._base_url()}/newsletter/unsubscribe?token=preview-token"
+        preview_text = self._render_body(
+            rendered["body_text"], name="", unsubscribe_url=preview_unsubscribe
+        )
+        preview_html = self._render_html(
+            rendered["body_html"], name="", unsubscribe_url=preview_unsubscribe
+        )
         return {
             "issue_type": issue_type,
             "issue_key": issue_key,
@@ -770,8 +1032,8 @@ class NewsletterService:
             "picks": plan["picks"],
             "all_episode_ids": plan["all_episode_ids"],
             "recipient_count": recipient_count,
-            "body_text": rendered["body_text"],
-            "body_html": rendered["body_html"],
+            "body_text": preview_text,
+            "body_html": preview_html,
         }
 
     def _create_autonomous_issue(
@@ -873,7 +1135,7 @@ class NewsletterService:
         manager = self._email_manager()
         if not manager or not manager.is_configured():
             return {"status": "sender_not_configured", "issue_type": issue_type, "issue_key": issue_key}
-        self.sync_guest_opt_ins(actor=actor)
+        self.sync_guest_profiles(actor=actor, confirm=True)
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
             if len(self._eligible_emails_conn(conn)) <= 0:
@@ -965,8 +1227,8 @@ class NewsletterService:
         return {"campaign": updated, "summary": self.summary()}
 
     def _render_body(self, body_text: str, *, name: str, unsubscribe_url: str) -> str:
-        display_name = plain_line(name) or "Friend"
-        first_name = display_name.split(" ", 1)[0] if display_name else "Friend"
+        display_name = plain_line(name) or "there"
+        first_name = display_name.split(" ", 1)[0] if display_name else "there"
         rendered = (
             body_text.replace("{{name}}", display_name)
             .replace("{{first_name}}", first_name)
@@ -985,8 +1247,8 @@ class NewsletterService:
     ) -> str:
         if not str(html_body or "").strip():
             return ""
-        display_name = plain_line(name) or "Friend"
-        first_name = display_name.split(" ", 1)[0] if display_name else "Friend"
+        display_name = plain_line(name) or "there"
+        first_name = display_name.split(" ", 1)[0] if display_name else "there"
         return (
             str(html_body)
             .replace("{{name}}", display_name)
