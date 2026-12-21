@@ -157,7 +157,7 @@ class BufferPublisher:
         organization_id = self.resolve_organization_id()
         if not image:
             raise PublisherError("Buffer image upload was empty.")
-        metadata = ", ".join(
+        metadata = ",".join(
             f"{key} {base64.b64encode(value.encode('utf-8')).decode('ascii')}"
             for key, value in (("filename", filename), ("organizationId", organization_id))
         )
