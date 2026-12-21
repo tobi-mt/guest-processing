@@ -7164,6 +7164,23 @@ class GuestWebService:
             raise WebInterfaceError("Guest could not be saved.")
         return serialize_guest(guest)
 
+    def _research_guest_with_comprehensive_fallback(self, guest: Dict[str, Any]) -> Dict[str, Any]:
+        """Read known profile URLs first, then run comprehensive web search on failure."""
+        try:
+            return research_guest_from_public_web(guest)
+        except ValueError as direct_error:
+            try:
+                research = research_guest_from_google_search(guest)
+            except ValueError as search_error:
+                raise ValueError(
+                    f"{direct_error} Search fallback: {search_error}"
+                ) from search_error
+            fallback = dict(research.get("search_fallback") or {})
+            fallback["triggered_by"] = "direct_public_web_failed"
+            fallback["direct_error"] = str(direct_error)[:240]
+            research["search_fallback"] = fallback
+            return research
+
     def research_guest(self, guest_id: int) -> Dict[str, Any]:
         """Fetch public profile context for a guest and store it for copilot use."""
         current = self.database.get_guest_by_id(guest_id)
@@ -7171,10 +7188,11 @@ class GuestWebService:
             raise WebInterfaceError("Guest not found.")
 
         try:
-            research = research_guest_from_public_web(current)
+            research = self._research_guest_with_comprehensive_fallback(current)
         except ValueError as exc:
             raise WebInterfaceError(str(exc))
         research["research_mode"] = "manual"
+        research["cache_status"] = "ready"
         self._persist_guest_research(current, research)
         self._invalidate_payload_cache("guests", "guests_lite", "planning", "planning_ai_copilot")
         guest = self.database.get_guest_by_id(guest_id)
@@ -7237,7 +7255,7 @@ class GuestWebService:
         errors: list[str] = []
         for guest in actionable[:limit]:
             try:
-                research = research_guest_from_public_web(guest)
+                research = self._research_guest_with_comprehensive_fallback(guest)
             except ValueError as exc:
                 errors.append(f"{_normalize_text(guest.get('full_name')) or 'Guest'}: {exc}")
                 self._persist_guest_research_failure(guest, str(exc), mode="manual")

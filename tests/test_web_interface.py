@@ -232,6 +232,146 @@ def test_guest_research_retries_transient_generic_instagram_login_page(monkeypat
     assert research["sources"][0]["title"].startswith("Amy McKiernan")
 
 
+def test_guest_research_fetch_reads_full_body_past_large_head_scripts(monkeypatch):
+    raw_html = (
+        "<html><head><title>Home - Example</title>"
+        + "<style>" + ("body{font-family:Arial;color:#111;}" * 5000) + "</style>"
+        + "<script>" + ("window.config=" + "{" * 200 + "}" * 200 + ";" * 50) * 200 + "</script>"
+        + "</head><body><h1>Jordan Rivers</h1>"
+        + "<p>Jordan is an author, speaker, and leadership coach focused on healing and resilience.</p>"
+        + "</body></html>"
+    ).encode("utf-8")
+
+    class FakeHeaders:
+        def get(self, name, default=""):
+            return "text/html; charset=utf-8" if name.lower() == "content-type" else default
+
+        def get_content_charset(self):
+            return "utf-8"
+
+    class FakeResponse:
+        headers = FakeHeaders()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self, limit=-1):
+            return raw_html[:limit] if limit and limit > 0 else raw_html
+
+    monkeypatch.setattr(guest_research, "urlopen", lambda request, timeout=0: FakeResponse())
+    page = guest_research._fetch_page("https://example.com/about")
+
+    assert page["title"] == "Home - Example"
+    assert "author, speaker, and leadership coach" in page["text"]
+    assert "font-family" not in page["text"]
+    assert "window.config" not in page["text"]
+    assert {"Healing", "Leadership", "Authorship", "Speaking"} <= set(
+        guest_research._topic_matches(page["text"] + " " + page["description"])
+    )
+
+
+def test_google_search_fallback_uses_comprehensive_search_and_keeps_website(monkeypatch):
+    guest = {
+        "full_name": "Paige Arnof-Fenn",
+        "website": "https://mavensandmoguls.com",
+        "profession": "Marketing consultant",
+    }
+    focused_queries = []
+    monkeypatch.setattr(guest_research, "_google_html_search", lambda query, **kwargs: [])
+    monkeypatch.setattr(
+        guest_research,
+        "_openai_web_search_results",
+        lambda current, queries: focused_queries.extend(queries) or [
+            {
+                "url": "https://www.entrepreneur.com/author/paige-arnof-fenn?utm_source=openai",
+                "title": "Paige Arnof-Fenn | Entrepreneur",
+                "snippet": "",
+            },
+            {
+                "url": "https://mavensandmoguls.com/about-us/?utm_source=openai",
+                "title": "About Us - Mavens and Moguls",
+                "snippet": "",
+            },
+        ],
+    )
+    pages = {
+        "https://mavensandmoguls.com/about-us/": {
+            "url": "https://mavensandmoguls.com/about-us/",
+            "title": "About Paige Arnof-Fenn - Mavens and Moguls",
+            "description": "Paige is a marketing and branding expert, entrepreneur, author, and speaker.",
+            "heading": "About Paige",
+            "text": "Paige Arnof-Fenn founded Mavens & Moguls after a career in branding and marketing.",
+        },
+        "https://www.entrepreneur.com/author/paige-arnof-fenn": {
+            "url": "https://www.entrepreneur.com/author/paige-arnof-fenn",
+            "title": "Paige Arnof-Fenn | Entrepreneur",
+            "description": "Articles by Paige Arnof-Fenn on marketing and entrepreneurship.",
+            "heading": "Paige Arnof-Fenn",
+            "text": "Paige writes about marketing, leadership, and entrepreneurship.",
+        },
+        "https://mavensandmoguls.com": {
+            "url": "https://mavensandmoguls.com",
+            "title": "Home - Mavens and Moguls",
+            "description": "Mavens & Moguls strategic marketing and branding.",
+            "heading": "Mavens & Moguls",
+            "text": "Paige Arnof-Fenn is the founder of Mavens & Moguls.",
+        },
+    }
+    monkeypatch.setattr(guest_research, "_fetch_page", lambda url: pages[url])
+
+    research = guest_research.research_guest_from_google_search(guest)
+
+    assert len(focused_queries) > 1
+    assert any("mavensandmoguls.com" in query for query in focused_queries)
+    assert any("interview" in query for query in focused_queries)
+    fallback = research["search_fallback"]
+    assert "openai_web_search" in fallback["provider"]
+    assert "https://mavensandmoguls.com/about-us/" in fallback["result_urls"]
+    assert "https://www.entrepreneur.com/author/paige-arnof-fenn" in fallback["result_urls"]
+    assert all("utm_source=openai" not in url for url in fallback["result_urls"])
+    assert "https://mavensandmoguls.com/about-us/" in fallback["sources_tried"]
+    assert "Marketing" in research["likely_topics"] or "Authorship" in research["likely_topics"]
+    assert research["sources"]
+
+
+def test_google_search_fallback_uses_bing_when_primary_search_is_blocked(monkeypatch):
+    guest = {
+        "full_name": "Jordan Rivers",
+        "website": "https://jordan.example.com",
+    }
+    monkeypatch.setattr(guest_research, "_google_html_search", lambda query, **kwargs: [])
+    monkeypatch.setattr(guest_research, "_openai_web_search_results", lambda current, queries: [])
+    monkeypatch.setattr(
+        guest_research,
+        "_bing_search",
+        lambda query, **kwargs: [{
+            "url": "https://jordan.example.com/about",
+            "title": "Jordan Rivers - Author and Speaker",
+            "snippet": "Jordan Rivers is an author and speaker focused on healing.",
+        }],
+    )
+    monkeypatch.setattr(
+        guest_research,
+        "_fetch_page",
+        lambda url: {
+            "url": url,
+            "title": "Jordan Rivers - Author and Speaker",
+            "description": "Author and speaker focused on healing and resilience.",
+            "heading": "Jordan Rivers",
+            "text": "Jordan Rivers writes and speaks about healing and resilience.",
+        },
+    )
+
+    research = guest_research.research_guest_from_google_search(guest)
+
+    assert "bing" in research["search_fallback"]["provider"]
+    assert research["search_fallback"]["result_urls"] == ["https://jordan.example.com/about"]
+    assert {"Healing", "Authorship", "Speaking"} <= set(research["likely_topics"])
+
+
 def test_guest_research_rejects_generic_facebook_shell_page(monkeypatch):
     """Generic Facebook shell pages should not be stored as useful guest research."""
     monkeypatch.setattr(
@@ -1421,6 +1561,48 @@ def test_legacy_saved_guest_research_gets_non_mutating_release_timing(temp_db):
     assert "release_timing_recommendation" not in json.loads(stored["guest_research"])
 
 
+def test_web_service_research_guest_falls_back_to_comprehensive_search(monkeypatch, temp_db):
+    service = GuestWebService(temp_db.db_path)
+    guest = service.create_guest(
+        {
+            "full_name": "Paige Arnof-Fenn",
+            "email": "paige@example.com",
+            "website": "https://mavensandmoguls.com",
+            "profession": "Marketing consultant",
+        }
+    )
+    monkeypatch.setattr(
+        "guest_database_manager.web_interface.research_guest_from_public_web",
+        lambda current: (_ for _ in ()).throw(ValueError("403 Forbidden")),
+    )
+    monkeypatch.setattr(
+        "guest_database_manager.web_interface.research_guest_from_google_search",
+        lambda current: {
+            "summary": "Comprehensive search found a founder, author, and speaker profile.",
+            "likely_topics": ["Business", "Authorship"],
+            "timely_signals": ["public profile highlights books or authorship"],
+            "sources": [{
+                "url": "https://mavensandmoguls.com/about-us/",
+                "host": "mavensandmoguls.com",
+                "title": "About Paige",
+            }],
+            "search_fallback": {
+                "provider": "openai_web_search",
+                "queries": ['"Paige Arnof-Fenn" mavensandmoguls.com'],
+                "result_urls": ["https://mavensandmoguls.com/about-us/"],
+            },
+            "updated_at": "2026-12-22T09:00:00Z",
+        },
+    )
+
+    researched = service.research_guest(guest["id"])
+
+    assert researched["guest_research"]["cache_status"] == "ready"
+    assert researched["guest_research"]["likely_topics"] == ["Business", "Authorship"]
+    assert researched["guest_research"]["search_fallback"]["triggered_by"] == "direct_public_web_failed"
+    assert researched["guest_research"]["search_fallback"]["direct_error"] == "403 Forbidden"
+
+
 def test_web_service_can_retry_failed_research_with_search(monkeypatch, temp_db):
     """Failed research should be recoverable via the search-assisted retry path."""
     service = GuestWebService(temp_db.db_path)
@@ -2150,6 +2332,10 @@ def test_bulk_research_guests_caches_failures_and_skips_them_later(monkeypatch, 
         "guest_database_manager.web_interface.research_guest_from_public_web",
         lambda current: (_ for _ in ()).throw(ValueError("403 Forbidden")),
     )
+    monkeypatch.setattr(
+        "guest_database_manager.web_interface.research_guest_from_google_search",
+        lambda current: (_ for _ in ()).throw(ValueError("Search returned no readable profile links.")),
+    )
 
     first_result = service.bulk_research_guests(limit=10)
     stored_guest = service.database.get_guest_by_id(guest["id"])
@@ -2157,6 +2343,7 @@ def test_bulk_research_guests_caches_failures_and_skips_them_later(monkeypatch, 
 
     assert first_result["researched"] == 0
     assert "403 forbidden" in first_result["errors"][0].lower()
+    assert "search fallback" in first_result["errors"][0].lower()
     assert json.loads(stored_guest["guest_research"])["cache_status"] == "failed"
     assert second_result["skipped_failed"] >= 1
     assert second_result["remaining_eligible"] == 0
