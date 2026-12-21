@@ -133,3 +133,32 @@ def test_render_pack_short_produces_mp4_with_audio():
     assert len(video) > 1500
     assert b"ftyp" in video[:64]
     assert b"moov" in video
+
+
+def test_manual_publish_cancels_pending_automatic_row_for_same_platform(temp_db):
+    from guest_database_manager.content_amplification import ContentAmplification
+
+    with temp_db._connect() as conn:
+        episode_id = conn.execute(
+            "INSERT INTO episodes (guest_name, episode_title) VALUES ('Guest', 'Episode')"
+        ).lastrowid
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, idempotency_key, status)
+               VALUES (?, 'x', ?, 'Pending', 'pending-x', 'queued')""",
+            (episode_id, f"amplify_episode_{episode_id}"),
+        )
+        conn.commit()
+    amplifier = ContentAmplification(temp_db.db_path)
+    amplifier.record_external_post(
+        episode_id=int(episode_id), platform="x", text="Manual publish",
+        idempotency_key="manual:x", provider="buffer", provider_status="SCHEDULED",
+        provider_post_id="buf-1",
+    )
+    with temp_db._connect() as conn:
+        rows = conn.execute(
+            "SELECT status, provider, provider_post_id FROM amplification_posts WHERE episode_id = ? ORDER BY id",
+            (episode_id,),
+        ).fetchall()
+    assert rows[0][0] == "cancelled"
+    assert rows[1] == ("sent", "buffer", "buf-1")

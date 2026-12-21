@@ -1404,6 +1404,15 @@ class ContentAmplification:
     ) -> None:
         """Persist a human-approved post so engagement can be tracked later."""
         with connect_database(self.db_path) as conn:
+            # A manual approval supersedes any still-pending automatic pack row
+            # for the same episode/platform, preventing a second later delivery.
+            conn.execute(
+                """UPDATE amplification_posts
+                   SET status = 'cancelled', last_error = 'Superseded by a manual publish.'
+                   WHERE episode_id = ? AND platform = ?
+                     AND status IN ('queued', 'sending', 'scheduled')""",
+                (int(episode_id), str(platform)),
+            )
             conn.execute(
                 """INSERT OR IGNORE INTO amplification_posts
                    (episode_id, platform, campaign, text, tracked_link, idempotency_key,
