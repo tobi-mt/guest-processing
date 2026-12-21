@@ -1425,6 +1425,45 @@ class GuestWebService:
                         }},
                     },
                 }
+        buffer_client = self._buffer_social_client()
+        if buffer_client and normalized in {"tiktok", "x"}:
+            try:
+                if normalized not in buffer_client.channel_platforms():
+                    raise PublisherError(
+                        f"Connect the Mirror Talk {normalized.upper()} channel in Buffer before publishing."
+                    )
+                slides = self.content_amplification.publish_slides(episode_id, normalized)
+                result = buffer_client.create_post(
+                    normalized,
+                    body,
+                    images=[slide["png"] for slide in slides],
+                )
+            except PublisherError as exc:
+                raise WebInterfaceError(str(exc)) from exc
+            try:
+                self.content_amplification.record_external_post(
+                    episode_id=episode_id,
+                    platform=normalized,
+                    text=body,
+                    idempotency_key=reference_key,
+                    provider="buffer",
+                    provider_status=str(result.get("provider_status") or "SCHEDULED"),
+                    provider_post_id=str(result.get("provider_post_id") or ""),
+                    provider_permalink=str(result.get("provider_permalink") or ""),
+                )
+            except Exception:
+                logger.warning("Buffer post could not be added to tracking")
+            return {
+                "status": "posted",
+                "provider": "buffer",
+                "platform": normalized,
+                "post": {
+                    "id": result.get("provider_post_id", ""),
+                    "status": result.get("provider_status", "SCHEDULED"),
+                    "externalData": {"BUFFER": {"id": result.get("provider_post_id", ""),
+                                               "due_at": result.get("due_at", "")}},
+                },
+            }
         client = self._bundle_social_client()
         if client:
             allowed, reason = self.content_amplification.bundle_platform_allowed(normalized)
