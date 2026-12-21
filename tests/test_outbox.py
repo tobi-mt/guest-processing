@@ -206,6 +206,37 @@ def test_resend_receives_provider_idempotency_header(monkeypatch):
     assert manager.last_provider_message_id == "resend-email-123"
 
 
+def test_resend_supports_custom_list_unsubscribe_headers(monkeypatch):
+    from guest_database_manager.email_manager import EmailManager
+
+    captured = {}
+
+    class Response:
+        ok = True
+
+        @staticmethod
+        def json():
+            return {"id": "resend-email-headers"}
+
+    monkeypatch.setattr(
+        "guest_database_manager.email_manager.requests.post",
+        lambda url, **kwargs: captured.update(kwargs) or Response(),
+    )
+    manager = EmailManager()
+    manager.configure_resend(api_key="resend-key", from_email="host@example.com")
+    assert manager.send_email(
+        "reader@example.com", "Newsletter", "Body",
+        extra_headers={
+            "List-Unsubscribe": "<https://podcast.example/newsletter/unsubscribe?token=abc>",
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        },
+    )
+    assert captured["json"]["headers"] == {
+        "List-Unsubscribe": "<https://podcast.example/newsletter/unsubscribe?token=abc>",
+        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+    }
+
+
 def test_archive_copy_is_hidden_in_bcc_for_resend(monkeypatch):
     captured = {}
 

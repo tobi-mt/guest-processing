@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import secrets
 import sqlite3
 import logging
 from typing import Callable, List, Tuple
@@ -2508,6 +2509,96 @@ class SchemaManager:
 
 
     @staticmethod
+    def _migration_064_newsletter_delivery(conn: sqlite3.Connection) -> None:
+        """Enable permanent newsletter suppression, imports and delivery campaigns."""
+        SchemaManager._add_column_if_missing(
+            conn, "newsletter_subscribers", "unsubscribe_token", "TEXT NOT NULL DEFAULT ''"
+        )
+        for row in conn.execute(
+            "SELECT id FROM newsletter_subscribers WHERE TRIM(COALESCE(unsubscribe_token, '')) = ''"
+        ).fetchall():
+            conn.execute(
+                "UPDATE newsletter_subscribers SET unsubscribe_token = ? WHERE id = ?",
+                (secrets.token_urlsafe(32), int(row[0])),
+            )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_newsletter_subscribers_token "
+            "ON newsletter_subscribers(unsubscribe_token) WHERE unsubscribe_token != ''"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_suppressions (
+                normalized_email TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT 'unsubscribe',
+                source TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_imports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL DEFAULT '',
+                list_kind TEXT NOT NULL DEFAULT 'wordpress',
+                actor TEXT NOT NULL DEFAULT '',
+                total_rows INTEGER NOT NULL DEFAULT 0,
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_campaigns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL DEFAULT '',
+                subject TEXT NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                body_text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'draft'
+                    CHECK(status IN ('draft', 'approved', 'sending', 'sent',
+                                     'completed_with_failures', 'cancelled')),
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                approved_by TEXT NOT NULL DEFAULT '',
+                approved_at TIMESTAMP,
+                total_recipients INTEGER NOT NULL DEFAULT 0,
+                sent_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                skipped_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT ''
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_campaign_recipients (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER NOT NULL,
+                subscriber_id INTEGER NOT NULL,
+                email TEXT NOT NULL,
+                normalized_email TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'sent', 'failed', 'skipped_suppressed')),
+                provider_message_id TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                sent_at TIMESTAMP,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(campaign_id, normalized_email),
+                FOREIGN KEY (campaign_id) REFERENCES newsletter_campaigns(id) ON DELETE CASCADE,
+                FOREIGN KEY (subscriber_id) REFERENCES newsletter_subscribers(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_newsletter_campaign_recipients_status "
+            "ON newsletter_campaign_recipients(campaign_id, status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_status "
+            "ON newsletter_campaigns(status, updated_at DESC)"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2576,6 +2667,7 @@ class SchemaManager:
             (61, "growth_loops", SchemaManager._migration_061_growth_loops),
             (62, "social_copy_cache", SchemaManager._migration_062_social_copy_cache),
             (63, "growth_automation", SchemaManager._migration_063_growth_automation),
+            (64, "newsletter_delivery", SchemaManager._migration_064_newsletter_delivery),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

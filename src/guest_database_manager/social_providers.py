@@ -901,8 +901,9 @@ THREADS_SCOPES = "threads_basic,threads_content_publish,threads_manage_insights"
 LINKEDIN_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 LINKEDIN_API = "https://api.linkedin.com"
-LINKEDIN_SCOPES = "openid profile w_member_social"
+LINKEDIN_SCOPES = "openid profile w_organization_social r_organization_social rw_organization_admin"
 LINKEDIN_VERSION = "202611"
+LINKEDIN_ORGANIZATION_URN_ENV = "MIRROR_TALK_LINKEDIN_ORGANIZATION_URN"
 
 
 class ThreadsOAuth:
@@ -1217,13 +1218,13 @@ class LinkedInOAuth:
 
 
 class LinkedInPublisher:
-    """Publish image/text posts through the LinkedIn UGC API; read basic metrics."""
+    """Publish to an approved LinkedIn Company Page through the Community Management API."""
 
     platform = "linkedin"
 
     def __init__(self, credentials: Dict[str, Any]):
         self.access_token = _text(credentials.get("access_token"))
-        self.author_urn = _text(credentials.get("author_urn"))
+        self.author_urn = _text(credentials.get("author_urn") or credentials.get("organization_urn"))
         if not self.access_token:
             raise PublisherError("Reconnect LinkedIn to refresh the access token.")
 
@@ -1233,6 +1234,32 @@ class LinkedInPublisher:
             "X-Restli-Protocol-Version": "2.0.0",
             "LinkedIn-Version": LINKEDIN_VERSION,
         }
+
+    def organizations(self) -> list[str]:
+        """List Company Page URNs the authenticated member administers."""
+        try:
+            response = requests.get(
+                f"{LINKEDIN_API}/rest/organizationAcls",
+                params={
+                    "q": "roleAssignee", "role": "ADMINISTRATOR",
+                    "state": "APPROVED", "count": 100,
+                },
+                headers={**self._headers(), "Content-Type": "application/json"},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("LinkedIn Company Pages could not be read.") from exc
+        if not response.ok:
+            raise PublisherError(f"LinkedIn rejected Company Page access (HTTP {response.status_code}).")
+        payload = response.json() or {}
+        organizations = []
+        for element in payload.get("elements") or []:
+            if not isinstance(element, dict):
+                continue
+            urn = _text(element.get("organization") or element.get("organizationTarget"))
+            if urn.startswith("urn:li:organization:") and urn not in organizations:
+                organizations.append(urn)
+        return organizations
 
     def verify(self) -> Dict[str, Any]:
         try:
@@ -1247,14 +1274,26 @@ class LinkedInPublisher:
             raise PublisherError(f"LinkedIn rejected the credentials (HTTP {response.status_code}).")
         payload = response.json() or {}
         subject = _text(payload.get("sub"))
-        urn = self.author_urn or (f"urn:li:person:{subject}" if subject else "")
-        if not urn:
-            raise PublisherError("LinkedIn did not return a member id.")
+        member_urn = f"urn:li:person:{subject}" if subject else ""
+        organization_urn = self.author_urn if self.author_urn.startswith("urn:li:organization:") else ""
+        if not organization_urn:
+            organization_urn = _text(os.environ.get(LINKEDIN_ORGANIZATION_URN_ENV))
+        if not organization_urn:
+            organizations = self.organizations()
+            if len(organizations) == 1:
+                organization_urn = organizations[0]
+        if not organization_urn.startswith("urn:li:organization:"):
+            raise PublisherError(
+                "Connect a LinkedIn Company Page approved for the Community Management API; "
+                "personal-profile publishing is disabled."
+            )
         return {
-            "id": urn,
-            "author_urn": urn,
+            "id": organization_urn,
+            "author_urn": organization_urn,
+            "organization_urn": organization_urn,
+            "member_urn": member_urn,
             "name": _text(payload.get("name")),
-            "username": _text(payload.get("preferred_username")) or subject,
+            "username": organization_urn.rsplit(":", 1)[-1],
             "email": _text(payload.get("email")),
         }
 
@@ -1296,6 +1335,10 @@ class LinkedInPublisher:
     def publish_images(
         self, *, images: list[bytes], caption: str, alt_texts: Optional[list[str]] = None,
     ) -> Dict[str, Any]:
+        if not self.author_urn.startswith("urn:li:organization:"):
+            raise PublisherError(
+                "LinkedIn publishing is limited to the connected Mirror Talk Company Page."
+            )
         media = [bytes(item) for item in (images or []) if item][:20]
         if not media:
             raise PublisherError("LinkedIn image posts need at least one image.")

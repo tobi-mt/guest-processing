@@ -10,6 +10,7 @@ import argparse
 import csv
 import fcntl
 import getpass
+import json
 import os
 import plistlib
 import re
@@ -30,6 +31,7 @@ import requests
 
 COLLECTOR_TOKEN_ENV = "MIRROR_TALK_ANALYTICS_COLLECTOR_TOKEN"
 KEYCHAIN_SERVICE = "MirrorTalkAnalyticsCollector"
+PROVIDER_LOGIN_KEYCHAIN_PREFIX = "MirrorTalkAnalyticsProvider."
 DEFAULT_URLS = {
     "spotify": "https://creators.spotify.com/analytics",
     "apple_podcasts": "https://podcastsconnect.apple.com/analytics",
@@ -78,6 +80,61 @@ def save_collector_token() -> None:
     )
     if result.returncode != 0:
         raise LocalCollectorError("The collector token could not be saved in macOS Keychain.")
+
+
+def save_provider_credentials(provider: str) -> None:
+    """Store one provider's login in macOS Keychain for best-effort auto sign-in."""
+    if sys.platform != "darwin":
+        raise LocalCollectorError("Keychain-backed provider login setup is supported on macOS only.")
+    provider = str(provider or "").strip().casefold()
+    if provider not in set(DEFAULT_URLS):
+        raise LocalCollectorError("Unknown provider for login setup.")
+    email = input(f"{provider} account email or username: ").strip()
+    if not email:
+        raise LocalCollectorError("A provider account email or username is required.")
+    password = getpass.getpass(f"{provider} password (stored only in macOS Keychain): ")
+    if not password:
+        raise LocalCollectorError("A provider password is required.")
+    payload = json.dumps({"email": email, "password": password}, ensure_ascii=False)
+    service = f"{PROVIDER_LOGIN_KEYCHAIN_PREFIX}{provider}"
+    result = subprocess.run(
+        ["security", "add-generic-password", "-U", "-s", service, "-a", getpass.getuser(), "-w", payload],
+        check=False, capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        raise LocalCollectorError("The provider login could not be saved in macOS Keychain.")
+
+
+def delete_provider_credentials(provider: str) -> bool:
+    service = f"{PROVIDER_LOGIN_KEYCHAIN_PREFIX}{str(provider or '').strip().casefold()}"
+    result = subprocess.run(
+        ["security", "delete-generic-password", "-s", service, "-a", getpass.getuser()],
+        check=False, capture_output=True, text=True,
+    )
+    return result.returncode == 0
+
+
+def _provider_credentials(provider: str) -> dict[str, str] | None:
+    if sys.platform != "darwin":
+        return None
+    service = f"{PROVIDER_LOGIN_KEYCHAIN_PREFIX}{str(provider or '').strip().casefold()}"
+    result = subprocess.run(
+        ["security", "find-generic-password", "-s", service, "-a", getpass.getuser(), "-w"],
+        check=False, capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout.strip())
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    email = str(payload.get("email") or "").strip()
+    password = str(payload.get("password") or "")
+    if not email or not password:
+        return None
+    return {"email": email, "password": password}
 
 
 def _server_url(value: str) -> str:
@@ -243,15 +300,19 @@ def _sync_browser_context(
 
     active_port_path = profile_path / "DevToolsActivePort"
     resident_port = _collector_debug_port(profile_path)
-    if not resident_port:
-        try:
-            resident_port = int(active_port_path.read_text(encoding="utf-8").splitlines()[0])
-        except (FileNotFoundError, IndexError, ValueError):
-            resident_port = 0
-    if 1 <= resident_port <= 65535:
+    active_port = 0
+    try:
+        active_port = int(active_port_path.read_text(encoding="utf-8").splitlines()[0])
+    except (FileNotFoundError, IndexError, ValueError):
+        active_port = 0
+    candidate_ports: list[int] = []
+    for port in (resident_port, active_port):
+        if 1 <= port <= 65535 and port not in candidate_ports:
+            candidate_ports.append(port)
+    for port in candidate_ports:
         try:
             resident_browser = playwright.chromium.connect_over_cdp(
-                f"http://127.0.0.1:{resident_port}", timeout=5_000,
+                f"http://127.0.0.1:{port}", timeout=5_000,
             )
         except Exception:
             resident_browser = None
@@ -264,8 +325,6 @@ def _sync_browser_context(
     active_port_path.unlink(missing_ok=True)
     profile_lock_path = profile_path / "SingletonLock"
     if _profile_lock_is_stale(profile_lock_path):
-        # Chrome can exit (crash, sleep, forced quit) without removing its profile lock;
-        # the owning process is gone, so the lock no longer protects any session.
         for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
             (profile_path / name).unlink(missing_ok=True)
     if profile_lock_path.exists() or profile_lock_path.is_symlink():
@@ -589,6 +648,108 @@ def _validate_provider_export(provider: str, csv_text: str) -> None:
             )
 
 
+def _first_visible(page, selectors: tuple[str, ...]):
+    """Return the first visible locator among safe CSS selectors, or None."""
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            for index in range(min(locator.count(), 4)):
+                item = locator.nth(index)
+                if item.is_visible():
+                    return item
+        except Exception:
+            continue
+    return None
+
+
+def _fill_visible(page, selectors: tuple[str, ...], value: str) -> bool:
+    field = _first_visible(page, selectors)
+    if field is None:
+        return False
+    try:
+        field.fill(value)
+        return True
+    except Exception:
+        return False
+
+
+def _click_visible(page, selectors: tuple[str, ...]) -> bool:
+    control = _first_visible(page, selectors)
+    if control is None:
+        return False
+    try:
+        control.click()
+        return True
+    except Exception:
+        return False
+
+
+def _attempt_automatic_login(page, provider: str, credentials: dict[str, str]) -> str:
+    """Best-effort provider sign-in from local Keychain credentials.
+
+    Returns ``success``, ``mfa_required``, ``unavailable`` or ``failed``. It never
+    logs or raises with credential details. Providers can still require MFA or a
+    CAPTCHA; in that case the owner must complete the browser ceremony once.
+    """
+    email_fields = (
+        "#account_name_text_field", "input#login-username", 'input[name="username"]',
+        'input[name="login"]', 'input[type="email"]', 'input[autocomplete="username"]',
+        'input[autocomplete="email"]',
+    )
+    password_fields = (
+        "#account_password_text_field", "input#login-password",
+        'input[name="password"]', 'input[type="password"]',
+        'input[autocomplete="current-password"]',
+    )
+    continuations = (
+        "#sign-in", 'button[type="submit"]', 'button:has-text("Continue")',
+        'button:has-text("Next")', 'button:has-text("Sign in")',
+        'button:has-text("Log in")', "#login-btn",
+    )
+    submit_controls = (
+        "#sign-in", "#login-btn", 'button[type="submit"]',
+        'button:has-text("Sign in")', 'button:has-text("Log in")',
+    )
+    try:
+        if not _fill_visible(page, email_fields, credentials["email"]):
+            return "unavailable"
+        if _first_visible(page, password_fields) is None:
+            _click_visible(page, continuations)
+            page.wait_for_timeout(2_000)
+        if not _fill_visible(page, password_fields, credentials["password"]):
+            return "unavailable"
+        if not _click_visible(page, submit_controls):
+            password_field = _first_visible(page, password_fields)
+            if password_field is not None:
+                password_field.press("Enter")
+        page.wait_for_timeout(5_000)
+        try:
+            body_text = page.locator("body").inner_text(timeout=5_000).casefold()
+        except Exception:
+            body_text = ""
+        mfa_markers = (
+            "two-factor", "two factor", "verification code", "enter the code",
+            "one-time code", "authentication code", "enter verification code",
+            "check your device", "approve this sign-in", "verify your identity",
+        )
+        if (
+            _first_visible(page, ('input[autocomplete="one-time-code"]', 'input[name="code"]')) is not None
+            or any(marker in body_text for marker in mfa_markers)
+        ):
+            return "mfa_required"
+        try:
+            current_url = str(page.url or "")
+        except Exception:
+            current_url = ""
+        if _first_visible(page, password_fields) is not None or re.search(
+            r"/(?:login|signin|sign-in|IDMSWebAuth)(?:/|\?|$)", current_url, re.I
+        ):
+            return "failed"
+        return "success"
+    except Exception:
+        return "failed"
+
+
 def login(provider: str, *, profile_root: Path, url: str) -> None:
     """Open a dedicated local browser for a user-controlled login and MFA ceremony."""
     profile = _profile_path(profile_root, provider)
@@ -694,14 +855,40 @@ def sync_once(
                     password_fields.nth(index).is_visible()
                     for index in range(password_fields.count())
                 )
-                if visible_password or re.search(r"/(?:login|signin|auth)(?:/|\?|$)", page.url, re.I):
+                if visible_password or re.search(r"/(?:login|signin|sign-in|IDMSWebAuth|auth)(?:/|\?|$)", page.url, re.I):
                     login_path = urlsplit(page.url).path[:160]
-                    _status(server, token, provider, "reauth_required", "provider_login_required")
-                    status_reported = True
-                    raise ReauthenticationRequired(
-                        f"Provider login or MFA is required at {login_path or '/'}. "
-                        "Run the collector login command again."
-                    )
+                    credentials = _provider_credentials(provider)
+                    if credentials:
+                        stage = "provider_automatic_login"
+                        outcome = _attempt_automatic_login(page, provider, credentials)
+                        if outcome == "success":
+                            page.goto(url, wait_until="domcontentloaded", timeout=90_000)
+                            page.wait_for_timeout(2_500)
+                            visible_password = any(
+                                page.locator('input[type="password"]').nth(index).is_visible()
+                                for index in range(page.locator('input[type="password"]').count())
+                            )
+                        if outcome == "mfa_required":
+                            _status(server, token, provider, "reauth_required", "provider_mfa_required")
+                            status_reported = True
+                            _notify_owner(
+                                provider,
+                                "Extra verification is required. Complete the provider sign-in once in the dedicated Chrome window.",
+                            )
+                            raise ReauthenticationRequired(
+                                f"Provider MFA is required at {login_path or '/'}. "
+                                "Complete verification in the dedicated Chrome window."
+                            )
+                    if visible_password or re.search(
+                        r"/(?:login|signin|sign-in|IDMSWebAuth|auth)(?:/|\?|$)", page.url, re.I
+                    ):
+                        _status(server, token, provider, "reauth_required", "provider_login_required")
+                        status_reported = True
+                        raise ReauthenticationRequired(
+                            f"Provider login or MFA is required at {login_path or '/'}. "
+                            "Save local Keychain credentials with the collector save-login command, "
+                            "or run the collector login command once."
+                        )
                 if provider == "spotify":
                     stage = "spotify_overview"
                     analytics_url = page.url
@@ -1052,7 +1239,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Mirror Talk local private-analytics collector")
     parser.add_argument(
         "command",
-        choices=("setup", "save-token", "login", "sync", "scheduled-sync", "install-schedule", "uninstall-schedule"),
+        choices=("setup", "save-token", "save-login", "delete-login", "login", "sync", "scheduled-sync", "install-schedule", "uninstall-schedule"),
     )
     parser.add_argument("provider", nargs="?", choices=tuple(DEFAULT_URLS))
     parser.add_argument("--server", default=os.environ.get("MIRROR_TALK_PUBLIC_URL", ""))
@@ -1085,9 +1272,27 @@ def main() -> None:
             print(f"Collector stopped: {exc}", file=sys.stderr)
             raise SystemExit(1) from exc
         return
+    if args.command == "delete-login":
+        if not args.provider:
+            raise SystemExit("A provider is required for this command.")
+        try:
+            removed = delete_provider_credentials(args.provider)
+        except LocalCollectorError as exc:
+            print(f"Collector stopped: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(f"Stored {args.provider} login {'removed' if removed else 'was not present'}.")
+        return
     if not args.provider:
         raise SystemExit("A provider is required for this command.")
     url = args.url or DEFAULT_URLS[args.provider]
+    if args.command == "save-login":
+        try:
+            save_provider_credentials(args.provider)
+        except LocalCollectorError as exc:
+            print(f"Collector stopped: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(f"{args.provider} login saved in macOS Keychain (never uploaded).")
+        return
     try:
         if args.command == "login":
             login(args.provider, profile_root=args.profile_root, url=url)

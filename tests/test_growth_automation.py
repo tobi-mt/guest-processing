@@ -322,3 +322,16 @@ def test_catalog_reconciliation_and_metadata_hygiene_repair_safe_gaps(temp_db):
         row = conn.execute("SELECT category, published_title FROM episodes WHERE id=?", (episode["id"],)).fetchone()
     assert row[0] == "Personal Development"
     assert row[1].startswith("When Success No Longer Feels Like You")
+
+
+def test_bundle_social_can_be_switched_off_for_direct_api_publishing(temp_db, monkeypatch):
+    monkeypatch.setenv("BUNDLE_SOCIAL_API_KEY", "key")
+    monkeypatch.setenv("BUNDLE_SOCIAL_TEAM_ID", "team")
+    monkeypatch.setenv("MIRROR_TALK_BUNDLE_SOCIAL_ENABLED", "false")
+    service = GuestWebService(temp_db.db_path)
+
+    assert service._bundle_social_client() is None
+    assert service.content_amplification.bundle_social_configured() is False
+    status = service.amplification_publish_status()
+    assert status["bundle_social"]["configured"] is False
+    assert status["settings"]["bundle_social_configured"] is False

@@ -1021,6 +1021,7 @@ Mirror Talk Podcast"""
         attachments: Optional[Sequence[Dict[str, object]]] = None,
         idempotency_key: str = "",
         cc_emails: Optional[Sequence[str]] = None,
+        extra_headers: Optional[Mapping[str, str]] = None,
     ) -> bool:
         """Send an email through the Resend HTTPS API."""
         if not self.resend_api_key or not self.from_email:
@@ -1049,6 +1050,11 @@ Mirror Talk Podcast"""
                 }
                 for item in attachments
             ]
+        if extra_headers:
+            payload["headers"] = {
+                str(key): str(value) for key, value in dict(extra_headers).items()
+                if str(key).strip()
+            }
 
         try:
             headers = {
@@ -1106,6 +1112,7 @@ Mirror Talk Podcast"""
         attachments: Optional[Sequence[Dict[str, object]]] = None,
         idempotency_key: str = "",
         cc_emails: Optional[Sequence[str]] = None,
+        extra_headers: Optional[Mapping[str, str]] = None,
     ) -> bool:
         """Send an email.
 
@@ -1132,6 +1139,7 @@ Mirror Talk Podcast"""
                 attachments=attachments,
                 idempotency_key=idempotency_key,
                 cc_emails=cc_emails,
+                extra_headers=extra_headers,
             )
             if not sent:
                 self._report_send_failure(self.last_error)
@@ -1150,6 +1158,9 @@ Mirror Talk Podcast"""
                 # Resend's SMTP gateway honors this header. Other SMTP servers
                 # preserve it for traceability even when they cannot deduplicate.
                 msg['Resend-Idempotency-Key'] = idempotency_key[:256]
+            for header_name, header_value in dict(extra_headers or {}).items():
+                if str(header_name).strip():
+                    msg[str(header_name)] = str(header_value)
             if cc_recipients:
                 msg['Cc'] = ", ".join(cc_recipients)
             bcc_recipients = self._resolve_bcc_recipients(recipients, cc_recipients)

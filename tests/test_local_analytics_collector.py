@@ -828,3 +828,89 @@ def test_spotify_section_exports_resolve_when_sections_share_one_panel():
             assert trends.evaluate("(node, second) => node === second", buttons.nth(1).element_handle())
         finally:
             browser.close()
+
+
+def test_provider_credentials_are_read_from_macos_keychain(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(collector.sys, "platform", "darwin")
+    calls = []
+
+    def fake_run(arguments, **kwargs):
+        calls.append(arguments)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"email": "owner@example.com", "password": "local-secret"}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(collector.subprocess, "run", fake_run)
+    credentials = collector._provider_credentials("spotify")
+
+    assert credentials == {"email": "owner@example.com", "password": "local-secret"}
+    assert "MirrorTalkAnalyticsProvider.spotify" in calls[0]
+    assert calls[0][0] == "security"
+
+
+def test_automatic_provider_login_handles_normal_and_mfa_pages():
+    class Locator:
+        def __init__(self, page, selector):
+            self.page = page
+            self.selector = selector
+
+        def count(self):
+            return 1 if self.selector in self.page.visible else 0
+
+        def nth(self, _index):
+            return self
+
+        def is_visible(self):
+            return self.selector in self.page.visible
+
+        def fill(self, value):
+            self.page.filled[self.selector] = value
+
+        def click(self):
+            self.page.clicked.append(self.selector)
+            if self.selector == 'button[type="submit"]':
+                self.page.visible.discard('input[type="password"]')
+                self.page.visible.discard('input[name="username"]')
+                self.page.visible.discard('input[type="email"]')
+
+        def press(self, _key):
+            self.page.clicked.append("press-enter")
+
+        def inner_text(self, timeout=None):
+            return self.page.body_text
+
+    class Page:
+        def __init__(self, *, visible, body_text="Signed in", url="https://creators.spotify.com/analytics", after_mfa=False):
+            self.visible = set(visible)
+            self.filled = {}
+            self.clicked = []
+            self.body_text = body_text
+            self.url = url
+            self.after_mfa = after_mfa
+
+        def locator(self, selector):
+            return Locator(self, selector)
+
+        def wait_for_timeout(self, _milliseconds):
+            return None
+
+    success_page = Page(visible={'input[name="username"]', 'input[type="password"]', 'button[type="submit"]'})
+    assert collector._attempt_automatic_login(
+        success_page, "spotify", {"email": "owner@example.com", "password": "secret"}
+    ) == "success"
+    assert success_page.filled['input[name="username"]'] == "owner@example.com"
+    assert success_page.filled['input[type="password"]'] == "secret"
+
+    mfa_page = Page(
+        visible={'input[name="username"]', 'input[type="password"]', 'button[type="submit"]', 'input[name="code"]'},
+        body_text="Enter verification code from your trusted device",
+        url="https://idmsa.apple.com/appleauth/auth",
+    )
+    assert collector._attempt_automatic_login(
+        mfa_page, "apple_podcasts", {"email": "owner@example.com", "password": "secret"}
+    ) == "mfa_required"

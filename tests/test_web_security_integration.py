@@ -112,6 +112,50 @@ def test_listen_page_sends_a_single_content_security_policy_header(monkeypatch, 
     assert "default-src 'none'" in policies[0]
 
 
+def test_newsletter_dashboard_and_prefetch_safe_unsubscribe_http(monkeypatch, temp_db):
+    configure_auth(monkeypatch)
+    service = GuestWebService(temp_db.db_path)
+    service.newsletter.import_wordpress_csv(
+        "Email,Name,Email subscription\nreader@example.com,Reader,Subscribed\n",
+        actor="tester",
+    )
+    with temp_db._connect() as conn:
+        token = conn.execute(
+            "SELECT unsubscribe_token FROM newsletter_subscribers WHERE normalized_email = 'reader@example.com'"
+        ).fetchone()[0]
+    with running_server(temp_db.db_path) as base_url:
+        session = requests.Session()
+        assert login(session, base_url).status_code == 200
+        page = session.get(f"{base_url}/newsletter", timeout=5)
+        assert page.status_code == 200
+        assert "Newsletter" in page.text
+        dashboard = session.get(f"{base_url}/api/newsletter/dashboard", timeout=5)
+        assert dashboard.status_code == 200
+        assert dashboard.json()["summary"]["subscribers_active"] == 1
+
+        # Email scanners prefetch links with GET; that must not unsubscribe anyone.
+        preview = requests.get(
+            f"{base_url}/newsletter/unsubscribe?token={token}", timeout=5
+        )
+        assert preview.status_code == 200
+        assert "Confirm that you want to stop newsletter emails" in preview.text
+        with temp_db._connect() as conn:
+            assert conn.execute(
+                "SELECT status FROM newsletter_subscribers WHERE normalized_email = 'reader@example.com'"
+            ).fetchone()[0] == "subscribed"
+
+        sent = requests.post(
+            f"{base_url}/newsletter/unsubscribe",
+            data={"token": token}, timeout=5,
+        )
+        assert sent.status_code == 200
+        assert "You have been unsubscribed" in sent.text
+    with temp_db._connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM newsletter_subscribers WHERE normalized_email = 'reader@example.com'"
+        ).fetchone()[0] == "unsubscribed"
+
+
 def test_backup_failure_does_not_expose_internal_exception(monkeypatch, temp_db):
     configure_auth(monkeypatch)
     secret_detail = "database path /private/production.db"

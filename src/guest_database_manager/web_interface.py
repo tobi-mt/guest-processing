@@ -15,6 +15,7 @@ import sqlite3
 import tempfile
 import webbrowser
 import zipfile
+from html import escape as html_escape
 from csv import DictWriter
 from base64 import b64decode, b64encode
 from time import monotonic, time
@@ -129,6 +130,7 @@ from guest_database_manager.social_funnel import (
     normalized_visitor_hash,
     render_listen_page,
 )
+from guest_database_manager.newsletter import NewsletterError, NewsletterService
 from guest_database_manager.podcast_release_readiness import PodcastReachReleaseReadiness
 from guest_database_manager.podcast_catalog import MetadataHygiene, PodcastCatalogManager
 from guest_database_manager.openai_config import DEFAULT_OPENAI_MODEL
@@ -183,6 +185,7 @@ DASHBOARD_ROLE_ENV_VAR = "MIRROR_TALK_DASHBOARD_ROLE"
 DASHBOARD_USERS_ENV_VAR = "MIRROR_TALK_DASHBOARD_USERS_JSON"
 DEPLOYMENT_ENV_VAR = "MIRROR_TALK_ENV"
 PUBLIC_URL_ENV_VAR = "MIRROR_TALK_PUBLIC_URL"
+MAX_NEWSLETTER_PAYLOAD_BYTES = 6_000_000
 EMAIL_SMTP_SERVER_ENV_VAR = "MIRROR_TALK_SMTP_SERVER"
 EMAIL_SMTP_PORT_ENV_VAR = "MIRROR_TALK_SMTP_PORT"
 EMAIL_USERNAME_ENV_VAR = "MIRROR_TALK_SMTP_USERNAME"
@@ -989,6 +992,11 @@ class GuestWebService:
             threads_credentials=self._first_party_account_credentials,
         )
         self.funnel = FunnelStore(self.db_path)
+        self.newsletter = NewsletterService(
+            self.db_path,
+            email_manager_factory=self._build_email_manager,
+            public_url=self._public_base_url,
+        )
         self.guest_reach = GuestReach(self.db_path)
         self.social_studio = SocialStudio(self.db_path)
         self.social_accounts = SocialAccountStore(self.db_path)
@@ -1139,6 +1147,14 @@ class GuestWebService:
     def amplification_publish_status(self) -> Dict[str, Any]:
         """Return auto-publish settings and queue state for operators."""
         settings = self.content_amplification.autopublish_settings()
+        direct_platforms = sorted({
+            str(account.get("platform") or "")
+            for account in self.social_accounts.list()
+            if account.get("status") == "connected"
+            and account.get("platform") in {"bluesky", "facebook", "instagram", "threads", "linkedin"}
+        })
+        settings["direct_platforms"] = direct_platforms
+        settings["publishing_configured"] = bool(settings.get("publishing_configured") or direct_platforms)
         client = self._bundle_social_client()
         channels: Dict[str, Any] = {}
         if client:
@@ -1160,6 +1176,9 @@ class GuestWebService:
         }
 
     def _bundle_social_client(self) -> Optional[BundleSocialClient]:
+        enabled = os.environ.get("MIRROR_TALK_BUNDLE_SOCIAL_ENABLED", "true").strip().lower()
+        if enabled in {"0", "false", "no", "off", "disabled"}:
+            return None
         key = os.environ.get("BUNDLE_SOCIAL_API_KEY", "").strip()
         team_id = os.environ.get("BUNDLE_SOCIAL_TEAM_ID", "").strip()
         if not key or not team_id:
@@ -1439,7 +1458,14 @@ class GuestWebService:
                 cycle_error = ""
                 try:
                     current = self.content_amplification.autopublish_settings()
-                    if current.get("enabled") and current.get("publishing_configured"):
+                    connected_direct = {
+                        str(account.get("platform") or "")
+                        for account in self.social_accounts.list()
+                        if account.get("status") == "connected"
+                        and account.get("platform") in {"bluesky", "facebook", "instagram", "threads", "linkedin"}
+                    }
+                    direct_allowed = bool(connected_direct.intersection(current.get("allowed_platforms") or []))
+                    if current.get("enabled") and (current.get("publishing_configured") or direct_allowed):
                         opportunities = self.content_amplification.opportunities(
                             limit=200, public_base_url=public_base_url
                         )
@@ -10638,6 +10664,22 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Invalid amplification link"})
             return
 
+        if request_path == "/newsletter/unsubscribe":
+            token = (self._query_params(self.path).get("token") or "").strip()
+            try:
+                preview = self.service.newsletter.unsubscribe_preview(token)
+            except NewsletterError as exc:
+                self._send_html(
+                    HTTPStatus.BAD_REQUEST,
+                    self._newsletter_unsubscribe_html(error=str(exc)),
+                )
+                return
+            self._send_html(
+                HTTPStatus.OK,
+                self._newsletter_unsubscribe_html(token=token, preview=preview),
+            )
+            return
+
         if request_path.startswith("/listen/"):
             episode_text = request_path[len("/listen/"):].strip("/")
             if not episode_text.isdigit():
@@ -10855,6 +10897,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._redirect(f"/dashboard-login?{urlencode({'next': request_path})}")
                 return
             self._serve_static("social.html", set_session_cookie=True)
+            return
+
+        if request_path in {"/newsletter", "/newsletter.html"}:
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': request_path})}")
+                return
+            self._serve_static("newsletter.html", set_session_cookie=True)
             return
 
         if request_path in {"/planning", "/planning.html"}:
@@ -11263,14 +11312,23 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 tokens = LinkedInOAuth(app).exchange(query.get("code", ""), redirect_uri)
                 access_token = str(tokens.get("access_token") or "")
                 profile = LinkedInPublisher({"access_token": access_token}).verify()
+                organization_urn = str(profile.get("organization_urn") or profile.get("author_urn") or "")
+                if not organization_urn.startswith("urn:li:organization:"):
+                    raise PublisherError("LinkedIn did not return an approved Company Page.")
+                organization_label = (
+                    os.environ.get("MIRROR_TALK_LINKEDIN_ORGANIZATION_LABEL", "").strip()
+                    or "Mirror Talk: Soulful Conversations"
+                )
                 self.service.social_accounts.save(
                     platform="linkedin",
-                    account_label=str(profile.get("name") or profile.get("username") or "LinkedIn")[:120],
-                    username=str(profile.get("username") or profile.get("id") or "")[:200],
+                    account_label=organization_label[:120],
+                    username=organization_urn.rsplit(":", 1)[-1][:200],
                     credentials={
                         "access_token": access_token,
-                        "author_urn": str(profile.get("author_urn") or ""),
-                        "name": str(profile.get("name") or ""),
+                        "author_urn": organization_urn,
+                        "organization_urn": organization_urn,
+                        "member_urn": str(profile.get("member_urn") or ""),
+                        "name": organization_label,
                     },
                 )
             except PublisherError as exc:
@@ -11380,6 +11438,26 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     public_base_url=self._current_service_origin(),
                 ),
             )
+            return
+
+        if request_path == "/api/newsletter/dashboard":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.newsletter.dashboard())
+            return
+
+        newsletter_preview_match = re.fullmatch(r"/api/newsletter/campaigns/(\d+)/preview", request_path)
+        if newsletter_preview_match:
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            try:
+                result = self.service.newsletter.preview_campaign(int(newsletter_preview_match.group(1)))
+            except NewsletterError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
             return
 
         if request_path == "/api/amplification/opportunities":
@@ -12026,6 +12104,44 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, result)
             return
 
+        if urlsplit(self.path).path == "/newsletter/unsubscribe":
+            content_type = str(self.headers.get("Content-Type") or "").lower()
+            payload: Dict[str, Any] = {}
+            try:
+                if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                    except (TypeError, ValueError):
+                        length = 0
+                    if length <= 0 or length > 10_000:
+                        raise WebInterfaceError("Invalid unsubscribe request.")
+                    if "multipart/form-data" in content_type:
+                        payload, _files = self._read_multipart_form_data()
+                    else:
+                        parsed = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+                        payload = {key: values[0] if values else "" for key, values in parsed.items()}
+                else:
+                    try:
+                        payload = self._read_json_payload(max_bytes=10_000)
+                    except (ValueError, WebInterfaceError):
+                        payload = {}
+                token = str(payload.get("token") or self._query_params(self.path).get("token") or "").strip()
+                result = self.service.newsletter.unsubscribe_token(
+                    token,
+                    source="one-click-unsubscribe" if str(payload.get("List-Unsubscribe") or "").strip() else "unsubscribe-link",
+                )
+            except (NewsletterError, WebInterfaceError, UnicodeDecodeError) as exc:
+                self._send_html(
+                    HTTPStatus.BAD_REQUEST,
+                    self._newsletter_unsubscribe_html(error=str(exc) or "This unsubscribe link is invalid or has expired."),
+                )
+                return
+            self._send_html(
+                HTTPStatus.OK,
+                self._newsletter_unsubscribe_html(preview=result, message="You have been unsubscribed and will not receive future newsletter emails."),
+            )
+            return
+
         if self.path == "/api/account-recovery":
             client = self._client_identity()
             if not self.__class__._recovery_limiter.is_allowed(client):
@@ -12226,6 +12342,76 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 require_csrf=True,
             ):
                 return
+
+        if urlsplit(self.path).path.startswith("/api/newsletter/"):
+            request_path = urlsplit(self.path).path
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            try:
+                if request_path == "/api/newsletter/sync-guests":
+                    result = self.service.newsletter.sync_guest_opt_ins(actor=actor)
+                    self._send_json(HTTPStatus.OK, {"result": result, "summary": self.service.newsletter.summary()})
+                    return
+                if request_path == "/api/newsletter/import/wordpress":
+                    try:
+                        payload = self._read_json_payload(max_bytes=6_000_000)
+                    except (ValueError, WebInterfaceError) as exc:
+                        raise NewsletterError("The uploaded CSV could not be read.") from exc
+                    result = self.service.newsletter.import_wordpress_csv(
+                        str(payload.get("csv_text") or ""),
+                        filename=str(payload.get("filename") or ""),
+                        actor=actor,
+                    )
+                    self._send_json(HTTPStatus.OK, {"result": result, "summary": self.service.newsletter.summary()})
+                    return
+                if request_path == "/api/newsletter/suppressions":
+                    payload = self._read_json_payload(max_bytes=10_000)
+                    result = self.service.newsletter.suppress_email(
+                        str(payload.get("email") or ""),
+                        reason=str(payload.get("reason") or "manual_do_not_send"),
+                        actor=actor,
+                    )
+                    self._send_json(HTTPStatus.OK, {"result": result, "summary": self.service.newsletter.summary()})
+                    return
+                if request_path == "/api/newsletter/campaigns":
+                    payload = self._read_json_payload(max_bytes=MAX_NEWSLETTER_PAYLOAD_BYTES)
+                    result = self.service.newsletter.create_campaign(
+                        subject=str(payload.get("subject") or ""),
+                        body_text=str(payload.get("body_text") or ""),
+                        name=str(payload.get("name") or ""),
+                        actor=actor,
+                    )
+                    self._send_json(HTTPStatus.CREATED, result)
+                    return
+                campaign_match = re.fullmatch(r"/api/newsletter/campaigns/(\d+)/(approve|send|cancel|update)", request_path)
+                if campaign_match:
+                    campaign_id = int(campaign_match.group(1))
+                    action = campaign_match.group(2)
+                    payload = self._read_json_payload(max_bytes=MAX_NEWSLETTER_PAYLOAD_BYTES)
+                    if action == "approve":
+                        result = self.service.newsletter.approve_campaign(campaign_id, actor=actor)
+                    elif action == "send":
+                        result = self.service.newsletter.send_campaign(
+                            campaign_id,
+                            actor=actor,
+                            confirm=bool(payload.get("confirm")),
+                            batch_limit=int(payload.get("batch_limit") or 25),
+                        )
+                    elif action == "cancel":
+                        result = self.service.newsletter.cancel_campaign(campaign_id, actor=actor)
+                    else:
+                        result = self.service.newsletter.update_campaign(
+                            campaign_id,
+                            subject=str(payload.get("subject") or ""),
+                            body_text=str(payload.get("body_text") or ""),
+                            actor=actor,
+                        )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+            except (NewsletterError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc) or "Invalid newsletter request."})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Newsletter endpoint not found."})
+            return
 
         if self.path == "/api/action-queue/duplicate-review":
             payload = self._read_json_payload()
@@ -14096,6 +14282,56 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         is_bot = is_bot_user_agent(self.headers.get("User-Agent", ""))
         return visitor_hash, new_cookie, is_bot
 
+    @staticmethod
+    def _newsletter_unsubscribe_html(
+        *, token: str = "", preview: Optional[Dict[str, Any]] = None,
+        message: str = "", error: str = "",
+    ) -> str:
+        """Render the public, prefetch-safe newsletter unsubscribe confirmation page."""
+        if message:
+            body = (
+                f"<h1>{html_escape(message)}</h1>"
+                "<p>You will not receive future Mirror Talk newsletter emails.</p>"
+                '<p><a href="/">Return to Mirror Talk</a></p>'
+            )
+        elif error:
+            body = (
+                "<h1>Unsubscribe link unavailable</h1>"
+                f"<p>{html_escape(error)}</p>"
+                '<p>If you keep receiving emails you do not want, reply to any Mirror Talk email and ask us to remove your address.</p>'
+            )
+        elif preview:
+            address = html_escape(str(preview.get("masked_email") or "this email address"))
+            name_line = f" for {html_escape(str(preview.get('name') or ''))}" if preview.get("name") else ""
+            if str(preview.get("status") or "") == "unsubscribed":
+                body = (
+                    f"<h1>Already unsubscribed</h1>"
+                    f"<p>{address}{name_line} is already on the do-not-send list.</p>"
+                )
+            else:
+                body = (
+                    "<h1>Unsubscribe from Mirror Talk newsletters?</h1>"
+                    f"<p>Confirm that you want to stop newsletter emails to {address}{name_line}.</p>"
+                    '<form method="post" action="/newsletter/unsubscribe">'
+                    f'<input type="hidden" name="token" value="{html_escape(token)}">'
+                    '<button type="submit">Unsubscribe</button>'
+                    "</form>"
+                    "<p>This link is checked before unsubscribing so email security scanners do not remove you by accident.</p>"
+                )
+        else:
+            body = "<h1>Unsubscribe from Mirror Talk</h1><p>Use the link from your Mirror Talk email.</p>"
+        return (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            "<title>Unsubscribe · Mirror Talk</title>"
+            "<style>body{margin:0;background:#f4efe9;color:#241b18;font-family:Arial,sans-serif}"
+            "main{max-width:560px;margin:48px auto;padding:32px;background:#fffaf3;"
+            "border:1px solid #e1d6cb;border-radius:18px}button{background:#b53b0b;color:#fff;"
+            "border:0;border-radius:999px;padding:12px 22px;font-weight:700;cursor:pointer}"
+            "a{color:#8f2d08}p{line-height:1.6}</style></head><body><main>"
+            f"{body}</main></body></html>"
+        )
+
     def _send_html(
         self, status: HTTPStatus, payload: str, *, visitor_cookie: str = "",
     ) -> None:
@@ -14163,6 +14399,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             "/api/growth/cycle", "/api/growth/experiments/ensure",
             "/api/system/catalog/reconcile",
             "/api/system/metadata-hygiene/apply"}:
+            return "admin"
+        if path.startswith("/api/newsletter/"):
             return "admin"
         if path.startswith("/api/growth/loops/"):
             return "admin"

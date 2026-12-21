@@ -326,6 +326,7 @@ def test_threads_oauth_publish_carousel_video_and_metrics(monkeypatch):
 def test_linkedin_oauth_publish_and_metrics(monkeypatch):
     from guest_database_manager.social_providers import LinkedInOAuth, LinkedInPublisher
 
+    monkeypatch.setenv("MIRROR_TALK_LINKEDIN_ORGANIZATION_URN", "urn:li:organization:77756357")
     posts = []
     uploads = []
 
@@ -334,7 +335,7 @@ def test_linkedin_oauth_publish_and_metrics(monkeypatch):
             return FakeResponse({"access_token": "li-token", "expires_in": 3600})
         if url.endswith("/rest/images?action=initializeUpload"):
             assert kwargs["headers"]["LinkedIn-Version"] == "202611"
-            assert kwargs["json"]["initializeUploadRequest"]["owner"] == "urn:li:person:abc123"
+            assert kwargs["json"]["initializeUploadRequest"]["owner"] == "urn:li:organization:77756357"
             uploads.append(url)
             n = len(uploads)
             return FakeResponse({"value": {
@@ -361,11 +362,14 @@ def test_linkedin_oauth_publish_and_metrics(monkeypatch):
     monkeypatch.setattr("guest_database_manager.social_providers.requests.get", fake_get)
 
     oauth = LinkedInOAuth({"client_id": "cid", "client_secret": "secret"})
-    assert "w_member_social" in oauth.authorize_url("https://example.com/cb", "state")
+    auth_url = oauth.authorize_url("https://example.com/cb", "state")
+    assert "w_organization_social" in auth_url
+    assert "w_member_social" not in auth_url
     assert oauth.exchange("code", "https://example.com/cb")["access_token"] == "li-token"
     publisher = LinkedInPublisher({"access_token": "li-token"})
     profile = publisher.verify()
-    assert profile["author_urn"] == "urn:li:person:abc123"
+    assert profile["author_urn"] == "urn:li:organization:77756357"
+    assert profile["member_urn"] == "urn:li:person:abc123"
     publisher = LinkedInPublisher({"access_token": "li-token", "author_urn": profile["author_urn"]})
     result = publisher.publish_images(images=[b"image-bytes"], caption="LinkedIn caption", alt_texts=["Cover"])
     assert result["provider"] == "linkedin"
@@ -383,3 +387,32 @@ def test_linkedin_oauth_publish_and_metrics(monkeypatch):
         {"id": "urn:li:image:3", "altText": "Slide two"},
     ]}}
     assert publisher.metrics("urn:li:share:777") == {"likes": 14, "comments": 2}
+
+
+def test_linkedin_publisher_refuses_personal_profile_and_can_discover_single_page(monkeypatch):
+    from guest_database_manager.social_providers import LinkedInPublisher
+
+    monkeypatch.delenv("MIRROR_TALK_LINKEDIN_ORGANIZATION_URN", raising=False)
+    calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        calls.append((url, params))
+        if url.endswith("/userinfo"):
+            return FakeResponse({"sub": "abc123", "name": "Personal Member", "preferred_username": "member"})
+        if url.endswith("/rest/organizationAcls"):
+            assert params["q"] == "roleAssignee"
+            assert params["role"] == "ADMINISTRATOR"
+            assert params["state"] == "APPROVED"
+            return FakeResponse({"elements": [{
+                "state": "APPROVED", "role": "ADMINISTRATOR",
+                "organizationTarget": "urn:li:organization:77756357",
+            }]})
+        raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr("guest_database_manager.social_providers.requests.get", fake_get)
+    profile = LinkedInPublisher({"access_token": "token"}).verify()
+    assert profile["organization_urn"] == "urn:li:organization:77756357"
+    with pytest.raises(Exception, match="limited to the connected Mirror Talk Company Page"):
+        LinkedInPublisher({"access_token": "token"}).publish_images(
+            images=[b"image"], caption="Personal post should be refused"
+        )

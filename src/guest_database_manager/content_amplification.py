@@ -901,6 +901,9 @@ class ContentAmplification:
 
     @staticmethod
     def bundle_social_configured() -> bool:
+        enabled = os.environ.get("MIRROR_TALK_BUNDLE_SOCIAL_ENABLED", "true").strip().lower()
+        if enabled in {"0", "false", "no", "off", "disabled"}:
+            return False
         return bool(
             os.environ.get("BUNDLE_SOCIAL_API_KEY", "").strip()
             and os.environ.get("BUNDLE_SOCIAL_TEAM_ID", "").strip()

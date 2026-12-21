@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Newsletter · Mirror Talk</title>
+  <link rel="icon" href="/static/mirror-talk-logo.png" type="image/png">
+  <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
+  <link rel="stylesheet" href="/static/styles.css?v=20261221.1">
+  <link rel="stylesheet" href="/static/newsletter.css?v=20261221.1">
+</head>
+<body>
+<main class="page-shell newsletter-page">
+  <header class="newsletter-hero">
+    <div>
+      <p class="eyebrow">Owned audience</p>
+      <h1>Newsletter</h1>
+      <p class="hero-copy">Import subscribers, protect opt-outs permanently, compose a campaign, and send only after explicit approval.</p>
+    </div>
+    <nav class="newsletter-nav" aria-label="Newsletter navigation">
+      <a class="dashboard-link" href="/dashboard">Dashboard</a>
+      <a class="dashboard-link" href="/social">Social Studio</a>
+      <a class="dashboard-link" href="/insights">Podcast Reach</a>
+      <a class="dashboard-link" href="/operations">Operations</a>
+    </nav>
+  </header>
+
+  <section class="newsletter-stats" aria-label="Newsletter summary">
+    <article class="stat-card"><span>Active subscribers</span><strong id="nl-active">—</strong><small id="nl-active-note">Loading…</small></article>
+    <article class="stat-card"><span>Eligible recipients</span><strong id="nl-eligible">—</strong><small>Active and not suppressed</small></article>
+    <article class="stat-card"><span>Do-not-send list</span><strong id="nl-suppressed">—</strong><small>Permanent suppression</small></article>
+    <article class="stat-card"><span>Email delivery</span><strong id="nl-sender">—</strong><small id="nl-guest-note">Guest opt-ins load on refresh</small></article>
+  </section>
+
+  <p id="newsletter-message" class="newsletter-message" role="status" aria-live="polite"></p>
+
+  <section class="newsletter-panel" aria-labelledby="audience-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Audience</p>
+        <h2 id="audience-title">Subscribers, consent, and opt-outs</h2>
+        <p class="tool-copy">Only explicit subscribers are sendable. Unsubscribes, bounces, paused and unsubscribed WordPress rows are permanently suppressed even if a later CSV includes them again.</p>
+      </div>
+    </div>
+    <div class="newsletter-actions-grid">
+      <form id="nl-import-form" class="newsletter-card">
+        <h3>Import WordPress CSV</h3>
+        <p class="field-hint">Expected columns include <code>Email</code>, <code>Name</code>, and <code>Email subscription</code>. Only rows marked <strong>Subscribed</strong> are imported as active.</p>
+        <label>CSV file<input id="nl-csv-file" type="file" accept=".csv,text/csv" required></label>
+        <button class="primary-button" type="submit">Import CSV</button>
+      </form>
+      <form id="nl-guest-sync-form" class="newsletter-card">
+        <h3>Guest opt-ins</h3>
+        <p class="field-hint">Adds only guests with an explicit newsletter opt-in. Guests without marketing consent are never enrolled automatically.</p>
+        <p id="nl-guest-summary" class="field-hint"></p>
+        <button class="secondary-button" type="submit">Sync guest opt-ins</button>
+      </form>
+      <form id="nl-suppress-form" class="newsletter-card">
+        <h3>Add to do-not-send</h3>
+        <p class="field-hint">Suppression is permanent for imports and campaigns.</p>
+        <label>Email<input id="nl-suppress-email" type="email" required placeholder="name@example.com"></label>
+        <label>Reason<input id="nl-suppress-reason" value="manual_do_not_send" maxlength="120"></label>
+        <button class="secondary-button" type="submit">Suppress email</button>
+      </form>
+    </div>
+
+    <h3>Recent imports</h3>
+    <div id="nl-imports" class="newsletter-table-wrap"></div>
+
+    <h3>Subscribers</h3>
+    <div id="nl-subscribers" class="newsletter-table-wrap"></div>
+
+    <h3>Suppressed addresses</h3>
+    <div id="nl-suppressions" class="newsletter-table-wrap"></div>
+  </section>
+
+  <section class="newsletter-panel" aria-labelledby="campaign-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Campaigns</p>
+        <h2 id="campaign-title">Compose and approve</h2>
+        <p class="tool-copy">Campaigns stay as drafts until you approve them. Sending always requires a second explicit confirmation. Every email includes a one-click unsubscribe link and headers.</p>
+      </div>
+    </div>
+    <form id="nl-campaign-form" class="newsletter-card newsletter-compose">
+      <label>Internal campaign name<input id="nl-campaign-name" maxlength="160" placeholder="Optional, e.g. December listener notes"></label>
+      <label>Subject<input id="nl-campaign-subject" maxlength="200" required placeholder="A thoughtful note from Mirror Talk"></label>
+      <label>Message (plain text, supports {{name}} and {{first_name}})<textarea id="nl-campaign-body" rows="12" maxlength="50000" required placeholder="Write the newsletter update here…"></textarea></label>
+      <div class="newsletter-form-actions">
+        <button class="primary-button" type="submit">Save draft</button>
+        <span class="field-hint">Unsubscribe footer and link are added automatically.</span>
+      </div>
+    </form>
+
+    <div id="nl-preview" class="newsletter-card" hidden>
+      <div class="newsletter-card-head">
+        <h3>Preview</h3>
+        <button id="nl-preview-close" class="ghost-button" type="button">Close preview</button>
+      </div>
+      <p id="nl-preview-meta" class="field-hint"></p>
+      <pre id="nl-preview-body" class="newsletter-preview"></pre>
+    </div>
+
+    <h3>Saved campaigns</h3>
+    <div id="nl-campaigns" class="newsletter-list" aria-live="polite"></div>
+  </section>
+</main>
+<script src="/static/newsletter.js?v=20261221.1" defer></script>
+</body>
+</html>
