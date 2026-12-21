@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import escape
 from io import StringIO
 from pathlib import Path
@@ -17,6 +17,11 @@ from urllib.parse import quote
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.social_funnel import is_valid_subscriber_email, normalize_email
 from guest_database_manager.social_text import plain_line
+from guest_database_manager.newsletter_editorial import (
+    build_issue_plan,
+    render_issue_html,
+    render_issue_text,
+)
 
 MAX_IMPORT_ROWS = 50_000
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
@@ -553,7 +558,342 @@ class NewsletterService:
             "suppressions": self.list_suppressions(),
             "imports": self.list_imports(),
             "campaigns": self.list_campaigns(),
+            "automation": self.automation_settings(),
+            "issues": self.list_issues(),
         }
+
+    # --------------------------------------------------------------- autopilot
+    @staticmethod
+    def _next_occurrence(now: datetime, *, weekday: int, hour: int, first_of_month: bool) -> datetime:
+        if first_of_month:
+            year, month = now.year, now.month
+            while True:
+                first = datetime(year, month, 1, tzinfo=timezone.utc)
+                candidate = first + timedelta(days=(weekday - first.weekday()) % 7)
+                candidate = candidate.replace(hour=hour, minute=0, second=0, microsecond=0)
+                if candidate > now:
+                    return candidate
+                month += 1
+                if month > 12:
+                    month, year = 1, year + 1
+        candidate = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        candidate += timedelta(days=(weekday - now.weekday()) % 7)
+        if candidate <= now:
+            candidate += timedelta(days=7)
+        return candidate
+
+    def automation_settings(self) -> Dict[str, Any]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            row = conn.execute(
+                "SELECT * FROM newsletter_automation_settings WHERE id = 1"
+            ).fetchone()
+            if not row:
+                conn.execute("INSERT OR IGNORE INTO newsletter_automation_settings (id) VALUES (1)")
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM newsletter_automation_settings WHERE id = 1"
+                ).fetchone()
+            settings = dict(row or {})
+        now = datetime.now(timezone.utc)
+        weekly_next = self._next_occurrence(
+            now,
+            weekday=int(settings.get("weekly_weekday", 1)),
+            hour=int(settings.get("weekly_hour_utc", 14)),
+            first_of_month=False,
+        )
+        monthly_next = self._next_occurrence(
+            now,
+            weekday=int(settings.get("monthly_weekday", 1)),
+            hour=int(settings.get("monthly_hour_utc", 14)),
+            first_of_month=True,
+        )
+        if settings.get("monthly_enabled") and settings.get("weekly_enabled"):
+            first_monthly = monthly_next
+            if first_monthly.date() == weekly_next.date():
+                weekly_next += timedelta(days=7)
+        weekday_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        return {
+            "weekly_enabled": bool(settings.get("weekly_enabled")),
+            "monthly_enabled": bool(settings.get("monthly_enabled")),
+            "weekly_weekday": int(settings.get("weekly_weekday", 1)),
+            "weekly_hour_utc": int(settings.get("weekly_hour_utc", 14)),
+            "monthly_weekday": int(settings.get("monthly_weekday", 1)),
+            "monthly_hour_utc": int(settings.get("monthly_hour_utc", 14)),
+            "updated_by": str(settings.get("updated_by") or ""),
+            "updated_at": str(settings.get("updated_at") or ""),
+            "next_weekly_at": weekly_next.isoformat().replace("+00:00", "Z"),
+            "next_monthly_at": monthly_next.isoformat().replace("+00:00", "Z"),
+            "summary": f"Weekly: {weekday_names[int(settings.get('weekly_weekday', 1))]} "
+                       f"{int(settings.get('weekly_hour_utc', 14)):02d}:00 UTC · "
+                       f"Monthly: first {weekday_names[int(settings.get('monthly_weekday', 1))]} "
+                       f"{int(settings.get('monthly_hour_utc', 14)):02d}:00 UTC",
+        }
+
+    def update_automation_settings(self, payload: Dict[str, Any], *, actor: str = "operator") -> Dict[str, Any]:
+        def flag(name: str) -> int:
+            value = payload.get(name)
+            if isinstance(value, str):
+                return 1 if value.strip().lower() in {"1", "true", "yes", "on"} else 0
+            return 1 if bool(value) else 0
+
+        def bounded_int(name: str, default: int, low: int, high: int) -> int:
+            try:
+                value = int(payload.get(name, default))
+            except (TypeError, ValueError) as exc:
+                raise NewsletterError(f"{name} must be a whole number.") from exc
+            if not low <= value <= high:
+                raise NewsletterError(f"{name} must be between {low} and {high}.")
+            return value
+        weekly_enabled = flag("weekly_enabled")
+        monthly_enabled = flag("monthly_enabled")
+        weekly_weekday = bounded_int("weekly_weekday", 1, 0, 6)
+        weekly_hour = bounded_int("weekly_hour_utc", 14, 0, 23)
+        monthly_weekday = bounded_int("monthly_weekday", 1, 0, 6)
+        monthly_hour = bounded_int("monthly_hour_utc", 14, 0, 23)
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            conn.execute("INSERT OR IGNORE INTO newsletter_automation_settings (id) VALUES (1)")
+            before_row = conn.execute(
+                "SELECT * FROM newsletter_automation_settings WHERE id = 1"
+            ).fetchone()
+            before = dict(before_row) if before_row else {}
+            conn.execute(
+                """UPDATE newsletter_automation_settings
+                   SET weekly_enabled = ?, monthly_enabled = ?, weekly_weekday = ?,
+                       weekly_hour_utc = ?, monthly_weekday = ?, monthly_hour_utc = ?,
+                       updated_by = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = 1""",
+                (
+                    weekly_enabled, monthly_enabled, weekly_weekday, weekly_hour,
+                    monthly_weekday, monthly_hour, actor[:120],
+                ),
+            )
+            after_row = conn.execute(
+                "SELECT * FROM newsletter_automation_settings WHERE id = 1"
+            ).fetchone()
+            self._audit(
+                conn, entity_type="newsletter_automation", entity_id=1,
+                event_type="settings_updated", actor=actor,
+                before=before, after=dict(after_row) if after_row else {},
+            )
+            conn.commit()
+        return self.automation_settings()
+
+    def list_issues(self, *, limit: int = 12) -> list[Dict[str, Any]]:
+        safe_limit = max(1, min(100, int(limit)))
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT i.id, i.issue_type, i.issue_key, i.campaign_id, i.subject,
+                          i.status, i.picks_json, i.generated_at, i.sent_at,
+                          c.status AS campaign_status, c.sent_count, c.failed_count,
+                          c.skipped_count, c.total_recipients
+                   FROM newsletter_issues i
+                   LEFT JOIN newsletter_campaigns c ON c.id = i.campaign_id
+                   ORDER BY i.id DESC LIMIT ?""",
+                (safe_limit,),
+            ).fetchall()
+        issues = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["picks"] = json.loads(item.pop("picks_json") or "{}")
+            except (TypeError, ValueError):
+                item["picks"] = {}
+            issues.append(item)
+        return issues
+
+    @staticmethod
+    def _recent_issue_pick_ids(conn, issue_type: str, limit: int) -> set[int]:
+        rows = conn.execute(
+            """SELECT picks_json FROM newsletter_issues
+               WHERE issue_type = ? ORDER BY id DESC LIMIT ?""",
+            (issue_type, int(limit)),
+        ).fetchall()
+        picked: set[int] = set()
+        for row in rows:
+            try:
+                payload = json.loads(str(row[0] or "{}"))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict):
+                for values in payload.values():
+                    if isinstance(values, list):
+                        for value in values:
+                            try:
+                                picked.add(int(value))
+                            except (TypeError, ValueError):
+                                continue
+        return picked
+
+    @staticmethod
+    def _issue_key(issue_type: str, now: datetime) -> str:
+        if issue_type == "monthly":
+            return now.strftime("%Y-%m")
+        iso = now.isocalendar()
+        return f"{iso.year}-W{iso.week:02d}"
+
+    def _build_issue_payload(self, conn, *, issue_type: str, issue_key: str, now: datetime) -> tuple[Dict[str, Any], Dict[str, str]]:
+        recent_limit = 4 if issue_type == "weekly" else 2
+        recent_ids = self._recent_issue_pick_ids(conn, issue_type, recent_limit)
+        plan = build_issue_plan(
+            conn,
+            issue_type=issue_type,
+            issue_key=issue_key,
+            now=now,
+            base_url=self._base_url(),
+            recently_featured_ids=recent_ids,
+        )
+        body_text = render_issue_text(plan)
+        body_html = render_issue_html(plan, base_url=self._base_url())
+        return plan, {"body_text": body_text, "body_html": body_html}
+
+    def preview_issue(self, issue_type: str = "weekly", *, now: Optional[datetime] = None) -> Dict[str, Any]:
+        issue_type = str(issue_type or "weekly").strip().casefold()
+        if issue_type not in {"weekly", "monthly"}:
+            raise NewsletterError("Preview type must be weekly or monthly.")
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        issue_key = self._issue_key(issue_type, current)
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            plan, rendered = self._build_issue_payload(
+                conn, issue_type=issue_type, issue_key=issue_key, now=current
+            )
+            recipient_count = len(self._eligible_emails_conn(conn))
+        return {
+            "issue_type": issue_type,
+            "issue_key": issue_key,
+            "subject": plan["subject"],
+            "preview_text": plan["preview_text"],
+            "headline": plan["headline"],
+            "picks": plan["picks"],
+            "all_episode_ids": plan["all_episode_ids"],
+            "recipient_count": recipient_count,
+            "body_text": rendered["body_text"],
+            "body_html": rendered["body_html"],
+        }
+
+    def _create_autonomous_issue(
+        self, conn, *, plan: Dict[str, Any], rendered: Dict[str, str], now: datetime, actor: str,
+    ) -> int:
+        eligible = len(self._eligible_emails_conn(conn))
+        cursor = conn.execute(
+            """INSERT INTO newsletter_campaigns
+               (name, subject, preview_text, body_text, body_html, status,
+                created_by, approved_by, approved_at, total_recipients, kind, issue_key)
+               VALUES (?, ?, ?, ?, ?, 'approved', ?, ?, CURRENT_TIMESTAMP, ?, 'autonomous', ?)""",
+            (
+                f"{plan['issue_type'].title()} edit · {plan['issue_key']}",
+                plan["subject"], plan["preview_text"], rendered["body_text"], rendered["body_html"],
+                actor[:120], actor[:120], eligible, plan["issue_key"],
+            ),
+        )
+        campaign_id = int(cursor.lastrowid)
+        conn.execute(
+            """INSERT INTO newsletter_issues
+               (issue_type, issue_key, campaign_id, subject, status, picks_json)
+               VALUES (?, ?, ?, ?, 'approved', ?)""",
+            (
+                plan["issue_type"], plan["issue_key"], campaign_id,
+                plan["subject"], json.dumps(plan["picks"], ensure_ascii=False, sort_keys=True),
+            ),
+        )
+        self._audit(
+            conn, entity_type="newsletter_campaign", entity_id=campaign_id,
+            event_type="autonomous_issue_created", actor=actor,
+            after={"issue_type": plan["issue_type"], "issue_key": plan["issue_key"],
+                   "subject": plan["subject"], "recipient_count": eligible},
+        )
+        return campaign_id
+
+    def _update_issue_status(self, campaign_id: int, *, campaign_status: str) -> None:
+        mapping = {
+            "sent": "sent",
+            "completed_with_failures": "completed_with_failures",
+            "sending": "sending",
+            "approved": "approved",
+        }
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE newsletter_issues
+                   SET status = ?, updated_at = CURRENT_TIMESTAMP,
+                       sent_at = CASE WHEN ? IN ('sent', 'completed_with_failures')
+                                      THEN COALESCE(sent_at, CURRENT_TIMESTAMP) ELSE sent_at END
+                   WHERE campaign_id = ?""",
+                (mapping.get(campaign_status, campaign_status), campaign_status, int(campaign_id)),
+            )
+            conn.commit()
+
+    def run_automation(self, *, now: Optional[datetime] = None, actor: str = "newsletter-autopilot") -> Dict[str, Any]:
+        """Generate and send a due weekly/monthly issue, respecting schedule and suppression."""
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        settings = self.automation_settings()
+        if not settings["weekly_enabled"] and not settings["monthly_enabled"]:
+            return {"status": "disabled", "action": "none"}
+        monthly_day = (
+            settings["monthly_enabled"]
+            and current.weekday() == settings["monthly_weekday"]
+            and current.day <= 7
+        )
+        issue_type = ""
+        if monthly_day:
+            if current.hour < settings["monthly_hour_utc"]:
+                return {"status": "waiting", "issue_type": "monthly", "reason": "before_schedule"}
+            issue_type = "monthly"
+        elif settings["weekly_enabled"] and current.weekday() == settings["weekly_weekday"]:
+            if current.hour < settings["weekly_hour_utc"]:
+                return {"status": "waiting", "issue_type": "weekly", "reason": "before_schedule"}
+            issue_type = "weekly"
+        else:
+            return {"status": "not_due", "action": "none"}
+
+        issue_key = self._issue_key(issue_type, current)
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            existing = conn.execute(
+                "SELECT * FROM newsletter_issues WHERE issue_type = ? AND issue_key = ?",
+                (issue_type, issue_key),
+            ).fetchone()
+            existing_campaign = None
+            if existing and existing["campaign_id"]:
+                existing_campaign = self._campaign_row(conn, int(existing["campaign_id"]))
+        if existing_campaign:
+            status = str(existing_campaign.get("status") or "")
+            if status in {"approved", "sending"}:
+                result = self.send_campaign(
+                    int(existing_campaign["id"]), actor=actor, confirm=True, batch_limit=50
+                )
+                campaign_status = str((result.get("campaign") or {}).get("status") or status)
+                self._update_issue_status(int(existing_campaign["id"]), campaign_status=campaign_status)
+                return {"status": "resumed", "issue_type": issue_type, "issue_key": issue_key, **result}
+            return {"status": "already_processed", "issue_type": issue_type,
+                    "issue_key": issue_key, "campaign_status": status}
+
+        manager = self._email_manager()
+        if not manager or not manager.is_configured():
+            return {"status": "sender_not_configured", "issue_type": issue_type, "issue_key": issue_key}
+        self.sync_guest_opt_ins(actor=actor)
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            if len(self._eligible_emails_conn(conn)) <= 0:
+                return {"status": "no_recipients", "issue_type": issue_type, "issue_key": issue_key}
+            try:
+                plan, rendered = self._build_issue_payload(
+                    conn, issue_type=issue_type, issue_key=issue_key, now=current
+                )
+            except (ValueError, NewsletterError) as exc:
+                return {"status": "no_content", "issue_type": issue_type,
+                        "issue_key": issue_key, "error": str(exc)}
+            campaign_id = self._create_autonomous_issue(
+                conn, plan=plan, rendered=rendered, now=current, actor=actor
+            )
+            conn.commit()
+        result = self.send_campaign(campaign_id, actor=actor, confirm=True, batch_limit=50)
+        campaign_status = str((result.get("campaign") or {}).get("status") or "sending")
+        self._update_issue_status(campaign_id, campaign_status=campaign_status)
+        return {"status": "sent" if campaign_status in {"sent", "completed_with_failures"} else "sending",
+                "issue_type": issue_type, "issue_key": issue_key, **result}
 
     # ---------------------------------------------------------------- campaigns
     @staticmethod
@@ -627,11 +967,31 @@ class NewsletterService:
     def _render_body(self, body_text: str, *, name: str, unsubscribe_url: str) -> str:
         display_name = plain_line(name) or "Friend"
         first_name = display_name.split(" ", 1)[0] if display_name else "Friend"
-        rendered = body_text.replace("{{name}}", display_name).replace("{{first_name}}", first_name)
+        rendered = (
+            body_text.replace("{{name}}", display_name)
+            .replace("{{first_name}}", first_name)
+            .replace("{{unsubscribe_url}}", unsubscribe_url)
+        )
+        if "{{unsubscribe_url}}" in body_text:
+            return rendered.rstrip() + "\n"
         return (
             rendered.rstrip() + "\n\n---\n"
             "You are receiving this because you subscribed to Mirror Talk updates or opted in for newsletter updates.\n"
             f"Unsubscribe: {unsubscribe_url}"
+        )
+
+    def _render_html(
+        self, html_body: str, *, name: str, unsubscribe_url: str,
+    ) -> str:
+        if not str(html_body or "").strip():
+            return ""
+        display_name = plain_line(name) or "Friend"
+        first_name = display_name.split(" ", 1)[0] if display_name else "Friend"
+        return (
+            str(html_body)
+            .replace("{{name}}", display_name)
+            .replace("{{first_name}}", first_name)
+            .replace("{{unsubscribe_url}}", unsubscribe_url)
         )
 
     def preview_campaign(self, campaign_id: int) -> Dict[str, Any]:
@@ -818,6 +1178,9 @@ class NewsletterService:
             body = self._render_body(
                 str(campaign["body_text"]), name=name, unsubscribe_url=unsubscribe_url
             )
+            html_body = self._render_html(
+                str(campaign.get("body_html") or ""), name=name, unsubscribe_url=unsubscribe_url
+            ) or None
             headers = {
                 "List-Unsubscribe": f"<{unsubscribe_url}>",
                 "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
@@ -829,6 +1192,7 @@ class NewsletterService:
                     body,
                     idempotency_key=f"newsletter:{int(campaign_id)}:{normalized}",
                     extra_headers=headers,
+                    html_body=html_body,
                 ))
                 error = "" if sent else (str(getattr(manager, "last_error", "") or "Provider rejected the email."))
                 message_id = str(getattr(manager, "last_provider_message_id", "") or "") if sent else ""

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 from datetime import datetime, timezone
+from html import escape as html_escape
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -414,6 +415,117 @@ class WordPressPublisher:
             raise PublisherError(f"WordPress rejected the credentials (HTTP {response.status_code}).")
         payload = response.json()
         return {"username": _text(payload.get("slug") or payload.get("name")), "id": payload.get("id")}
+
+    def _upload_media(self, image: bytes, *, filename: str) -> Dict[str, Any]:
+        filename = plain_line(filename).replace(" ", "-")[:120] or "mirror-talk.png"
+        try:
+            response = requests.post(
+                f"{self.base_url}/wp-json/wp/v2/media",
+                auth=(self.username, self.app_password),
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Content-Type": "image/png",
+                },
+                data=bytes(image),
+                timeout=90,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("WordPress could not receive the image upload.") from exc
+        if not response.ok:
+            raise PublisherError(f"WordPress rejected an image upload (HTTP {response.status_code}).")
+        payload = response.json() or {}
+        media_id = str(payload.get("id") or "")
+        source_url = _text(payload.get("source_url"))
+        if not media_id or not source_url:
+            raise PublisherError("WordPress did not return an uploaded media id.")
+        return {"id": media_id, "source_url": source_url}
+
+    def publish_gallery(
+        self,
+        *,
+        title: str,
+        body: str,
+        images: list[bytes],
+        alt_texts: Optional[list[str]] = None,
+        link_url: str = "",
+        status: str = "publish",
+    ) -> Dict[str, Any]:
+        """Publish an editorial WordPress post with an uploaded artwork gallery."""
+        media = [bytes(item) for item in (images or []) if item]
+        if not media:
+            raise PublisherError("A WordPress gallery post needs at least one image.")
+        if status not in {"publish", "draft"}:
+            raise PublisherError("WordPress gallery status must be publish or draft.")
+        clean_title = plain_line(title) or "Mirror Talk"
+        clean_body = clean_post_text(body)
+        uploaded = [
+            self._upload_media(
+                content,
+                filename=f"mirror-talk-{index + 1}.png",
+            )
+            for index, content in enumerate(media[:20])
+        ]
+        paragraphs = [
+            paragraph.strip() for paragraph in clean_body.split("\n\n") if paragraph.strip()
+        ]
+        body_html = "".join(
+            f'<p>{html_escape(paragraph).replace(chr(10), "<br />")}</p>'
+            for paragraph in paragraphs
+        )
+        figures = []
+        for index, media_item in enumerate(uploaded):
+            alt = plain_line(
+                alt_texts[index] if alt_texts and index < len(alt_texts) else ""
+            ) or f"Mirror Talk artwork {index + 1}"
+            figures.append(
+                '<figure class="wp-block-image" style="margin:0 0 18px;">'
+                f'<img src="{html_escape(media_item["source_url"], quote=True)}" '
+                f'alt="{html_escape(alt, quote=True)}" '
+                'style="width:100%;height:auto;border-radius:16px;" loading="lazy" />'
+                "</figure>"
+            )
+        gallery_html = (
+            '<div class="mirror-talk-gallery" '
+            'style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px;margin:24px 0;">'
+            + "".join(figures)
+            + "</div>"
+        )
+        cta_html = ""
+        if _text(link_url).startswith(("https://", "http://")):
+            cta_html = (
+                '<p style="margin:26px 0;"><a href="'
+                + html_escape(_text(link_url), quote=True)
+                + '" style="display:inline-block;background:#b53b0b;color:#fff;text-decoration:none;'
+                'padding:12px 20px;border-radius:999px;font-weight:700;">Listen to the full conversation →</a></p>'
+            )
+        content_html = body_html + gallery_html + cta_html
+        excerpt = plain_line(" ".join(paragraphs))[:280]
+        try:
+            response = requests.post(
+                f"{self.base_url}/wp-json/wp/v2/posts",
+                auth=(self.username, self.app_password),
+                json={
+                    "title": clean_title[:200],
+                    "content": content_html,
+                    "excerpt": excerpt,
+                    "status": status,
+                },
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("WordPress could not be reached.") from exc
+        if not response.ok:
+            raise PublisherError(f"WordPress rejected the gallery post (HTTP {response.status_code}).")
+        payload = response.json() or {}
+        post_id = str(payload.get("id") or "")
+        if not post_id:
+            raise PublisherError("WordPress did not return a post id.")
+        return {
+            "provider": "wordpress",
+            "provider_post_id": post_id,
+            "provider_permalink": _text(payload.get("link")),
+            "media_ids": [item["id"] for item in uploaded],
+        }
 
     def publish(self, *, text: str, title: str = "", link_url: str = "") -> Dict[str, Any]:
         content = clean_post_text(text)

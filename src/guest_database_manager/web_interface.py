@@ -86,6 +86,8 @@ from guest_database_manager.podcast_insights import PodcastInsights
 from guest_database_manager.content_amplification import ContentAmplification
 from guest_database_manager.social_text import clean_post_text, plain_line
 from guest_database_manager.bundle_social import BundleSocialClient, BundleSocialError
+from guest_database_manager.buffer_social import BufferPublisher, buffer_credentials_from_provider_app
+from guest_database_manager.social_video import render_pack_short
 from guest_database_manager.public_ratings import PublicRatingsCollector
 from guest_database_manager.podcast_advisory import PodcastAdvisory
 from guest_database_manager.growth_decision_intelligence import GrowthDecisionIntelligence
@@ -956,6 +958,8 @@ class GuestWebService:
     _amplification_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
     _social_studio_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
     _social_studio_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
+    _newsletter_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
+    _newsletter_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
     _worker_health: Dict[str, Dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
     _worker_health_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
@@ -1044,6 +1048,7 @@ class GuestWebService:
             "partner_engine": self._partner_engine_worker_thread,
             "amplification_publisher": self._amplification_worker_thread,
             "social_studio_publisher": self._social_studio_worker_thread,
+            "newsletter_automation": self._newsletter_worker_thread,
         }
         with self._worker_health_lock:
             recorded = {name: dict(value) for name, value in self._worker_health.items()}
@@ -1071,6 +1076,7 @@ class GuestWebService:
             },
             "social_studio": {"post_status_counts": clip_counts},
             "bundle_social_configured": self._bundle_social_client() is not None,
+            "buffer_social_configured": self._buffer_social_client() is not None,
         }
 
     def get_growth_intelligence(self) -> Dict[str, Any]:
@@ -1142,7 +1148,15 @@ class GuestWebService:
 
     def list_amplification_opportunities(self, *, limit: int = 8, public_base_url: str = "") -> Dict[str, Any]:
         """Return human-reviewable amplification opportunities from verified reach evidence."""
-        return self.content_amplification.opportunities(limit=limit, public_base_url=public_base_url)
+        result = self.content_amplification.opportunities(limit=limit, public_base_url=public_base_url)
+        try:
+            status = self.amplification_publish_status()
+            result["autopublish"] = status.get("settings") or {}
+            result["publishing_configured"] = bool((status.get("settings") or {}).get("publishing_configured"))
+            result["buffer_social"] = status.get("buffer_social") or {}
+        except Exception:
+            pass
+        return result
 
     def amplification_publish_status(self) -> Dict[str, Any]:
         """Return auto-publish settings and queue state for operators."""
@@ -1151,10 +1165,18 @@ class GuestWebService:
             str(account.get("platform") or "")
             for account in self.social_accounts.list()
             if account.get("status") == "connected"
-            and account.get("platform") in {"bluesky", "facebook", "instagram", "threads", "linkedin"}
+            and account.get("platform") in {
+                "bluesky", "facebook", "instagram", "threads", "linkedin",
+                "wordpress", "youtube",
+            }
         })
+        buffer_status = self.buffer_publish_status()
+        buffer_platforms = sorted((buffer_status.get("channels") or {}).keys())
         settings["direct_platforms"] = direct_platforms
-        settings["publishing_configured"] = bool(settings.get("publishing_configured") or direct_platforms)
+        settings["buffer_platforms"] = buffer_platforms
+        settings["publishing_configured"] = bool(
+            settings.get("publishing_configured") or direct_platforms or buffer_platforms
+        )
         client = self._bundle_social_client()
         channels: Dict[str, Any] = {}
         if client:
@@ -1173,6 +1195,7 @@ class GuestWebService:
             "settings": settings,
             "queue": self.content_amplification.publish_status(),
             "bundle_social": {"configured": bool(client), "channels": channels},
+            "buffer_social": buffer_status,
         }
 
     def _bundle_social_client(self) -> Optional[BundleSocialClient]:
@@ -1184,6 +1207,36 @@ class GuestWebService:
         if not key or not team_id:
             return None
         return BundleSocialClient(key, team_id)
+
+    def _buffer_social_client(self) -> Optional[BufferPublisher]:
+        if not BufferPublisher.enabled():
+            return None
+        try:
+            app = self.provider_apps.get("buffer")
+        except Exception:
+            app = None
+        credentials = buffer_credentials_from_provider_app(app)
+        if not credentials:
+            return None
+        try:
+            return BufferPublisher(credentials)
+        except PublisherError:
+            return None
+
+    def buffer_publish_status(self) -> Dict[str, Any]:
+        client = self._buffer_social_client()
+        if not client:
+            return {"configured": False, "channels": {}, "error": ""}
+        try:
+            verified = client.verify()
+        except PublisherError as exc:
+            return {"configured": True, "channels": {}, "error": str(exc)[:240]}
+        return {
+            "configured": True,
+            "organization_id": verified.get("organization_id", ""),
+            "channels": verified.get("platforms") or {},
+            "error": "",
+        }
 
     def _amplification_webhook_slides(
         self, episode_id: int, platform: str, base_url: str, *, ttl_seconds: int = 24 * 60 * 60
@@ -1237,8 +1290,9 @@ class GuestWebService:
         experiment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Publish images through a connected first-party platform, free of Bundle quotas."""
+        artwork_platform = "instagram" if platform in {"wordpress", "youtube"} else platform
         slides = self.content_amplification.publish_slides(
-            episode_id, platform, experiment=experiment
+            episode_id, artwork_platform, experiment=experiment
         )
         alt_texts = [slide["alt_text"] for slide in slides]
         if platform == "bluesky":
@@ -1269,6 +1323,37 @@ class GuestWebService:
             result = LinkedInPublisher(credentials).publish_images(
                 images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
             )
+        elif platform == "wordpress":
+            record = self.content_amplification.episode_record(episode_id) or {}
+            title = plain_line(
+                record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+            ) or "Mirror Talk"
+            link_url = f"{self._public_base_url()}/l/{int(episode_id)}/wordpress"
+            result = WordPressPublisher(credentials).publish_gallery(
+                title=title,
+                body=body,
+                images=[slide["png"] for slide in slides],
+                alt_texts=alt_texts,
+                link_url=link_url,
+            )
+        elif platform == "youtube":
+            app = self.provider_apps.get("youtube")
+            if not app:
+                raise PublisherError("YouTube app credentials are not configured.")
+            record = self.content_amplification.episode_record(episode_id) or {}
+            title = plain_line(
+                record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+            ) or "Mirror Talk"
+            if len(title) > 88:
+                title = title[:87].rsplit(" ", 1)[0].rstrip(" ,;:—-") + "…"
+            title = f"{title} #Shorts"
+            video = render_pack_short(slides)
+            result = YouTubePublisher(credentials, app=app).upload(
+                video=video,
+                title=title,
+                description=body,
+                tags=["Mirror Talk", "Soulful Conversations", "Shorts"],
+            )
         else:
             raise PublisherError("This platform has no direct image publisher.")
         return {
@@ -1285,7 +1370,10 @@ class GuestWebService:
         if not record:
             raise WebInterfaceError("Episode not found.")
         normalized = _normalize_text(platform).lower()
-        if normalized not in {"linkedin", "x", "instagram", "facebook", "threads", "bluesky", "tiktok"}:
+        if normalized not in {
+            "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
+            "tiktok", "wordpress", "youtube",
+        }:
             raise WebInterfaceError("This channel is not enabled for auto-publishing.")
         body = clean_post_text(text)
         if not body or len(body) > 6000:
@@ -1299,7 +1387,10 @@ class GuestWebService:
         safe_variant = re.sub(r"[^a-zA-Z0-9_-]+", "-", plain_line(variant)).strip("-")[:24]
         if safe_variant:
             reference_key = f"{reference_key}:{safe_variant}"
-        if normalized in {"bluesky", "facebook", "instagram", "threads", "linkedin"}:
+        if normalized in {
+            "bluesky", "facebook", "instagram", "threads", "linkedin",
+            "wordpress", "youtube",
+        }:
             credentials = self._first_party_account_credentials(normalized)
             if credentials:
                 try:
@@ -1464,16 +1555,31 @@ class GuestWebService:
                         str(account.get("platform") or "")
                         for account in self.social_accounts.list()
                         if account.get("status") == "connected"
-                        and account.get("platform") in {"bluesky", "facebook", "instagram", "threads", "linkedin"}
+                        and account.get("platform") in {
+                            "bluesky", "facebook", "instagram", "threads", "linkedin",
+                            "wordpress", "youtube",
+                        }
                     }
                     direct_allowed = bool(connected_direct.intersection(current.get("allowed_platforms") or []))
-                    if current.get("enabled") and (current.get("publishing_configured") or direct_allowed):
+                    buffer_client = self._buffer_social_client()
+                    buffer_platforms: set[str] = set()
+                    if buffer_client and {"tiktok", "x"}.intersection(current.get("allowed_platforms") or []):
+                        try:
+                            buffer_platforms = set(buffer_client.channel_platforms())
+                        except PublisherError:
+                            buffer_platforms = set()
+                    buffer_allowed = bool(buffer_platforms.intersection(current.get("allowed_platforms") or []))
+                    if current.get("enabled") and (
+                        current.get("publishing_configured") or direct_allowed or buffer_allowed
+                    ):
                         opportunities = self.content_amplification.opportunities(
                             limit=200, public_base_url=public_base_url
                         )
                         publish_platforms: list[str] = []
                         for platform in current.get("allowed_platforms") or []:
                             if self._first_party_account_credentials(platform):
+                                publish_platforms.append(platform)
+                            elif platform in buffer_platforms:
                                 publish_platforms.append(platform)
                             elif bundle_client:
                                 allowed, _reason = self.content_amplification.bundle_platform_allowed(platform)
@@ -1504,7 +1610,10 @@ class GuestWebService:
                                 platform = str(post["platform"])
                                 direct_credentials = (
                                     self._first_party_account_credentials(platform)
-                                    if platform in {"bluesky", "facebook", "instagram", "threads", "linkedin"}
+                                    if platform in {
+                                        "bluesky", "facebook", "instagram", "threads", "linkedin",
+                                        "wordpress", "youtube",
+                                    }
                                     else None
                                 )
                                 if direct_credentials:
@@ -1518,6 +1627,20 @@ class GuestWebService:
                                     )
                                     provider = platform
                                     provider_status = "POSTED"
+                                    provider_post_id = str(result.get("provider_post_id") or "")
+                                    provider_permalink = str(result.get("provider_permalink") or "")
+                                elif buffer_client and platform in buffer_platforms:
+                                    slides = self.content_amplification.publish_slides(
+                                        int(post["episode_id"]), platform, experiment=experiment
+                                    )
+                                    result = buffer_client.create_post(
+                                        platform,
+                                        clean_post_text(str(post["text"])),
+                                        images=[slide["png"] for slide in slides],
+                                        scheduled_for=str(post.get("scheduled_for") or ""),
+                                    )
+                                    provider = "buffer"
+                                    provider_status = str(result.get("provider_status") or "SCHEDULED")
                                     provider_post_id = str(result.get("provider_post_id") or "")
                                     provider_permalink = str(result.get("provider_permalink") or "")
                                 elif bundle_client:
@@ -1798,6 +1921,39 @@ class GuestWebService:
             os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
             or "https://guest-processing-production.up.railway.app"
         )
+
+    def start_newsletter_automation_worker(self, *, interval_seconds: float = 300.0) -> None:
+        """Send scheduled weekly/monthly editorial issues when autopilot is enabled."""
+        if self._newsletter_worker_thread and self._newsletter_worker_thread.is_alive():
+            return
+        self._newsletter_worker_stop = Event()
+
+        def run() -> None:
+            assert self._newsletter_worker_stop is not None
+            while not self._newsletter_worker_stop.is_set():
+                cycle_started = self._utc_stamp()
+                cycle_error = ""
+                try:
+                    self.newsletter.run_automation(actor="newsletter-autopilot")
+                except Exception as exc:
+                    cycle_error = str(exc)
+                    logger.exception("Newsletter autopilot cycle failed")
+                self._record_worker_cycle(
+                    "newsletter_automation", started_at=cycle_started,
+                    ok=not cycle_error, error=cycle_error,
+                )
+                self._newsletter_worker_stop.wait(max(60.0, float(interval_seconds)))
+
+        self._newsletter_worker_thread = Thread(
+            target=run, name="newsletter-automation", daemon=True
+        )
+        self._newsletter_worker_thread.start()
+
+    def stop_newsletter_automation_worker(self, *, timeout_seconds: float = 5.0) -> None:
+        if self._newsletter_worker_stop:
+            self._newsletter_worker_stop.set()
+        if self._newsletter_worker_thread and self._newsletter_worker_thread.is_alive():
+            self._newsletter_worker_thread.join(timeout=max(0.1, float(timeout_seconds)))
 
     def _hand_off_to_make(self, post: Dict[str, Any], *, attempts: int) -> bool:
         """Send a due post to the Make webhook that publishes it for us."""
@@ -10774,7 +10930,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 episode_id = 0
             if platform not in {
                 "linkedin", "instagram", "x", "newsletter", "youtube", "guest",
-                "facebook", "threads", "bluesky", "tiktok",
+                "facebook", "threads", "bluesky", "tiktok", "wordpress",
             } or episode_id <= 0:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid amplification link"})
                 return
@@ -10788,12 +10944,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._redirect("/insights?amplification=missing-link")
                 return
             resolved_campaign = campaign or f"amplify_episode_{episode_id}"
+            tracked_medium = "email" if platform == "newsletter" else ("blog" if platform == "wordpress" else "social")
             try:
                 parts = urlsplit(destination)
                 destination_query = dict(parse_qsl(parts.query, keep_blank_values=True))
                 destination_query.update({
                     "utm_source": platform,
-                    "utm_medium": "social",
+                    "utm_medium": tracked_medium,
                     "utm_campaign": resolved_campaign,
                     "utm_content": "reach_engine",
                 })
@@ -10813,7 +10970,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._redirect(
                     "/listen/" + str(episode_id) + "?" + urlencode({
                         "utm_source": platform,
-                        "utm_medium": "social",
+                        "utm_medium": tracked_medium,
                         "utm_campaign": resolved_campaign,
                         "utm_content": "reach_engine",
                     }),
@@ -11447,6 +11604,29 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
                 return
             self._send_json(HTTPStatus.OK, self.service.newsletter.dashboard())
+            return
+
+        if request_path == "/api/newsletter/automation/preview":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            query = self._query_params(self.path)
+            issue_type = _normalize_text(query.get("type")).lower() or "weekly"
+            try:
+                preview = self.service.newsletter.preview_issue(issue_type)
+            except (NewsletterError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if _normalize_text(query.get("format")).lower() == "html":
+                rendered = (
+                    str(preview["body_html"])
+                    .replace("{{unsubscribe_url}}", "#preview-unsubscribe")
+                    .replace("{{first_name}}", "Friend")
+                )
+                self._send_html(HTTPStatus.OK, rendered)
+                return
+            preview.pop("body_html", None)
+            self._send_json(HTTPStatus.OK, preview)
             return
 
         newsletter_preview_match = re.fullmatch(r"/api/newsletter/campaigns/(\d+)/preview", request_path)
@@ -12349,6 +12529,14 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             request_path = urlsplit(self.path).path
             actor = str((self._session_claims() or {}).get("sub") or "operator")
             try:
+                if request_path == "/api/newsletter/automation/settings":
+                    payload = self._read_json_payload(max_bytes=20_000)
+                    result = self.service.newsletter.update_automation_settings(payload, actor=actor)
+                    self._send_json(HTTPStatus.OK, {
+                        "automation": result,
+                        "summary": self.service.newsletter.summary(),
+                    })
+                    return
                 if request_path == "/api/newsletter/sync-guests":
                     result = self.service.newsletter.sync_guest_opt_ins(actor=actor)
                     self._send_json(HTTPStatus.OK, {"result": result, "summary": self.service.newsletter.summary()})
@@ -14682,6 +14870,7 @@ def run_web_interface(
     GuestWebRequestHandler.service.start_partner_engine_worker()
     GuestWebRequestHandler.service.start_amplification_publish_worker()
     GuestWebRequestHandler.service.start_social_studio_worker()
+    GuestWebRequestHandler.service.start_newsletter_automation_worker()
     url = f"http://{host}:{port}"
     print(f"🌐 Starting direct web interface at {url}")
     print(f"🗄️ Using database: {Path(db_path)}")

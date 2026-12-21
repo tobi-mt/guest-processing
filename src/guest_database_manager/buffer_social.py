@@ -1,0 +1,276 @@
+"""Buffer GraphQL publishing bridge for channels without a first-party API path."""
+
+from __future__ import annotations
+
+import base64
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+import requests
+
+from guest_database_manager.social_providers import PublisherError
+
+BUFFER_GRAPHQL_URL = "https://api.buffer.com"
+BUFFER_UPLOADS_URL = "https://uploads.buffer.com/uploads"
+BUFFER_PLATFORM_SERVICES = {
+    "tiktok": {"tiktok"},
+    "x": {"twitter", "x"},
+}
+BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
+BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
+
+
+def _text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+class BufferPublisher:
+    """Publish image packs to Buffer using its current GraphQL API."""
+
+    def __init__(self, credentials: Dict[str, Any], *, platforms: Optional[List[str]] = None):
+        self.api_key = _text(
+            credentials.get("api_key") or credentials.get("client_secret")
+        )
+        self.organization_id = _text(
+            credentials.get("organization_id") or credentials.get("client_id")
+        )
+        raw_platforms = platforms
+        if raw_platforms is None:
+            raw = os.environ.get(BUFFER_PLATFORMS_ENV, "tiktok,x")
+            raw_platforms = [item.strip().lower() for item in raw.split(",") if item.strip()]
+        self.platforms = [
+            item for item in raw_platforms if item in BUFFER_PLATFORM_SERVICES
+        ]
+        if not self.api_key:
+            raise PublisherError("Buffer API key is not configured.")
+
+    @staticmethod
+    def enabled() -> bool:
+        value = os.environ.get(BUFFER_ENABLED_ENV, "true").strip().lower()
+        return value not in {"0", "false", "no", "off", "disabled"}
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _graphql(self, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        try:
+            response = requests.post(
+                BUFFER_GRAPHQL_URL,
+                headers=self._headers(),
+                json={"query": query, "variables": variables or {}},
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Buffer could not be reached.") from exc
+        if response.status_code == 401:
+            raise PublisherError("Buffer rejected the API key (HTTP 401).")
+        if response.status_code == 429:
+            raise PublisherError("Buffer API rate limit reached; retry later.")
+        if not response.ok:
+            raise PublisherError(f"Buffer rejected the request (HTTP {response.status_code}).")
+        try:
+            payload = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Buffer returned an unreadable API response.") from exc
+        if payload.get("errors"):
+            message = payload["errors"][0].get("message") if isinstance(payload["errors"][0], dict) else ""
+            raise PublisherError(f"Buffer API error: {_text(message) or 'unknown error'}")
+        return payload.get("data") or {}
+
+    def organizations(self) -> List[Dict[str, str]]:
+        data = self._graphql(
+            "query BufferOrganizations { account { organizations { id name } } }"
+        )
+        items = ((data.get("account") or {}).get("organizations") or [])
+        return [
+            {"id": _text(item.get("id")), "name": _text(item.get("name"))}
+            for item in items if isinstance(item, dict) and _text(item.get("id"))
+        ]
+
+    def resolve_organization_id(self) -> str:
+        if self.organization_id:
+            return self.organization_id
+        organizations = self.organizations()
+        if len(organizations) == 1:
+            self.organization_id = organizations[0]["id"]
+            return self.organization_id
+        for item in organizations:
+            if "mirror talk" in item["name"].casefold():
+                self.organization_id = item["id"]
+                return self.organization_id
+        if not organizations:
+            raise PublisherError("No Buffer organization is available for this API key.")
+        raise PublisherError("Configure the Buffer organization id; multiple organizations are available.")
+
+    def channels(self) -> List[Dict[str, Any]]:
+        organization_id = self.resolve_organization_id()
+        data = self._graphql(
+            """query BufferChannels($input: ChannelsInput!) {
+                 channels(input: $input) { id name service type hasActiveMemberDevice }
+               }""",
+            {"input": {"organizationId": organization_id}},
+        )
+        return [item for item in (data.get("channels") or []) if isinstance(item, dict)]
+
+    def channel_platforms(self) -> Dict[str, Dict[str, Any]]:
+        """Return the connected Buffer channel for each supported platform."""
+        channels = self.channels()
+        result: Dict[str, Dict[str, Any]] = {}
+        for platform in self.platforms:
+            accepted = BUFFER_PLATFORM_SERVICES[platform]
+            matches = [
+                channel for channel in channels
+                if _text(channel.get("service")).casefold() in accepted
+            ]
+            if not matches:
+                continue
+            # Prefer a channel explicitly named for Mirror Talk when several exist.
+            matches.sort(
+                key=lambda item: (
+                    0 if "mirror talk" in _text(item.get("name")).casefold() else 1,
+                    _text(item.get("id")),
+                )
+            )
+            result[platform] = matches[0]
+        return result
+
+    def verify(self) -> Dict[str, Any]:
+        organization_id = self.resolve_organization_id()
+        mapped = self.channel_platforms()
+        return {
+            "organization_id": organization_id,
+            "platforms": {
+                platform: {
+                    "channel_id": _text(channel.get("id")),
+                    "name": _text(channel.get("name")),
+                    "service": _text(channel.get("service")),
+                }
+                for platform, channel in mapped.items()
+            },
+        }
+
+    def _upload_image(self, image: bytes, *, filename: str) -> str:
+        organization_id = self.resolve_organization_id()
+        if not image:
+            raise PublisherError("Buffer image upload was empty.")
+        metadata = ", ".join(
+            f"{key} {base64.b64encode(value.encode('utf-8')).decode('ascii')}"
+            for key, value in (("filename", filename), ("organizationId", organization_id))
+        )
+        try:
+            response = requests.post(
+                BUFFER_UPLOADS_URL,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Tus-Resumable": "1.0.0",
+                    "Content-Type": "application/offset+octet-stream",
+                    "Upload-Length": str(len(image)),
+                    "Upload-Metadata": metadata,
+                },
+                data=image,
+                timeout=120,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Buffer could not receive the image upload.") from exc
+        if not response.ok:
+            raise PublisherError(f"Buffer rejected the image upload (HTTP {response.status_code}).")
+        try:
+            asset = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Buffer returned an unreadable upload response.") from exc
+        asset_id = _text(asset.get("id"))
+        if not asset_id:
+            raise PublisherError("Buffer did not return an uploaded asset id.")
+        if _text(asset.get("status")).casefold() not in {"", "ready"}:
+            raise PublisherError("Buffer is still processing an image upload; retry later.")
+        return asset_id
+
+    def create_post(
+        self,
+        platform: str,
+        text: str,
+        *,
+        images: Optional[List[bytes]] = None,
+        scheduled_for: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        platform = _text(platform).casefold()
+        if platform not in BUFFER_PLATFORM_SERVICES:
+            raise PublisherError("Buffer is configured only for TikTok and X.")
+        channel = self.channel_platforms().get(platform)
+        if not channel:
+            raise PublisherError(
+                f"Connect the Mirror Talk {platform.upper()} channel in Buffer before publishing."
+            )
+        body = _text(text)
+        if not body:
+            raise PublisherError("A Buffer caption is required.")
+        assets = []
+        for index, image in enumerate(images or []):
+            asset_id = self._upload_image(
+                bytes(image), filename=f"mirror-talk-{platform}-{index + 1}.png"
+            )
+            assets.append({"image": {"id": asset_id}})
+        if platform == "tiktok" and not assets:
+            raise PublisherError("TikTok posts through Buffer need at least one image or video.")
+        due_at = ""
+        if scheduled_for:
+            try:
+                parsed = datetime.fromisoformat(str(scheduled_for).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                if parsed > datetime.now(timezone.utc) + timedelta(minutes=2):
+                    due_at = parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            except ValueError:
+                due_at = ""
+        if not due_at:
+            due_at = (
+                datetime.now(timezone.utc) + timedelta(minutes=1)
+            ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        post_input: Dict[str, Any] = {
+            "text": body[:2200],
+            "channelId": _text(channel.get("id")),
+            "schedulingType": "automatic",
+            "mode": "customScheduled",
+            "dueAt": due_at,
+        }
+        if assets:
+            post_input["assets"] = assets
+        query = """mutation CreateBufferPost($input: CreatePostInput!) {
+          createPost(input: $input) {
+            ... on PostActionSuccess {
+              post { id text dueAt }
+            }
+            ... on MutationError { message }
+          }
+        }"""
+        data = self._graphql(query, {"input": post_input})
+        result = data.get("createPost") or {}
+        post = result.get("post") or {}
+        post_id = _text(post.get("id"))
+        if not post_id:
+            message = _text(result.get("message")) or "Buffer did not return a post id."
+            raise PublisherError(f"Buffer could not schedule the {platform} post: {message}")
+        return {
+            "provider": "buffer",
+            "provider_post_id": post_id,
+            "provider_permalink": "",
+            "provider_status": "SCHEDULED",
+            "due_at": _text(post.get("dueAt")) or due_at,
+        }
+
+
+def buffer_credentials_from_provider_app(app: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    if app:
+        organization_id = _text(app.get("client_id"))
+        api_key = _text(app.get("client_secret"))
+        if api_key:
+            return {"organization_id": organization_id, "api_key": api_key}
+    api_key = os.environ.get("BUFFER_API_KEY", "").strip()
+    organization_id = os.environ.get("BUFFER_ORGANIZATION_ID", "").strip()
+    if api_key:
+        return {"organization_id": organization_id, "api_key": api_key}
+    return None

@@ -18,11 +18,12 @@ class FakeEmailManager:
     def is_configured(self):
         return True
 
-    def send_email(self, to_email, subject, body, *, attachments=None, idempotency_key="", cc_emails=None, extra_headers=None):
+    def send_email(self, to_email, subject, body, *, attachments=None, idempotency_key="", cc_emails=None, extra_headers=None, html_body=None):
         self.sent.append({
             "to": to_email,
             "subject": subject,
             "body": body,
+            "html_body": html_body or "",
             "idempotency_key": idempotency_key,
             "extra_headers": extra_headers or {},
         })
@@ -188,4 +189,125 @@ def test_campaign_requires_approval_and_confirmation_and_skips_new_suppression(t
 
     processed = service.send_campaign(campaign_id, actor="tester", confirm=True)
     assert processed["status"] == "already_processed"
+    assert len(manager.sent) == 1
+
+
+def _seed_editorial_episode(service, temp_db, *, n, title, release_date, guest="Guest", category="Personal Development"):
+    created = service.create_episode({
+        "guest_name": guest,
+        "episode_title": title,
+        "release_status": "released",
+        "release_date": release_date,
+    })
+    episode_id = created["id"] if isinstance(created, dict) else int(created)
+    with sqlite3.connect(temp_db.db_path) as conn:
+        conn.execute(
+            """UPDATE episodes
+               SET published_title = ?, guest_name = ?, category = ?, release_status = 'released',
+                   release_date = ?, rss_artwork_url = ?, published_description = ?,
+                   public_episode_url = ?
+               WHERE id = ?""",
+            (
+                title, guest, category, release_date,
+                f"https://example.com/art-{n}.jpg",
+                f"A thoughtful conversation with {guest} about {title}. It offers grounded perspective and practical hope.",
+                f"https://example.com/episode-{n}",
+                episode_id,
+            ),
+        )
+        conn.commit()
+    return episode_id
+
+
+def test_intelligent_editorial_issue_plan_renders_rich_animated_html(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    recent_titles = [
+        "Why Men Feel Intense Pressure to Look Perfect",
+        "When Success No Longer Feels Like You",
+        "How to Raise Confident Independent Children",
+    ]
+    for index, title in enumerate(recent_titles):
+        _seed_editorial_episode(
+            service, temp_db, n=index, title=title,
+            release_date=f"2026-12-{17 - index * 3:02d}T04:00:00Z",
+            guest=f"Recent Guest {index}", category=["Health", "Personal Development", "Parenting"][index],
+        )
+    old_categories = ["Finance", "Business", "Career", "Communication", "Family"]
+    for index, category in enumerate(old_categories):
+        _seed_editorial_episode(
+            service, temp_db, n=index + 10, title=f"Evergreen Conversation Number {index + 1}",
+            release_date=f"2023-0{index + 1}-10T09:00:00Z",
+            guest=f"Evergreen Guest {index + 1}", category=category,
+        )
+    preview = service.newsletter.preview_issue("weekly", now=now)
+    assert preview["issue_type"] == "weekly"
+    assert preview["recipient_count"] == 0
+    picks = preview["picks"]
+    assert len(picks["fresh"]) == 2
+    assert len(picks["recommended"]) == 3
+    assert len(picks["loved"]) >= 1
+    assert "/static/newsletter-hero.gif" in preview["body_html"]
+    assert "/l/" in preview["body_html"] and "/newsletter" in preview["body_html"]
+    assert "{{unsubscribe_url}}" in preview["body_html"]
+    assert "{{first_name}}" in preview["body_html"]
+    assert "<script" not in preview["body_html"].lower()
+    monthly = service.newsletter.preview_issue("monthly", now=now)
+    assert monthly["issue_type"] == "monthly"
+    assert "December" in monthly["subject"]
+    assert "What we love this month" in monthly["body_html"]
+
+
+def test_weekly_autopilot_sends_once_with_rich_html_and_respects_schedule(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.web_interface import GuestWebService
+
+    manager = FakeEmailManager()
+    service = GuestWebService(temp_db.db_path)
+    service.newsletter = __import__(
+        "guest_database_manager.newsletter", fromlist=["NewsletterService"]
+    ).NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    service.newsletter.import_wordpress_csv(
+        _csv([("reader@example.com", "Reader", "Subscribed")]), actor="tester"
+    )
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)  # Tuesday
+    for index, release in enumerate(("2026-12-17T04:00:00Z", "2026-12-15T04:00:00Z", "2026-11-20T04:00:00Z")):
+        _seed_editorial_episode(
+            service, temp_db, n=index, title=f"Autopilot Episode {index + 1}",
+            release_date=release, guest=f"Autopilot Guest {index + 1}",
+            category=["Health", "Personal Development", "Finance"][index],
+        )
+
+    waiting = service.newsletter.run_automation(now=datetime(2026, 12, 22, 13, 0, tzinfo=timezone.utc))
+    assert waiting["status"] == "disabled"
+    service.newsletter.update_automation_settings({
+        "weekly_enabled": True, "monthly_enabled": False,
+        "weekly_weekday": 1, "weekly_hour_utc": 14,
+    }, actor="tester")
+    waiting = service.newsletter.run_automation(now=datetime(2026, 12, 22, 13, 59, tzinfo=timezone.utc))
+    assert waiting["status"] == "waiting"
+
+    sent = service.newsletter.run_automation(now=now)
+    assert sent["status"] == "sent"
+    assert len(manager.sent) == 1
+    message = manager.sent[0]
+    assert "newsletter-hero.gif" in message["html_body"]
+    assert "{{unsubscribe_url}}" not in message["html_body"]
+    assert "/newsletter/unsubscribe?token=" in message["html_body"]
+    assert "Autopilot Episode" in message["html_body"] or "Evergreen" in message["html_body"]
+    issues = service.newsletter.list_issues()
+    assert issues[0]["issue_type"] == "weekly"
+    assert issues[0]["status"] == "sent"
+    assert issues[0]["sent_at"]
+
+    repeated = service.newsletter.run_automation(now=now)
+    assert repeated["status"] == "already_processed"
     assert len(manager.sent) == 1

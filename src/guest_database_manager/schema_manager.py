@@ -2599,6 +2599,52 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_065_newsletter_autopilot(conn: sqlite3.Connection) -> None:
+        """Enable intelligent weekly/monthly editorial newsletter autopilot."""
+        for name, declaration in (
+            ("kind", "TEXT NOT NULL DEFAULT 'manual'"),
+            ("issue_key", "TEXT NOT NULL DEFAULT ''"),
+            ("body_html", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            SchemaManager._add_column_if_missing(conn, "newsletter_campaigns", name, declaration)
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_automation_settings (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                weekly_enabled INTEGER NOT NULL DEFAULT 0,
+                monthly_enabled INTEGER NOT NULL DEFAULT 0,
+                weekly_weekday INTEGER NOT NULL DEFAULT 1,
+                weekly_hour_utc INTEGER NOT NULL DEFAULT 14,
+                monthly_weekday INTEGER NOT NULL DEFAULT 1,
+                monthly_hour_utc INTEGER NOT NULL DEFAULT 14,
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO newsletter_automation_settings (id) VALUES (1)"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_issues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                issue_type TEXT NOT NULL CHECK(issue_type IN ('weekly', 'monthly')),
+                issue_key TEXT NOT NULL,
+                campaign_id INTEGER,
+                subject TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'created',
+                picks_json TEXT NOT NULL DEFAULT '{}',
+                generated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_at TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(issue_type, issue_key),
+                FOREIGN KEY (campaign_id) REFERENCES newsletter_campaigns(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_newsletter_issues_generated "
+            "ON newsletter_issues(generated_at DESC)"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2668,6 +2714,7 @@ class SchemaManager:
             (62, "social_copy_cache", SchemaManager._migration_062_social_copy_cache),
             (63, "growth_automation", SchemaManager._migration_063_growth_automation),
             (64, "newsletter_delivery", SchemaManager._migration_064_newsletter_delivery),
+            (65, "newsletter_autopilot", SchemaManager._migration_065_newsletter_autopilot),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

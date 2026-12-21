@@ -1022,6 +1022,7 @@ Mirror Talk Podcast"""
         idempotency_key: str = "",
         cc_emails: Optional[Sequence[str]] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
+        html_body: Optional[str] = None,
     ) -> bool:
         """Send an email through the Resend HTTPS API."""
         if not self.resend_api_key or not self.from_email:
@@ -1034,7 +1035,7 @@ Mirror Talk Podcast"""
             "to": recipients,
             "subject": subject,
             "text": body,
-            "html": self._build_html_body(body),
+            "html": html_body or self._build_html_body(body),
         }
         cc_recipients = self._resolve_cc_recipients(recipients, cc_emails)
         if cc_recipients:
@@ -1113,6 +1114,7 @@ Mirror Talk Podcast"""
         idempotency_key: str = "",
         cc_emails: Optional[Sequence[str]] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
+        html_body: Optional[str] = None,
     ) -> bool:
         """Send an email.
 
@@ -1140,6 +1142,7 @@ Mirror Talk Podcast"""
                 idempotency_key=idempotency_key,
                 cc_emails=cc_emails,
                 extra_headers=extra_headers,
+                html_body=html_body,
             )
             if not sent:
                 self._report_send_failure(self.last_error)
@@ -1167,7 +1170,7 @@ Mirror Talk Podcast"""
 
             alternatives = MIMEMultipart("alternative")
             alternatives.attach(MIMEText(body, "plain", "utf-8"))
-            alternatives.attach(MIMEText(self._build_html_body(body), "html", "utf-8"))
+            alternatives.attach(MIMEText(html_body or self._build_html_body(body), "html", "utf-8"))
             msg.attach(alternatives)
             for attachment in attachments or []:
                 part = MIMEApplication(bytes(attachment["content"]), Name=str(attachment["filename"]))

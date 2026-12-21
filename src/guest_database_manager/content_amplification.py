@@ -923,7 +923,7 @@ class ContentAmplification:
             for item in raw_platforms.split(",")
             if item.strip().lower() in {
                 "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
-                "youtube", "tiktok", "reddit", "newsletter",
+                "youtube", "tiktok", "reddit", "newsletter", "wordpress",
             }
         ]
         try:
@@ -1688,6 +1688,7 @@ class ContentAmplification:
 
         link_linkedin = short_link("linkedin")
         link_facebook = short_link("facebook")
+        link_wordpress = short_link("wordpress")
         link_threads = short_link("threads")
         link_bluesky = short_link("bluesky")
         link_x = short_link("x")
@@ -1738,6 +1739,12 @@ class ContentAmplification:
             f"{body or summary}\n\n"
             f"Listen: {short_link('guest')}"
         )
+        wordpress = (
+            f"{hook}\n\n"
+            f"{body or summary}\n\n"
+            f"{series_line + ' ' if series_line else ''}"
+            f"Listen to the full conversation with {guest or 'our guest'}: {link_wordpress}"
+        ).strip()
         guest_kit = (
             f"Guest co-promotion kit for {guest or guest_raw or 'our guest'}:\n\n"
             f"Short caption: {instagram.split('🎧')[0].strip()}\n\n"
@@ -1755,6 +1762,7 @@ class ContentAmplification:
             "bluesky": bluesky,
             "newsletter": newsletter,
             "youtube": youtube,
+            "wordpress": wordpress,
             "guest_co_promotion": guest_kit,
         }
         cleaned: Dict[str, str] = {}
@@ -1857,7 +1865,7 @@ class ContentAmplification:
                 )
                 for platform in (
                     "linkedin", "instagram", "x", "facebook", "threads", "bluesky",
-                    "newsletter", "youtube", "guest",
+                    "newsletter", "youtube", "wordpress", "guest",
                 )
             }
             click_by_platform = click_performance["by_episode"].get(episode_id, {})
@@ -1948,7 +1956,7 @@ class ContentAmplification:
             )
             for platform in (
                 "linkedin", "instagram", "facebook", "threads", "bluesky",
-                "tiktok", "newsletter", "guest", "youtube",
+                "tiktok", "newsletter", "guest", "youtube", "wordpress",
             )
         }
         drafts = self._drafts(

@@ -34,6 +34,41 @@
 
   <p id="newsletter-message" class="newsletter-message" role="status" aria-live="polite"></p>
 
+  <section class="newsletter-panel" id="newsletter-autopilot" aria-labelledby="autopilot-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Editorial autopilot</p>
+        <h2 id="autopilot-title">Intelligent weekly and monthly issues</h2>
+        <p class="tool-copy">Autopilot selects fresh episodes, measured recommendations, and editorial favourites; renders rich HTML with artwork and animated hero art; and sends only to active, non-suppressed subscribers.</p>
+      </div>
+    </div>
+    <form id="nl-autopilot-form" class="newsletter-card newsletter-autopilot-form">
+      <div class="nl-toggle-grid">
+        <label class="nl-check"><input id="nl-weekly-enabled" type="checkbox"> Weekly edit</label>
+        <label>Weekly day<select id="nl-weekly-weekday">
+          <option value="0">Monday</option><option value="1">Tuesday</option><option value="2">Wednesday</option>
+          <option value="3">Thursday</option><option value="4">Friday</option><option value="5">Saturday</option><option value="6">Sunday</option>
+        </select></label>
+        <label>Hour UTC<input id="nl-weekly-hour" type="number" min="0" max="23" value="14"></label>
+        <label class="nl-check"><input id="nl-monthly-enabled" type="checkbox"> Monthly edit</label>
+        <label>First weekday<select id="nl-monthly-weekday">
+          <option value="0">Monday</option><option value="1">Tuesday</option><option value="2">Wednesday</option>
+          <option value="3">Thursday</option><option value="4">Friday</option><option value="5">Saturday</option><option value="6">Sunday</option>
+        </select></label>
+        <label>Hour UTC<input id="nl-monthly-hour" type="number" min="0" max="23" value="14"></label>
+      </div>
+      <p id="nl-autopilot-next" class="field-hint"></p>
+      <div class="newsletter-form-actions">
+        <button class="primary-button" type="submit">Save autopilot settings</button>
+        <button id="nl-preview-weekly" class="secondary-button" type="button">Preview weekly HTML</button>
+        <button id="nl-preview-monthly" class="secondary-button" type="button">Preview monthly HTML</button>
+      </div>
+      <p class="field-hint">Enabling autopilot schedules real email sends. Monthly replaces the weekly issue on the first scheduled weekday of each month. Unsubscribes are checked again immediately before every send.</p>
+    </form>
+    <h3>Issue history</h3>
+    <div id="nl-issues" class="newsletter-list"></div>
+  </section>
+
   <section class="newsletter-panel" aria-labelledby="audience-title">
     <div class="section-heading">
       <div>
