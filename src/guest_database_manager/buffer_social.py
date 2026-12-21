@@ -189,6 +189,32 @@ class BufferPublisher:
             raise PublisherError("Buffer is still processing an image upload; retry later.")
         return asset_id
 
+    def get_post(self, post_id: str) -> Dict[str, Any]:
+        """Read a Buffer post's current publishing state."""
+        post_id = _text(post_id)
+        if not post_id:
+            raise PublisherError("A Buffer post id is required to read its status.")
+        data = self._graphql(
+            """query BufferPost($input: PostInput!) {
+                 post(input: $input) {
+                   id status dueAt sentAt
+                   error { message }
+                 }
+               }""",
+            {"input": {"id": post_id}},
+        )
+        post = data.get("post") or {}
+        if not _text(post.get("id")):
+            raise PublisherError("Buffer did not return the requested post.")
+        error = post.get("error") or {}
+        return {
+            "id": _text(post.get("id")),
+            "status": _text(post.get("status")).upper(),
+            "due_at": _text(post.get("dueAt")),
+            "sent_at": _text(post.get("sentAt")),
+            "error": _text(error.get("message")) if isinstance(error, dict) else "",
+        }
+
     def create_post(
         self,
         platform: str,

@@ -1780,6 +1780,33 @@ class GuestWebService:
                                 )
                                 if provider == "bundle.social":
                                     self.content_amplification.record_bundle_usage()
+                        if buffer_client:
+                            for row in self.content_amplification.recent_posts_for_reconciliation(limit=12):
+                                if str(row.get("provider") or "") != "buffer":
+                                    continue
+                                post_id = str(row.get("provider_post_id") or "")
+                                if not post_id:
+                                    continue
+                                try:
+                                    provider_post = buffer_client.get_post(post_id)
+                                except PublisherError:
+                                    continue
+                                status_value = str(provider_post.get("status") or "").upper()
+                                if status_value == "ERROR":
+                                    self.content_amplification.update_post_provider(
+                                        int(row["id"]), provider_status="ERROR",
+                                        error=str(provider_post.get("error") or "Buffer could not publish the post.")[:500],
+                                    )
+                                elif status_value == "SENT":
+                                    self.content_amplification.update_post_provider(
+                                        int(row["id"]), provider_status="POSTED",
+                                        provider_post_id=post_id,
+                                        provider_permalink=str(row.get("provider_permalink") or ""),
+                                    )
+                                elif status_value:
+                                    self.content_amplification.update_post_provider(
+                                        int(row["id"]), provider_status=status_value
+                                    )
                         if bundle_client:
                             for row in self.content_amplification.recent_posts_for_reconciliation(limit=5):
                                 try:
