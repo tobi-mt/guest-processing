@@ -273,6 +273,36 @@ def test_guest_research_fetch_reads_full_body_past_large_head_scripts(monkeypatc
     )
 
 
+def test_guest_research_skips_dropped_connection_and_reads_next_candidate(monkeypatch):
+    from http.client import RemoteDisconnected
+
+    calls = []
+
+    def fake_fetch(url):
+        calls.append(url)
+        if "broken" in url:
+            raise RemoteDisconnected("Remote end closed connection")
+        return {
+            "url": url,
+            "title": "Jordan Rivers",
+            "description": "Author and speaker on healing and resilience.",
+            "heading": "Jordan Rivers",
+            "text": "Jordan Rivers is an author and speaker focused on healing.",
+        }
+
+    monkeypatch.setattr(guest_research, "_fetch_page", fake_fetch)
+    research = guest_research.research_guest_from_public_web(
+        {
+            "website": "https://broken.example.com\nhttps://jordan.example.com",
+            "social_media_handles": "",
+        }
+    )
+
+    assert calls == ["https://broken.example.com", "https://jordan.example.com"]
+    assert [source["url"] for source in research["sources"]] == ["https://jordan.example.com"]
+    assert {"Healing", "Authorship", "Speaking"} <= set(research["likely_topics"])
+
+
 def test_google_search_fallback_uses_comprehensive_search_and_keeps_website(monkeypatch):
     guest = {
         "full_name": "Paige Arnof-Fenn",

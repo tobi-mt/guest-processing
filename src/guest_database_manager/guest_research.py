@@ -8,7 +8,7 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from http.client import InvalidURL
+from http.client import HTTPException, InvalidURL
 from typing import Any, Dict
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, parse_qsl, quote_plus, unquote, urlencode, urlparse, urlsplit, urlunsplit
@@ -495,7 +495,7 @@ def _google_html_search(query: str, *, limit: int = SEARCH_RESULT_LIMIT) -> list
         )
         with urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
             raw_html = response.read(400_000).decode("utf-8", errors="ignore")
-    except (HTTPError, URLError, TimeoutError, ValueError, InvalidURL):
+    except (HTTPError, URLError, TimeoutError, ValueError, InvalidURL, OSError, HTTPException):
         return []
     return [
         {"url": result_url, "title": "", "snippet": ""}
@@ -515,7 +515,7 @@ def _bing_search(query: str, *, limit: int = SEARCH_RESULT_LIMIT) -> list[Dict[s
         )
         with urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
             raw_xml = response.read(300_000).decode("utf-8", errors="ignore")
-    except (HTTPError, URLError, TimeoutError, ValueError, InvalidURL):
+    except (HTTPError, URLError, TimeoutError, ValueError, InvalidURL, OSError, HTTPException):
         return []
     results: list[Dict[str, str]] = []
     for item in re.findall(r"(?is)<item\b.*?</item>", raw_xml):
@@ -825,7 +825,7 @@ def research_guest_from_public_web(guest: Dict[str, Any]) -> Dict[str, Any]:
         for attempt in range(attempts):
             try:
                 candidate = _fetch_page(url)
-            except (HTTPError, URLError, TimeoutError, ValueError, InvalidURL) as exc:
+            except (HTTPError, URLError, TimeoutError, ValueError, InvalidURL, OSError, HTTPException) as exc:
                 errors.append(f"{url}: {exc}")
                 break
             if _is_generic_source(candidate) and attempt + 1 < attempts:
