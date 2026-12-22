@@ -1,0 +1,76 @@
+/* Shared visual polish for the public booking and guest intake pages. */
+
+.booking-shell,
+.intake-shell {
+  gap: 20px;
+}
+
+.booking-sidebar,
+.booking-panel,
+.intake-sidebar,
+.intake-panel {
+  border-color: rgba(255, 244, 232, 0.11);
+  border-radius: 24px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.2);
+}
+
+.booking-sidebar,
+.intake-sidebar {
+  background:
+    radial-gradient(circle at 88% 10%, rgba(255, 100, 34, 0.26), transparent 14rem),
+    linear-gradient(155deg, rgba(42, 31, 31, 0.96) 0%, rgba(21, 19, 22, 0.97) 58%, rgba(10, 10, 12, 0.98) 100%);
+}
+
+.booking-panel,
+.intake-panel {
+  background: linear-gradient(180deg, rgba(28, 23, 32, 0.86), rgba(18, 15, 22, 0.92));
+}
+
+.booking-panel h2,
+.intake-panel h2 {
+  letter-spacing: -0.02em;
+}
+
+.booking-panel .premium-badge,
+.intake-panel .premium-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.34rem 0.7rem;
+  border: 1px solid rgba(255, 100, 34, 0.22);
+  border-radius: 999px;
+  background: rgba(255, 100, 34, 0.09);
+  color: #ffbfa0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.booking-panel .premium-badge.warm,
+.intake-panel .premium-badge.warm {
+  border-color: rgba(248, 211, 138, 0.28);
+  background: rgba(248, 211, 138, 0.1);
+  color: #f8d38a;
+}
+
+.booking-sidebar .sidebar-panel,
+.intake-sidebar .sidebar-panel {
+  border-color: rgba(255, 244, 232, 0.12);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.booking-panel .step-badge,
+.intake-panel .step-badge,
+.booking-sidebar .step-item,
+.intake-sidebar .step-item {
+  border-radius: 999px;
+}
+
+@media (max-width: 640px) {
+  .booking-sidebar,
+  .booking-panel,
+  .intake-sidebar,
+  .intake-panel {
+    border-radius: 18px;
+  }
+}

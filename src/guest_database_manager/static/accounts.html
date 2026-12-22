@@ -7,28 +7,32 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261221.2">
   <style>
-    .accounts-page{width:min(980px,calc(100% - 2rem));margin:2rem auto 5rem}
-    .accounts-header{display:flex;justify-content:space-between;gap:1rem;align-items:center;flex-wrap:wrap}
+    .accounts-page{width:min(1040px,calc(100% - 2rem));margin:2rem auto 5rem;--accounts-line:rgba(255,244,232,.11);--accounts-line-strong:rgba(255,244,232,.2);display:grid;gap:1rem}
+    .accounts-header{display:flex;justify-content:space-between;gap:1rem;align-items:flex-start;flex-wrap:wrap;padding:1.6rem 1.8rem;border:1px solid var(--accounts-line);border-radius:24px;background:radial-gradient(105% 140% at 0% 0%,rgba(255,100,34,.16),transparent 56%),linear-gradient(135deg,rgba(32,25,33,.92),rgba(18,15,22,.94));box-shadow:0 22px 54px rgba(0,0,0,.22)}
+    .accounts-header h1{margin:.2rem 0 .45rem;font-family:var(--font-editorial);font-size:clamp(2rem,3.6vw,2.9rem);line-height:1.04;letter-spacing:-.025em;color:var(--cream)}
+    .accounts-header p{margin:0;color:var(--muted);line-height:1.55;max-width:62ch}
     .accounts-header-actions{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
-    .account-panel{background:var(--panel);border:1px solid var(--border);border-radius:1.2rem;padding:1.25rem;margin-top:1rem}
+    .accounts-page .eyebrow{color:var(--color-text-subtle);font-size:.68rem;font-weight:800;letter-spacing:.12em;text-transform:uppercase}
+    .account-panel{padding:1.35rem 1.45rem;border:1px solid var(--accounts-line);border-radius:22px;background:linear-gradient(180deg,rgba(28,23,32,.78),rgba(18,15,22,.86));box-shadow:0 16px 42px rgba(0,0,0,.16)}
+    .account-panel h2{margin:0 0 .9rem;font-family:var(--font-editorial);font-size:clamp(1.3rem,2vw,1.65rem);letter-spacing:-.015em}
     .account-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}
-    .account-form label{display:grid;gap:.35rem;font-weight:700}
-    .account-form input,.account-form select{width:100%;min-height:44px;border:1px solid var(--border);border-radius:.7rem;padding:.65rem;font:inherit;background:var(--color-surface);color:var(--color-text)}
-    .account-form>p{grid-column:1/-1;margin:0;color:var(--muted);line-height:1.5}
-    .account-form button,.account-actions button{min-height:44px;border:0;border-radius:999px;padding:.65rem 1rem;background:var(--accent);color:var(--color-brand-ink);font-weight:750;cursor:pointer}
+    .account-form label{display:grid;gap:.35rem;color:var(--color-text-subtle);font-size:.7rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase}
+    .account-form input,.account-form select{width:100%;min-height:42px;border:1px solid var(--accounts-line);border-radius:10px;padding:.6rem .7rem;font:inherit;font-size:.86rem;background:rgba(10,8,13,.48);color:var(--color-text);letter-spacing:normal;text-transform:none}
+    .account-form>p{grid-column:1/-1;margin:0;color:var(--muted);font-size:.82rem;line-height:1.55}
+    .account-form button,.account-actions button{min-height:40px;border:0;border-radius:999px;padding:.55rem 1rem;background:var(--color-brand);color:var(--color-brand-ink);font-weight:750;cursor:pointer}
     .account-form button{grid-column:1/-1}
-    .account-list{display:grid;gap:.7rem}
-    .account-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(280px,360px);gap:1rem;align-items:start;border:1px solid var(--border);border-radius:.9rem;padding:1rem}
-    .account-row p{margin:.2rem 0;color:var(--muted)}
+    .account-list{display:grid;gap:.65rem}
+    .account-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(280px,360px);gap:1rem;align-items:start;border:1px solid var(--accounts-line);border-radius:14px;padding:1rem;background:rgba(255,255,255,.026)}
+    .account-row p{margin:.2rem 0;color:var(--muted);font-size:.82rem}
     .account-actions{display:grid;grid-template-columns:1fr 1fr;gap:.5rem;width:100%;align-items:center}
-    .account-actions select{grid-column:1/-1;width:100%;min-height:44px;background:var(--color-surface);color:var(--color-text);border:1px solid var(--border);border-radius:.7rem;padding:.5rem .65rem;font:inherit}
+    .account-actions select{grid-column:1/-1;width:100%;min-height:40px;background:rgba(10,8,13,.48);color:var(--color-text);border:1px solid var(--accounts-line);border-radius:10px;padding:.5rem .65rem;font:inherit}
     .account-actions button{width:100%}
-    .account-actions .secondary{background:var(--color-surface-interactive);color:var(--text)}
+    .account-actions .secondary{background:rgba(255,255,255,.07);color:var(--text)}
     .account-actions button:last-child{grid-column:1/-1}
     .message{min-height:1.4rem}
     .error{color:var(--danger)}
-    .recovery-output{display:inline-block;margin-top:.35rem;overflow-wrap:anywhere;background:var(--panel-strong);padding:.7rem;border-radius:.6rem}
-    @media(max-width:680px){.account-form,.account-row{grid-template-columns:1fr}.accounts-header{align-items:flex-start;flex-direction:column}}
+    .recovery-output{display:inline-block;margin-top:.35rem;overflow-wrap:anywhere;background:rgba(255,255,255,.06);padding:.7rem;border-radius:10px}
+    @media(max-width:680px){.accounts-header,.account-form,.account-row{grid-template-columns:1fr}.accounts-header{align-items:flex-start;flex-direction:column}.account-panel{padding:1.05rem}}
   </style>
 </head>
 <body><main class="accounts-page">
