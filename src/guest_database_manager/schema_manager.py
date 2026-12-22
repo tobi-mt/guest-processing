@@ -2751,6 +2751,29 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_072_resend_broadcasts(conn: sqlite3.Connection) -> None:
+        """Store Resend Broadcasts campaign metadata and dedupe provider events."""
+        for name, declaration in (
+            ("send_provider", "TEXT NOT NULL DEFAULT ''"),
+            ("broadcast_id", "TEXT NOT NULL DEFAULT ''"),
+            ("audience_sync_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            SchemaManager._add_column_if_missing(conn, "newsletter_campaigns", name, declaration)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_broadcast "
+            "ON newsletter_campaigns(broadcast_id) WHERE broadcast_id != ''"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_webhook_events (
+                provider TEXT NOT NULL,
+                provider_event_id TEXT NOT NULL,
+                event_type TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (provider, provider_event_id)
+            )"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2827,6 +2850,7 @@ class SchemaManager:
             (69, "delivery_retries", SchemaManager._migration_069_delivery_retries),
             (70, "slot_learning_once", SchemaManager._migration_070_slot_learning_once),
             (71, "episode_page_context", SchemaManager._migration_071_episode_page_context),
+            (72, "resend_broadcasts", SchemaManager._migration_072_resend_broadcasts),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

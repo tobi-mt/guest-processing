@@ -216,10 +216,14 @@ function renderAnalytics(analytics) {
     `Landing → listen click ${formatPct(rates.landing_to_listen_click)}`,
     `Landing → follow click ${formatPct(rates.landing_to_follow_click)}`,
   ].join(' · ');
-  const webhookStatus = (analytics.tracking || {}).resend_webhook_configured
-    ? 'Resend bounce/complaint webhook: configured.'
-    : 'Resend bounce/complaint webhook: not configured yet.';
-  $('nl-analytics-note').textContent = `${analytics.notes || ''} ${webhookStatus} Updated ${shortDate(analytics.generated_at)}.`.trim();
+  const tracking = analytics.tracking || {};
+  const webhookStatus = tracking.resend_webhook_configured
+    ? 'Resend webhook: configured.'
+    : 'Resend webhook: not configured yet.';
+  const sendStatus = tracking.resend_broadcasts_configured
+    ? `Newsletter send mode: ${tracking.newsletter_send_mode || 'auto'} (Resend Broadcasts configured; requires a key with Contacts/Segments/Broadcasts access).`
+    : 'Resend Broadcasts: not configured; transactional email is the active fallback.';
+  $('nl-analytics-note').textContent = `${analytics.notes || ''} ${webhookStatus} ${sendStatus} Updated ${shortDate(analytics.generated_at)}.`.trim();
 }
 
 function renderDashboard(data) {
@@ -531,6 +535,20 @@ const testEmailInput = $('nl-test-email');
 if (testEmailInput) {
   try { testEmailInput.value = window.localStorage.getItem('mtNewsletterTestEmail') || ''; } catch (_) { /* ignore */ }
 }
+$('nl-sync-broadcasts').addEventListener('click', async () => {
+  if (!window.confirm('Sync active subscribers to the Resend Broadcasts audience? Suppressed and unsubscribed contacts will be removed from the sending segment.')) return;
+  const button = $('nl-sync-broadcasts');
+  button.disabled = true;
+  try {
+    setMessage('Syncing Resend Broadcasts audience…');
+    const data = await api('/api/newsletter/broadcasts/sync', { method: 'POST', body: {} });
+    const r = data.result || {};
+    setMessage(`Broadcasts audience synced: ${r.desired_subscribers ?? 0} active subscribers, ${r.created ?? 0} created, ${r.updated ?? 0} updated, ${r.added_to_segment ?? 0} added to segment, ${r.removed_from_segment ?? 0} removed, ${(r.remote_unsubscribed || []).length} remote unsubscribes suppressed.`);
+    await refresh();
+  } catch (error) { setMessage(error.message, true); }
+  finally { button.disabled = false; }
+});
+
 $('nl-send-test').addEventListener('click', async () => {
   const toEmail = $('nl-test-email').value.trim();
   if (!toEmail) {

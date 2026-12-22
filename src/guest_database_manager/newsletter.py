@@ -6,6 +6,7 @@ import csv
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -30,6 +31,14 @@ from guest_database_manager.newsletter_editorial import (
     render_issue_html,
     render_issue_text,
 )
+from guest_database_manager.resend_broadcasts import (
+    DEFAULT_SEGMENT_NAME as DEFAULT_BROADCAST_SEGMENT_NAME,
+    ResendBroadcastsClient,
+    ResendBroadcastsError,
+    ResendBroadcastsPermissionError,
+)
+
+logger = logging.getLogger(__name__)
 
 MAX_IMPORT_ROWS = 50_000
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
@@ -39,6 +48,10 @@ DEFAULT_PUBLIC_URL = "https://guest-processing-production.up.railway.app"
 SEND_DELAY_ENV = "MIRROR_TALK_NEWSLETTER_SEND_DELAY_SECONDS"
 TRACKING_SECRET_ENV = "MIRROR_TALK_NEWSLETTER_TRACKING_SECRET"
 RESEND_WEBHOOK_SECRET_ENV = "MIRROR_TALK_RESEND_WEBHOOK_SECRET"
+SEND_MODE_ENV = "MIRROR_TALK_NEWSLETTER_SEND_MODE"
+BROADCAST_API_KEY_ENV = "MIRROR_TALK_RESEND_BROADCASTS_API_KEY"
+BROADCAST_SEGMENT_ID_ENV = "MIRROR_TALK_RESEND_SEGMENT_ID"
+BROADCAST_SEGMENT_NAME_ENV = "MIRROR_TALK_RESEND_SEGMENT_NAME"
 _LINK_HREF_RE = re.compile(r'(<a\b[^>]*?\bhref\s*=\s*)(["\'])(.*?)\2', re.IGNORECASE | re.DOTALL)
 _URL_RE = re.compile(r'https?://[^\s<>"\']+')
 
@@ -77,10 +90,12 @@ class NewsletterService:
         email_manager_factory: Optional[Callable[[], Any]] = None,
         public_url: Optional[Callable[[], str]] = None,
         send_delay_seconds: Optional[float] = None,
+        broadcast_client_factory: Optional[Callable[[], Any]] = None,
     ):
         self.db_path = str(db_path)
         self._email_manager_factory = email_manager_factory
         self._public_url = public_url
+        self._broadcast_client_factory = broadcast_client_factory
         if send_delay_seconds is None:
             try:
                 send_delay_seconds = float(os.environ.get(SEND_DELAY_ENV, "0.55") or 0.55)
@@ -661,7 +676,8 @@ class NewsletterService:
             rows = conn.execute(
                 """SELECT id, name, subject, preview_text, status, created_by, created_at,
                           updated_at, approved_by, approved_at, total_recipients,
-                          sent_count, failed_count, skipped_count, last_error
+                          sent_count, failed_count, skipped_count, last_error,
+                          send_provider, broadcast_id
                    FROM newsletter_campaigns ORDER BY id DESC LIMIT ?""",
                 (safe_limit,),
             ).fetchall()
@@ -785,7 +801,8 @@ class NewsletterService:
             recent_campaigns = []
             for row in conn.execute(
                 """SELECT id, name, subject, status, kind, issue_key, total_recipients,
-                          sent_count, failed_count, skipped_count, created_at, updated_at
+                          sent_count, failed_count, skipped_count, created_at, updated_at,
+                          send_provider, broadcast_id
                    FROM newsletter_campaigns ORDER BY id DESC LIMIT 10"""
             ).fetchall():
                 item = dict(row)
@@ -868,6 +885,8 @@ class NewsletterService:
             "funnel": funnel,
             "tracking": {
                 "resend_webhook_configured": self.resend_webhook_configured(),
+                "resend_broadcasts_configured": self.broadcasts_configured(),
+                "newsletter_send_mode": self._send_mode(),
             },
             "notes": (
                 "Audience and delivery metrics are aggregate only; no subscriber email addresses are "
@@ -1385,6 +1404,305 @@ class NewsletterService:
             .replace("{{unsubscribe_url}}", unsubscribe_url)
         )
 
+    # --------------------------------------------------------- Resend Broadcasts
+    @staticmethod
+    def _send_mode() -> str:
+        mode = str(os.environ.get(SEND_MODE_ENV, "auto") or "auto").strip().lower()
+        return mode if mode in {"auto", "broadcasts", "transactional"} else "auto"
+
+    def _broadcast_client(self, manager: Any = None) -> Any:
+        if self._broadcast_client_factory is not None:
+            try:
+                return self._broadcast_client_factory()
+            except ResendBroadcastsError:
+                return None
+        if self._send_mode() == "transactional":
+            return None
+        manager = manager or self._email_manager()
+        api_key = (
+            os.environ.get(BROADCAST_API_KEY_ENV, "").strip()
+            or str(getattr(manager, "resend_api_key", "") or "").strip()
+            or os.environ.get("MIRROR_TALK_RESEND_API_KEY", "").strip()
+        )
+        from_email = (
+            str(getattr(manager, "from_email", "") or "").strip()
+            or os.environ.get("MIRROR_TALK_FROM_EMAIL", "").strip()
+        )
+        if not api_key or not from_email:
+            return None
+        from_name = (
+            str(getattr(manager, "from_name", "") or "").strip()
+            or os.environ.get("MIRROR_TALK_FROM_NAME", "").strip()
+            or "Mirror Talk Podcast"
+        )
+        try:
+            return ResendBroadcastsClient(
+                api_key,
+                from_email,
+                from_name=from_name,
+                segment_id=os.environ.get(BROADCAST_SEGMENT_ID_ENV, "").strip(),
+                segment_name=(os.environ.get(BROADCAST_SEGMENT_NAME_ENV, "").strip()
+                              or DEFAULT_BROADCAST_SEGMENT_NAME),
+            )
+        except ResendBroadcastsError:
+            return None
+
+    def broadcasts_configured(self) -> bool:
+        if self._broadcast_client_factory is not None:
+            return True
+        return self._send_mode() != "transactional" and bool(
+            os.environ.get(BROADCAST_API_KEY_ENV, "").strip()
+            or os.environ.get("MIRROR_TALK_RESEND_API_KEY", "").strip()
+        )
+
+    def _broadcast_templates(self, campaign: Dict[str, Any], manager: Any) -> tuple[str, str]:
+        first_name_var = "{{{contact.first_name|there}}}"
+        unsubscribe_var = "{{{RESEND_UNSUBSCRIBE_URL}}}"
+
+        def convert(value: Any) -> str:
+            return (
+                str(value or "")
+                .replace("{{name}}", first_name_var)
+                .replace("{{first_name}}", first_name_var)
+                .replace("{{unsubscribe_url}}", unsubscribe_var)
+            )
+
+        plain_body = convert(campaign.get("body_text") or "")
+        if unsubscribe_var not in plain_body:
+            plain_body = (
+                plain_body.rstrip() + "\n\n---\n"
+                "You are receiving this because you subscribed to Mirror Talk updates, opted in for newsletter updates, "
+                "or shared your email with Mirror Talk through our guest or listener forms. You can unsubscribe at any time.\n"
+                f"Unsubscribe: {unsubscribe_var}"
+            )
+        raw_html = convert(campaign.get("body_html") or "")
+        if not raw_html.strip():
+            raw_html = self._manual_html(plain_body, manager)
+            raw_html = raw_html.replace(
+                f"Unsubscribe: {unsubscribe_var}",
+                f'<a href="{unsubscribe_var}" style="color:#b45309;">Unsubscribe</a>',
+            )
+        if f'href="{unsubscribe_var}"' not in raw_html and f"href='{unsubscribe_var}'" not in raw_html:
+            footer = (
+                '<p style="margin:16px 0 0;font-size:12px;line-height:1.6;color:#7a665c;">'
+                'You are receiving this Mirror Talk newsletter because you subscribed or shared your email with us. '
+                f'<a href="{unsubscribe_var}" style="color:#b45309;">Unsubscribe</a></p>'
+            )
+            lower = raw_html.lower()
+            insert_at = lower.rfind("</body>")
+            raw_html = (
+                raw_html[:insert_at] + footer + raw_html[insert_at:]
+                if insert_at >= 0 else raw_html + footer
+            )
+        return raw_html, plain_body
+
+    def _sync_broadcast_audience(self, client: Any, *, actor: str) -> Dict[str, Any]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            subscribers = [dict(row) for row in conn.execute(
+                """SELECT s.id, s.email, s.name
+                   FROM newsletter_subscribers s
+                   WHERE s.status = 'subscribed'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM newsletter_suppressions x
+                         WHERE x.normalized_email = s.normalized_email
+                     )
+                   ORDER BY s.id"""
+            ).fetchall()]
+            suppressed = [
+                str(row[0]) for row in conn.execute(
+                    """SELECT normalized_email FROM newsletter_suppressions
+                       UNION
+                       SELECT normalized_email FROM newsletter_subscribers WHERE status != 'subscribed'"""
+                ).fetchall()
+            ]
+        sync = client.sync_audience(subscribers, suppressed_emails=suppressed)
+        for email in sync.get("remote_unsubscribed") or []:
+            try:
+                self.suppress_email(
+                    str(email), reason="resend_unsubscribed", actor=actor,
+                    source="resend-broadcast",
+                )
+            except NewsletterError:
+                continue
+        with connect_database(self.db_path) as conn:
+            self._audit(
+                conn, entity_type="newsletter_audience", entity_id=0,
+                event_type="resend_broadcasts_synced", actor=actor,
+                after={
+                    "segment_id": sync.get("segment_id", ""),
+                    "desired_subscribers": sync.get("desired_subscribers", 0),
+                    "created": sync.get("created", 0),
+                    "updated": sync.get("updated", 0),
+                    "added_to_segment": sync.get("added_to_segment", 0),
+                    "removed_from_segment": sync.get("removed_from_segment", 0),
+                    "remote_unsubscribed": len(sync.get("remote_unsubscribed") or []),
+                },
+            )
+            conn.commit()
+        return sync
+
+    def sync_resend_audience(self, *, actor: str = "operator") -> Dict[str, Any]:
+        """Sync active subscribers to the Resend Broadcasts segment."""
+        manager = self._email_manager()
+        client = self._broadcast_client(manager)
+        if client is None:
+            raise NewsletterError(
+                "Resend Broadcasts is not configured. Set a Resend API key with Contacts/Segments/Broadcasts access."
+            )
+        self.sync_guest_profiles(actor=actor, confirm=True)
+        try:
+            result = self._sync_broadcast_audience(client, actor=actor)
+        except ResendBroadcastsError as exc:
+            raise NewsletterError(str(exc)) from exc
+        return {"status": "ok", **result}
+
+    def _finalize_broadcast_campaign(
+        self, campaign_id: int, *, broadcast_id: str, actor: str,
+    ) -> Dict[str, Any]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            conn.execute(
+                """UPDATE newsletter_campaign_recipients
+                   SET status = 'sent', provider_message_id = ?, error = '',
+                       sent_at = COALESCE(sent_at, CURRENT_TIMESTAMP),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE campaign_id = ? AND status = 'pending'""",
+                (f"broadcast:{broadcast_id}"[:200], int(campaign_id)),
+            )
+            counts = self._campaign_counts(conn, int(campaign_id))
+            final_status = "sent" if counts["failed"] == 0 else "completed_with_failures"
+            conn.execute(
+                """UPDATE newsletter_campaigns
+                   SET status = ?, broadcast_id = ?, send_provider = 'resend_broadcast',
+                       total_recipients = ?, sent_count = ?, failed_count = ?,
+                       skipped_count = ?, last_error = '', updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (
+                    final_status, broadcast_id[:200], counts["total"], counts["sent"],
+                    counts["failed"], counts["skipped_suppressed"], int(campaign_id),
+                ),
+            )
+            self._audit(
+                conn, entity_type="newsletter_campaign", entity_id=int(campaign_id),
+                event_type="send_completed" if final_status == "sent" else "send_completed_with_failures",
+                actor=actor, after={
+                    **counts, "provider": "resend_broadcast", "broadcast_id": broadcast_id,
+                },
+            )
+            conn.commit()
+            campaign = self._campaign_row(conn, int(campaign_id))
+        return {
+            "status": final_status,
+            "campaign": campaign,
+            "provider": "resend_broadcast",
+            "broadcast_id": broadcast_id,
+            "batch": {
+                "attempted": counts["total"], "sent": counts["sent"],
+                "failed": counts["failed"], "skipped_suppressed": counts["skipped_suppressed"],
+            },
+            "counts": counts,
+            "summary": self.summary(),
+        }
+
+    def _send_campaign_via_broadcast(
+        self, campaign_id: int, *, campaign: Dict[str, Any], actor: str,
+        manager: Any, client: Any,
+    ) -> Dict[str, Any]:
+        broadcast_id = plain_line(campaign.get("broadcast_id"))
+        if broadcast_id:
+            try:
+                info = client.get_broadcast(broadcast_id)
+            except ResendBroadcastsError as exc:
+                raise NewsletterError(
+                    f"Resend Broadcasts could not read broadcast {broadcast_id}: {exc}"
+                ) from exc
+            status = plain_line(info.get("status")).lower()
+            if status != "draft":
+                return self._finalize_broadcast_campaign(
+                    campaign_id, broadcast_id=broadcast_id, actor=actor,
+                )
+            try:
+                client.send_broadcast(broadcast_id)
+            except ResendBroadcastsError as exc:
+                raise NewsletterError(
+                    f"Resend Broadcasts could not send draft {broadcast_id}: {exc}"
+                ) from exc
+            return self._finalize_broadcast_campaign(
+                campaign_id, broadcast_id=broadcast_id, actor=actor,
+            )
+
+        self.sync_guest_profiles(actor=actor, confirm=True)
+        sync = self._sync_broadcast_audience(client, actor=actor)
+        segment_id = plain_line(sync.get("segment_id"))
+        if not segment_id:
+            raise NewsletterError("Resend Broadcasts did not return a newsletter segment.")
+        html_body, text_body = self._broadcast_templates(campaign, manager)
+        with connect_database(self.db_path) as conn:
+            self._materialize_recipients(conn, int(campaign_id))
+            counts = self._campaign_counts(conn, int(campaign_id))
+            if counts["total"] <= 0:
+                raise NewsletterError("There are no eligible subscribers for this campaign.")
+            conn.execute(
+                """UPDATE newsletter_campaigns
+                   SET status = 'sending', total_recipients = ?, send_provider = 'resend_broadcast',
+                       audience_sync_json = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (
+                    counts["total"],
+                    json.dumps({
+                        "segment_id": segment_id,
+                        "desired_subscribers": sync.get("desired_subscribers", 0),
+                        "created": sync.get("created", 0),
+                        "updated": sync.get("updated", 0),
+                        "removed_from_segment": sync.get("removed_from_segment", 0),
+                        "remote_unsubscribed": len(sync.get("remote_unsubscribed") or []),
+                    }, ensure_ascii=False),
+                    int(campaign_id),
+                ),
+            )
+            conn.commit()
+        broadcast_name = (
+            f"Mirror Talk Newsletter · {campaign.get('name') or campaign.get('subject') or f'campaign {campaign_id}'}"
+            f" · campaign {campaign_id}"
+        )
+        try:
+            created = client.create_broadcast(
+                segment_id=segment_id, subject=str(campaign["subject"]),
+                html=html_body, text=text_body, name=broadcast_name,
+            )
+        except ResendBroadcastsPermissionError:
+            raise
+        except ResendBroadcastsError as exc:
+            raise NewsletterError(f"Resend Broadcasts could not create the draft: {exc}") from exc
+        broadcast_id = plain_line(created.get("id"))
+        if not broadcast_id:
+            raise NewsletterError("Resend did not return a broadcast ID.")
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                "UPDATE newsletter_campaigns SET broadcast_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (broadcast_id[:200], int(campaign_id)),
+            )
+            self._audit(
+                conn, entity_type="newsletter_campaign", entity_id=int(campaign_id),
+                event_type="broadcast_created", actor=actor,
+                after={
+                    "broadcast_id": broadcast_id,
+                    "segment_id": segment_id,
+                    "recipient_count": counts["total"],
+                },
+            )
+            conn.commit()
+        try:
+            client.send_broadcast(broadcast_id)
+        except ResendBroadcastsError as exc:
+            raise NewsletterError(
+                f"Resend Broadcasts could not send draft {broadcast_id}: {exc}"
+            ) from exc
+        return self._finalize_broadcast_campaign(
+            campaign_id, broadcast_id=broadcast_id, actor=actor,
+        )
+
     @staticmethod
     def _tracking_secret() -> str:
         for name in (
@@ -1551,9 +1869,81 @@ class NewsletterService:
             "recipient_id": int(recipient_id),
         }
 
+    def record_webhook_event_once(self, provider_event_id: str, event_type: str) -> bool:
+        """Return True the first time a provider webhook event is processed."""
+        event_id = str(provider_event_id or "").strip()
+        if not event_id:
+            return False
+        with connect_database(self.db_path) as conn:
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO newsletter_webhook_events
+                   (provider, provider_event_id, event_type)
+                   VALUES ('resend', ?, ?)""",
+                (event_id[:200], str(event_type or "")[:80]),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def record_provider_engagement(
+        self, *, kind: str, broadcast_id: str, email: str, link: str = "",
+        provider_event_id: str = "", event_at: str = "",
+    ) -> Dict[str, Any]:
+        """Record an opened/clicked event from Resend for a Broadcast campaign."""
+        if kind not in {"open", "click"}:
+            return {"recorded": False, "duplicate": False, "matched": False}
+        broadcast = str(broadcast_id or "").strip()
+        normalized = normalize_email(email)
+        if not broadcast or not normalized:
+            return {"recorded": False, "duplicate": False, "matched": False}
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            campaign = conn.execute(
+                "SELECT id FROM newsletter_campaigns WHERE broadcast_id = ? LIMIT 1",
+                (broadcast[:200],),
+            ).fetchone()
+            if not campaign:
+                return {"recorded": False, "duplicate": False, "matched": False}
+            campaign_id = int(campaign["id"])
+            recipient = conn.execute(
+                """SELECT id, subscriber_id FROM newsletter_campaign_recipients
+                   WHERE campaign_id = ? AND normalized_email = ? LIMIT 1""",
+                (campaign_id, normalized),
+            ).fetchone()
+            subscriber = conn.execute(
+                "SELECT id FROM newsletter_subscribers WHERE normalized_email = ?",
+                (normalized,),
+            ).fetchone()
+            subscriber_id = (
+                int(recipient["subscriber_id"]) if recipient
+                else (int(subscriber["id"]) if subscriber else None)
+            )
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO newsletter_email_events
+                   (campaign_id, recipient_id, subscriber_id, event_type, target_url,
+                    provider_event_id, metadata_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    campaign_id,
+                    int(recipient["id"]) if recipient else None,
+                    subscriber_id,
+                    kind,
+                    str(link or "")[:2000] if kind == "click" else "",
+                    str(provider_event_id or "")[:200],
+                    json.dumps({"event_at": str(event_at or "")[:80]}, ensure_ascii=False),
+                ),
+            )
+            conn.commit()
+        return {
+            "recorded": cursor.rowcount > 0,
+            "duplicate": cursor.rowcount == 0,
+            "matched": True,
+            "campaign_id": campaign_id,
+        }
+
     def record_delivery_event(
         self, *, event_type: str, email: str, provider_message_id: str = "",
         provider_event_id: str = "", detail: str = "", event_at: str = "",
+        broadcast_id: str = "",
     ) -> Dict[str, Any]:
         """Attach a verified Resend bounce/complaint to a newsletter campaign when present."""
         kind = {"email.bounced": "bounce", "email.complained": "complaint"}.get(event_type)
@@ -1574,6 +1964,19 @@ class NewsletterService:
                        ORDER BY id DESC LIMIT 1""",
                     (provider_message_id[:200],),
                 ).fetchone()
+            if not recipient and str(broadcast_id or "").strip():
+                campaign = conn.execute(
+                    "SELECT id FROM newsletter_campaigns WHERE broadcast_id = ? LIMIT 1",
+                    (str(broadcast_id).strip()[:200],),
+                ).fetchone()
+                if campaign:
+                    recipient = conn.execute(
+                        """SELECT id, campaign_id, subscriber_id
+                           FROM newsletter_campaign_recipients
+                           WHERE campaign_id = ? AND normalized_email = ?
+                           ORDER BY id DESC LIMIT 1""",
+                        (int(campaign["id"]), normalized),
+                    ).fetchone()
             if not recipient:
                 recipient = conn.execute(
                     """SELECT id, campaign_id, subscriber_id
@@ -1746,6 +2149,34 @@ class NewsletterService:
                     "counts": counts,
                     "summary": self.summary(),
                 }
+        broadcast_client = self._broadcast_client(manager)
+        if str(campaign.get("broadcast_id") or "").strip() and broadcast_client is None:
+            raise NewsletterError(
+                "This campaign uses Resend Broadcasts. Configure the Broadcasts API key before retrying."
+            )
+        if broadcast_client is not None:
+            try:
+                return self._send_campaign_via_broadcast(
+                    int(campaign_id), campaign=campaign, actor=actor,
+                    manager=manager, client=broadcast_client,
+                )
+            except ResendBroadcastsPermissionError as exc:
+                if (
+                    self._send_mode() == "broadcasts"
+                    or str(campaign.get("broadcast_id") or "").strip()
+                    or str(campaign.get("send_provider") or "") == "resend_broadcast"
+                ):
+                    raise NewsletterError(
+                        "Resend Broadcasts is unavailable: the API key needs Contacts, Segments, and Broadcasts "
+                        "access. Create a full-access Resend API key or a key with those permissions and set "
+                        f"{BROADCAST_API_KEY_ENV}."
+                    ) from exc
+                logger.warning(
+                    "Resend Broadcasts unavailable; falling back to transactional newsletter sending: %s",
+                    exc,
+                )
+        with connect_database(self.db_path) as conn:
+            campaign = self._campaign_row(conn, campaign_id) or campaign
             self._materialize_recipients(conn, int(campaign_id))
             counts = self._campaign_counts(conn, int(campaign_id))
             if counts["total"] <= 0:
