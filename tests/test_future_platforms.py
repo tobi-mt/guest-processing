@@ -270,6 +270,15 @@ def test_flipboard_cookie_publish():
     assert call.kwargs["headers"]["Cookie"] == "sid=flip-cookie; userid=4188445866"
 
 
+def test_future_platforms_are_allowed_for_autopublish(monkeypatch):
+    from guest_database_manager.content_amplification import ContentAmplification
+
+    future = ("mastodon", "reddit", "telegram", "discord", "medium", "substack", "flipboard")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", ",".join(future))
+    settings = ContentAmplification.autopublish_settings()
+    assert set(future) <= set(settings["allowed_platforms"])
+
+
 def test_new_platform_credentials_are_saved_encrypted(temp_db):
     from guest_database_manager.first_party_publisher import SocialAccountStore
 

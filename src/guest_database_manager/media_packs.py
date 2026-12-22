@@ -138,7 +138,6 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         cta_label="Boost & listen",
         cta_alt="Boost this post and listen to the full Mirror Talk conversation.",
         visual_note="16:9 four-image pack for 500-character posts and four attachments.",
-        status="pack_ready",
     ),
     "reddit": _pack(
         "Reddit", format="single_image", size=(1200, 630), slide_count=1,
@@ -146,7 +145,6 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         cta_label="Discuss & listen",
         cta_alt="Open the discussion and listen to the full Mirror Talk conversation.",
         visual_note="Single 1.91:1 discussion card; no hashtags, clear subreddit-safe link.",
-        status="pack_ready",
     ),
     "medium": _pack(
         "Medium", format="editorial_hero", size=(1200, 900), slide_count=1,
@@ -154,7 +152,6 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         cta_label="Read & listen",
         cta_alt="Read the full editorial reflection and listen to the episode.",
         visual_note="4:3 essay hero with a long-form article draft and inline listen link.",
-        status="pack_ready",
     ),
     "substack": _pack(
         "Substack", format="editorial_hero", size=(1200, 630), slide_count=1,
@@ -162,7 +159,6 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         cta_label="Read & subscribe",
         cta_alt="Read the companion reflection and subscribe for future issues.",
         visual_note="Wide editorial companion cover and long-form note draft.",
-        status="pack_ready",
     ),
     "flipboard": _pack(
         "Flipboard", format="single_image", size=(1080, 1080), slide_count=1,
@@ -170,7 +166,6 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         cta_label="Flip & read",
         cta_alt="Flip this story into your magazine and listen to the conversation.",
         visual_note="1:1 magazine card with a short curation caption.",
-        status="pack_ready",
     ),
     "telegram": _pack(
         "Telegram", format="carousel", size=(1280, 720), slide_count=4,
@@ -178,7 +173,6 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         cta_label="Join & listen",
         cta_alt="Join the channel and listen to the full conversation.",
         visual_note="16:9 four-image album with a compact channel caption.",
-        status="pack_ready",
     ),
     "discord": _pack(
         "Discord", format="single_image", size=(1200, 630), slide_count=1,
@@ -186,7 +180,6 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         cta_label="Join & listen",
         cta_alt="Join the community and listen to the full conversation.",
         visual_note="16:9 announcement card with a community-friendly link caption.",
-        status="pack_ready",
     ),
     "guest_co_promotion": _pack(
         "Guest co-promotion kit", format="share_kit", size=(1080, 1350), slide_count=5,
