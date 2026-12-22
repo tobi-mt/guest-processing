@@ -154,7 +154,14 @@ class SocialStudio:
                           c.review_status, c.match_confidence, c.created_at,
                           e.published_title, e.episode_title, e.release_date,
                           (SELECT COUNT(*) FROM social_clip_posts p
-                           WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending','posted')) AS scheduled_count,
+                           WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending')) AS scheduled_count,
+                          (SELECT COUNT(*) FROM social_clip_posts p
+                           WHERE p.clip_id = c.id AND p.status = 'scheduled'
+                             AND p.last_error LIKE 'Holding %') AS held_count,
+                          (SELECT COUNT(*) FROM social_clip_posts p
+                           WHERE p.clip_id = c.id AND p.status = 'posted') AS posted_count,
+                          (SELECT COUNT(*) FROM social_clip_posts p
+                           WHERE p.clip_id = c.id AND p.status = 'failed') AS failed_count,
                           (SELECT MIN(p.scheduled_for) FROM social_clip_posts p
                            WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending')
                              AND p.last_error NOT LIKE 'Holding %') AS next_post_at

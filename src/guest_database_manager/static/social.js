@@ -84,6 +84,7 @@
       label: 'LinkedIn',
       mark: 'LI',
       oauth: 'linkedin',
+      hint: 'Company Page only. Requires approved Community Management API access.',
     },
     pinterest: {
       label: 'Pinterest',
@@ -161,6 +162,64 @@
   const platformMarks = { instagram: 'IG', tiktok: 'TT', youtube: 'YT', facebook: 'FB', threads: 'TH', linkedin: 'LI', bluesky: 'BS', x: 'X', pinterest: 'PIN', tumblr: 'TB', mastodon: 'MA', reddit: 'RD', telegram: 'TG', discord: 'DC', medium: 'MD', substack: 'SU', flipboard: 'FL', wordpress: 'WP' };
   let accountState = { accounts: [], supported: [], connected: new Set() };
   let heldCount = 0;
+  let queueFilter = 'upcoming';
+  let queueLimit = 24;
+
+  function isHeldPost(post) {
+    return Boolean(post) && post.status === 'scheduled' && String(post.last_error || '').startsWith('Holding ');
+  }
+
+  function platformLabel(platform) {
+    return labels[platform] || platform || 'Unknown platform';
+  }
+
+  function platformMark(platform) {
+    return platformMarks[platform] || String(platform || 'MT').slice(0, 2).toUpperCase();
+  }
+
+  function platformMarkHtml(platform, extraClass = '') {
+    const key = String(platform || '').toLowerCase();
+    return `<span class="platform-mark ${extraClass}" data-platform="${escape(key)}" aria-hidden="true">${escape(platformMark(key))}</span>`;
+  }
+
+  function platformName(platform) {
+    const key = String(platform || '').toLowerCase();
+    return CONNECT_PLATFORMS[key]?.label || platformLabel(key);
+  }
+
+  function localDateKey(value) {
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  }
+
+  function sameLocalDay(a, b) {
+    return localDateKey(a) === localDateKey(b);
+  }
+
+  function dayLabel(value) {
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return '—';
+    const today = new Date();
+    const tomorrow = new Date(today);
+    tomorrow.setDate(today.getDate() + 1);
+    if (sameLocalDay(date, today)) return 'Today';
+    if (sameLocalDay(date, tomorrow)) return 'Tomorrow';
+    return date.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  }
+
+  function formatTime(value) {
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return '—';
+    return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function friendlyHeldError(error) {
+    const text = plainText(error || '');
+    const match = text.match(/^Holding (.+?) post until .+? is connected/i);
+    if (match) return `${match[1]} is not connected yet — this post will publish automatically once it is.`;
+    return text;
+  }
 
   function chip(text, tone = 'neutral') {
     const span = document.createElement('span');
@@ -170,37 +229,66 @@
   }
 
   function renderStats() {
-    const stats = library.stats || {};
+    const queue = library.queue || [];
+    const scheduled = queue.filter((post) => post.status === 'scheduled');
+    const held = scheduled.filter(isHeldPost);
+    const actionable = scheduled.filter((post) => !isHeldPost(post));
+    const failed = queue.filter((post) => post.status === 'failed');
     const set = (selector, value) => {
       const target = $(selector);
       if (target) target.textContent = value;
     };
-    set('#stat-scheduled', number(stats.scheduled));
+    set('#stat-scheduled', number(actionable.length));
+    const scheduledNote = $('#stat-scheduled-note');
+    if (scheduledNote) {
+      scheduledNote.textContent = held.length
+        ? `+ ${number(held.length)} held for connection`
+        : 'posts ready to publish';
+    }
     set('#stat-accounts', number(accountState.accounts.length));
+    const accountNote = $('#stat-accounts-note');
+    if (accountNote) {
+      const missing = accountState.supported.filter((name) => !accountState.connected.has(name));
+      accountNote.textContent = missing.length
+        ? `${number(missing.length)} platform${missing.length === 1 ? '' : 's'} still to connect`
+        : 'all supported platforms connected';
+    }
+    const attention = Number(heldCount || 0) + failed.length;
+    set('#stat-attention', number(attention));
+    const attentionNote = $('#stat-attention-note');
+    if (attentionNote) {
+      const parts = [];
+      if (heldCount) parts.push(`${number(heldCount)} clip decision${heldCount === 1 ? '' : 's'}`);
+      if (failed.length) parts.push(`${number(failed.length)} failed post${failed.length === 1 ? '' : 's'}`);
+      attentionNote.textContent = parts.length ? parts.join(' · ') : 'nothing waiting';
+    }
   }
 
   function nextScheduled() {
     const posts = (library.queue || [])
-      .filter((post) => post.status === 'scheduled' && post.scheduled_for)
+      .filter((post) => post.status === 'scheduled' && post.scheduled_for && !isHeldPost(post))
       .sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for));
     return posts[0] || null;
   }
 
   function renderNextPost() {
     const post = nextScheduled();
+    const held = (library.queue || []).filter(isHeldPost);
     const when = $('#stat-next-when');
     const value = $('#stat-next');
     if (!post) {
-      if (value) value.textContent = 'Nothing queued';
-      if (when) when.textContent = 'Autopilot will book the next clip automatically.';
+      if (value) value.textContent = held.length ? 'Waiting on accounts' : 'Nothing queued';
+      if (when) {
+        when.textContent = held.length
+          ? `${number(held.length)} held post${held.length === 1 ? '' : 's'} waiting for a connection.`
+          : 'Autopilot will book the next clip automatically.';
+      }
       return;
     }
     const date = new Date(post.scheduled_for);
-    if (value) {
-      value.textContent = date.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-    }
+    if (value) value.textContent = dayLabel(date);
     if (when) {
-      when.textContent = `${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} · ${post.guest_name || 'Mirror Talk'} · ${labels[post.platform] || post.platform}`;
+      when.textContent = `${formatTime(date)} · ${post.guest_name || 'Mirror Talk'} · ${platformLabel(post.platform)}`;
     }
   }
 
@@ -208,18 +296,30 @@
     const target = $('#hero-status');
     if (!target) return;
     target.replaceChildren();
-    const waiting = Number((library.stats || {}).failed || 0) + heldCount;
+    const queue = library.queue || [];
+    const heldScheduled = queue.filter(isHeldPost);
+    const failedPosts = queue.filter((post) => post.status === 'failed');
     const connected = accountState.accounts.length;
     target.append(
-      chip(connected ? `Autopilot active · ${connected} account${connected === 1 ? '' : 's'}` : 'Autopilot waiting for a platform', connected ? 'success' : 'warning'),
-      chip(`${number((library.stats || {}).scheduled)} queued`),
+      chip(connected ? `Autopilot running · ${connected} account${connected === 1 ? '' : 's'}` : 'Autopilot paused — connect an account', connected ? 'success' : 'warning'),
     );
     const post = nextScheduled();
     if (post) {
       const date = new Date(post.scheduled_for);
-      target.append(chip(`Next ${date.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} · ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`));
+      target.append(chip(`Next publish: ${dayLabel(date)} at ${formatTime(date)} · ${platformLabel(post.platform)}`));
+    } else {
+      target.append(chip('No post scheduled yet'));
     }
-    if (waiting) target.append(chip(`${waiting} waiting for you`, 'warning'));
+    if (heldScheduled.length) {
+      const platforms = [...new Set(heldScheduled.map((item) => platformLabel(item.platform)))].join(', ');
+      target.append(chip(`${number(heldScheduled.length)} held — waiting on ${platforms}`, 'warning'));
+    }
+    if (failedPosts.length) {
+      target.append(chip(`${number(failedPosts.length)} failed post${failedPosts.length === 1 ? '' : 's'}`, 'danger'));
+    }
+    if (Number(heldCount || 0)) {
+      target.append(chip(`${number(heldCount)} clip${heldCount === 1 ? '' : 's'} need${heldCount === 1 ? 's' : ''} a guest`, 'warning'));
+    }
   }
 
   function renderGuestOptions() {
@@ -243,24 +343,57 @@
     }
   }
 
+  function clipDisplayState(clip) {
+    if (clip.review_status === 'archive') return 'archive';
+    if (Number(clip.scheduled_count || 0) > 0) return 'scheduled';
+    if (Number(clip.posted_count || 0) > 0) return 'published';
+    return clip.status === 'ready' ? 'ready' : 'local';
+  }
+
   function clipCard(clip) {
     const short = Number(clip.duration_seconds) <= 180;
     const archived = clip.review_status === 'archive';
     const ready = clip.status === 'ready' && Boolean(clip.bundle_upload_id);
-    const next = archived
-      ? 'Not in the shorts folder — never posted automatically.'
-      : (clip.next_post_at ? `Next ${formatDate(clip.next_post_at)}` : 'Autopilot books this clip when its week opens.');
-    const scheduled = Number(clip.scheduled_count || 0) > 0;
-    const label = archived ? 'Archive' : scheduled ? 'Scheduled' : clip.status === 'ready' ? 'Ready' : 'Auto';
-    const tone = archived ? 'archive' : scheduled || clip.status === 'ready' ? 'ready' : 'local';
+    const scheduled = Number(clip.scheduled_count || 0);
+    const held = Number(clip.held_count || 0);
+    const posted = Number(clip.posted_count || 0);
+    const failed = Number(clip.failed_count || 0);
+    const state = clipDisplayState(clip);
+    const heldPlatforms = [...new Set((library.queue || [])
+      .filter((post) => Number(post.clip_id) === Number(clip.id) && isHeldPost(post))
+      .map((post) => platformLabel(post.platform)))];
+    let next = 'Autopilot books this clip when its release week opens.';
+    if (archived) {
+      next = 'Archive clip — not in the shorts folder, so it is never posted automatically.';
+    } else if (clip.next_post_at) {
+      next = `Next scheduled post: ${formatDate(clip.next_post_at)}`;
+    } else if (held > 0) {
+      next = `Held for ${heldPlatforms.join(', ') || 'a disconnected account'} — publishes automatically when connected.`;
+    } else if (posted > 0 && scheduled === 0) {
+      next = 'All scheduled posts for this clip are published.';
+    } else if (!short) {
+      next = 'Longer than 3 minutes — excluded from automatic publishing.';
+    }
+    const labelsByState = {archive: 'Archive', scheduled: 'Scheduled', published: 'Published', ready: 'Ready', local: 'Needs media'};
+    const tone = archived ? 'archive' : state === 'published' ? 'posted' : state === 'scheduled' ? (held && held === scheduled ? 'held' : 'ready') : state === 'ready' ? 'ready' : 'local';
+    const metaItems = [
+      {text: `${Number(clip.duration_seconds || 0).toFixed(1)}s`},
+      {text: `${String(clip.width || '—')}×${String(clip.height || '—')}`},
+      {text: short ? 'Short clip' : 'Too long'},
+      scheduled ? {text: `${number(scheduled)} scheduled`} : null,
+      held ? {text: `${number(held)} held`, className: 'meta-warning'} : null,
+      posted ? {text: `${number(posted)} published`} : null,
+      failed ? {text: `${number(failed)} failed`, className: 'meta-danger'} : null,
+    ];
+    const meta = metaItems.filter(Boolean).map((item) => `<span${item.className ? ` class="${item.className}"` : ''}>${escape(item.text)}</span>`).join('');
     const hint = archived
       ? 'Move the file into the shorts folder to bring it back.'
       : (short ? (ready ? '' : 'Autopilot stages and publishes this clip automatically.') : 'Longer than 3 minutes — never posted.');
-    return `<article class="clip-card" data-clip="${clip.id}" data-search="${escape(`${clip.guest_name} ${clip.topic} ${clip.source_filename}`.toLowerCase())}" data-guest="${escape(clip.guest_name || '')}" data-status="${escape(archived ? 'archive' : clip.status)}">
-      <header><div><p class="eyebrow">${escape(clip.guest_name || clip.initials || 'Unassigned')}</p><h3>${escape(clip.topic)}</h3><p>${escape(clip.source_filename)}</p></div><span class="clip-status ${escape(tone)}">${escape(label)}</span></header>
-      <div class="clip-meta"><span>${Number(clip.duration_seconds || 0).toFixed(1)}s</span><span>${escape(String(clip.width || ''))}×${escape(String(clip.height || ''))}</span><span>${short ? 'Short clip' : 'Too long — excluded'}</span><span>${number(clip.scheduled_count)} scheduled</span></div>
+    return `<article class="clip-card" data-clip="${clip.id}" data-search="${escape(`${clip.guest_name} ${clip.topic} ${clip.source_filename}`.toLowerCase())}" data-guest="${escape(clip.guest_name || '')}" data-status="${escape(state)}">
+      <header><div><p class="eyebrow">${escape(clip.guest_name || clip.initials || 'Unassigned')}</p><h3>${escape(clip.topic)}</h3><p>${escape(clip.source_filename)}</p></div><span class="clip-status ${escape(tone)}">${escape(labelsByState[state] || state)}</span></header>
+      <div class="clip-meta">${meta}</div>
       <p class="field-hint">${escape(next)}</p>
-      <div class="clip-actions">${!archived && short ? `<button class="primary-button" type="button" data-schedule-clip="${clip.id}">Schedule</button>` : `<span class="field-hint">${escape(hint)}</span>`}</div>
+      <div class="clip-actions">${!archived && short ? `<button class="secondary-button" type="button" data-schedule-clip="${clip.id}">Schedule manually</button>` : `<span class="field-hint">${escape(hint)}</span>`}</div>
     </article>`;
   }
 
@@ -275,7 +408,7 @@
       const haystack = `${clip.guest_name || ''} ${clip.topic || ''} ${clip.source_filename || ''}`.toLowerCase();
       const archived = clip.review_status === 'archive';
       if (archived && !showArchive) return false;
-      const statusMatch = !status || (!archived && clip.status === status);
+      const statusMatch = !status || (!archived && clipDisplayState(clip) === status);
       return (!query || haystack.includes(query))
         && (!guest || clip.guest_name === guest)
         && statusMatch;
@@ -308,31 +441,87 @@
   }
 
   function renderQueue() {
-    const rows = [...(library.queue || [])].sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for));
+    const allRows = [...(library.queue || [])];
+    const upcoming = allRows.filter((post) => post.status === 'scheduled' || post.status === 'sending');
+    const postedRows = allRows.filter((post) => post.status === 'posted');
+    const failedRows = allRows.filter((post) => post.status === 'failed');
+    const attentionRows = allRows.filter((post) => post.status === 'failed' || post.status === 'cancelled');
+    const heldRows = upcoming.filter(isHeldPost);
+    const byAscending = (a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for);
+    const byDescending = (a, b) => new Date(b.scheduled_for) - new Date(a.scheduled_for);
+    let rows;
+    if (queueFilter === 'posted') rows = [...postedRows].sort(byDescending);
+    else if (queueFilter === 'attention') rows = [...attentionRows].sort(byDescending);
+    else if (queueFilter === 'all') rows = [...allRows].sort(byAscending);
+    else rows = [...upcoming].sort(byAscending);
+    document.querySelectorAll('[data-queue-filter]').forEach((button) => {
+      const active = button.dataset.queueFilter === queueFilter;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
     const target = $('#social-queue');
     const summary = $('#queue-summary');
-    const scheduled = rows.filter((post) => post.status === 'scheduled').length;
-    const failed = rows.filter((post) => post.status === 'failed').length;
     if (summary) {
-      summary.textContent = failed
-        ? `${number(scheduled)} scheduled · ${number(failed)} failed`
-        : `${number(scheduled)} scheduled`;
-      summary.className = `status-chip ${failed ? 'danger' : 'neutral'}`;
+      const parts = [`${number(upcoming.length)} upcoming`];
+      if (heldRows.length) parts.push(`${number(heldRows.length)} held`);
+      if (failedRows.length) parts.push(`${number(failedRows.length)} failed`);
+      summary.textContent = parts.join(' · ');
+      summary.className = `status-chip ${failedRows.length ? 'danger' : heldRows.length ? 'warning' : 'success'}`;
     }
+    const more = $('#queue-more');
     if (!rows.length) {
-      target.innerHTML = '<p class="stack-empty">Nothing scheduled yet. Autopilot fills this as soon as a guest week opens.</p>';
+      if (more) more.hidden = true;
+      const emptyText = queueFilter === 'attention'
+        ? 'No failed or cancelled posts — the queue is healthy.'
+        : queueFilter === 'posted'
+          ? 'No published posts yet.'
+          : 'Nothing scheduled yet. Autopilot fills this as soon as a guest week opens.';
+      target.innerHTML = `<p class="stack-empty">${escape(emptyText)}</p>`;
       return;
     }
+    if (more) more.hidden = rows.length <= queueLimit;
+    const shown = rows.slice(0, queueLimit);
     const groups = new Map();
-    rows.slice(0, 60).forEach((post) => {
-      const key = String(post.scheduled_for || '').slice(0, 10);
+    shown.forEach((post) => {
+      const key = localDateKey(post.scheduled_for) || 'unscheduled';
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(post);
     });
-    target.innerHTML = [...groups.entries()].map(([day, posts]) => {
-      const heading = day ? new Date(`${day}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' }) : 'Unscheduled';
-      return `<section class="queue-group"><h3 class="queue-day">${escape(heading)} <span class="field-hint">${posts.length} post${posts.length === 1 ? '' : 's'}</span></h3>${posts.map((post) => `<article class="queue-row"><div><strong>${escape(post.topic)}</strong><small>${escape(post.guest_name || '')} · ${escape(labels[post.platform] || post.platform)} · ${formatDate(post.scheduled_for)}</small><div class="queue-meta"><span class="queue-status ${escape(post.status)}">${escape(post.status)}</span>${post.provider_permalink ? `<a class="inline-link" href="${escape(post.provider_permalink)}" target="_blank" rel="noopener">View post</a>` : ''}${post.last_error ? `<span>${escape(post.last_error)}</span>` : ''}</div></div><div>${post.status === 'scheduled' ? `<button class="ghost-button" type="button" data-cancel-post="${post.id}">Cancel</button>` : ''}</div></article>`).join('')}</section>`;
-    }).join('');
+    const dayHeading = (key) => {
+      if (key === 'unscheduled') return 'Unscheduled';
+      const date = new Date(`${key}T12:00:00`);
+      const label = dayLabel(date);
+      const prefix = label === 'Today' || label === 'Tomorrow' ? `${label} · ` : '';
+      return `${prefix}${date.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}`;
+    };
+    target.innerHTML = [...groups.entries()].map(([day, posts]) => `<section class="queue-group"><h3 class="queue-day">${escape(dayHeading(day))} <span class="field-hint">${posts.length} post${posts.length === 1 ? '' : 's'}</span></h3>${posts.map((post) => {
+      const held = isHeldPost(post);
+      const statusKey = held ? 'held' : post.status;
+      const statusLabel = held ? 'Held'
+        : post.status === 'posted' ? 'Published'
+          : post.status === 'scheduled' ? 'Scheduled'
+            : post.status === 'sending' ? 'Publishing'
+              : post.status === 'cancelled' ? 'Cancelled'
+                : post.status === 'failed' ? 'Failed'
+                  : post.status;
+      const note = post.last_error
+        ? `<span class="queue-note${held ? ' is-held' : ''}">${escape(held ? friendlyHeldError(post.last_error) : plainText(post.last_error))}</span>`
+        : '';
+      const link = post.provider_permalink
+        ? `<a class="inline-link" href="${escape(post.provider_permalink)}" target="_blank" rel="noopener">View post</a>`
+        : '';
+      const action = post.status === 'scheduled'
+        ? `<button class="ghost-button" type="button" data-cancel-post="${post.id}">Cancel</button>`
+        : '';
+      return `<article class="queue-row${held ? ' is-held' : ''}">
+        <div class="queue-time"><strong>${escape(formatTime(post.scheduled_for))}</strong><span>${escape(dayLabel(post.scheduled_for))}</span></div>
+        <div class="queue-main">
+          <div class="queue-heading">${platformMarkHtml(post.platform)}<div><strong>${escape(post.topic || 'Mirror Talk clip')}</strong><small>${escape(post.guest_name || 'Mirror Talk')} · ${escape(platformLabel(post.platform))}</small></div></div>
+          <div class="queue-meta"><span class="queue-status ${escape(statusKey)}">${escape(statusLabel)}</span>${link}${note}</div>
+        </div>
+        <div class="queue-action">${action}</div>
+      </article>`;
+    }).join('')}</section>`).join('');
   }
 
   function renderPlatformChecks(containerId) {
@@ -379,15 +568,20 @@
     const available = accountState.supported.filter(
       (name) => !accountState.connected.has(name) && !CONNECT_PLATFORMS[name]?.oauth,
     );
+    const missing = accountState.supported.filter((name) => !accountState.connected.has(name));
     if (select) {
       select.innerHTML = available.map((name) => `<option value="${name}">${escape(CONNECT_PLATFORMS[name]?.label || name)}</option>`).join('');
     }
     if (wrap) wrap.hidden = available.length === 0;
     if (note) {
-      const future = PUBLISH_PLATFORMS.filter((name) => !accountState.supported.includes(name) && !accountState.connected.has(name));
-      note.textContent = available.length
-        ? `Connect ${available.map((name) => CONNECT_PLATFORMS[name]?.label || name).join(' or ')} with the button above.${future.length ? ` More platforms are coming next: ${future.map((name) => labels[name]).join(', ')}.` : ''}`
-        : `Every supported platform is connected.${future.length ? ` Coming next: ${future.map((name) => labels[name]).join(', ')}.` : ''}`;
+      if (!missing.length) {
+        note.textContent = 'All supported platforms are connected. If a session expires, reconnect it from the cards above.';
+      } else {
+        const missingNames = missing.map((name) => platformName(name)).join(', ');
+        note.textContent = available.length
+          ? `Not connected yet: ${missingNames}. Connect OAuth platforms from their cards, or use Connect another platform for token or session accounts.`
+          : `Not connected yet: ${missingNames}. Use the cards above to connect.`;
+      }
     }
   }
 
@@ -398,8 +592,8 @@
       connected: new Set((payload.accounts || []).map((account) => account.platform)),
     };
     const grid = $('#social-accounts');
-    const cards = accountState.accounts.map((account) => `<article class="platform-card connected">
-      <div class="platform-card-head"><span class="platform-mark">${escape(platformMarks[account.platform] || account.platform.slice(0, 2).toUpperCase())}</span><span class="platform-name"><strong>${escape(CONNECT_PLATFORMS[account.platform]?.label || account.platform)}</strong><small>${escape(account.username || account.account_label)}</small></span></div>
+    const cards = accountState.accounts.map((account) => `<article class="platform-card connected" data-platform-card="${escape(account.platform)}">
+      <div class="platform-card-head">${platformMarkHtml(account.platform)}<span class="platform-name"><strong>${escape(platformName(account.platform))}</strong><small>${escape(account.username || account.account_label)}</small></span></div>
       <div class="platform-actions"><span class="status-chip success">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span><button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button></div>
     </article>`);
     const available = accountState.supported.filter((name) => !accountState.connected.has(name));
@@ -408,19 +602,25 @@
       const action = config.oauth
         ? `<a class="secondary-button" href="/api/social/connect/${escape(config.oauth)}">Connect</a>`
         : `<button class="secondary-button" type="button" data-connect-platform="${escape(name)}">Connect</button>`;
-      return `<article class="platform-card">
-      <div class="platform-card-head"><span class="platform-mark">${escape(platformMarks[name] || name.slice(0, 2).toUpperCase())}</span><span class="platform-name"><strong>${escape(config.label || name)}</strong><small>Not connected</small></span></div>
+      return `<article class="platform-card available" data-platform-card="${escape(name)}">
+      <div class="platform-card-head">${platformMarkHtml(name)}<span class="platform-name"><strong>${escape(config.label || name)}</strong><small>${escape(config.hint || 'Not connected')}</small></span></div>
       <div class="platform-actions">${action}</div>
     </article>`;
     });
-    const metaCard = '';
-    grid.innerHTML = cards.length || connectCards.length
-      ? [...cards, ...connectCards].join('')
+    const sections = [];
+    if (cards.length) {
+      sections.push(`<div class="account-group-title"><span>Connected</span><span>${number(cards.length)}</span></div>`, ...cards);
+    }
+    if (connectCards.length) {
+      sections.push(`<div class="account-group-title"><span>Available to connect</span><span>${number(connectCards.length)}</span></div>`, ...connectCards);
+    }
+    grid.innerHTML = sections.length
+      ? sections.join('')
       : '<p class="stack-empty">No platforms available yet.</p>';
     const summary = $('#accounts-summary');
     if (summary) {
       summary.textContent = accountState.accounts.length
-        ? `${accountState.accounts.length} connected`
+        ? `${number(accountState.accounts.length)} account${accountState.accounts.length === 1 ? '' : 's'} connected`
         : 'None connected';
       summary.className = `status-chip ${accountState.accounts.length ? 'success' : 'warning'}`;
     }
@@ -437,8 +637,8 @@
       heldCount = held.length;
       const summary = $('#autopilot-summary');
       summary.textContent = held.length
-        ? `${held.length} waiting for you`
-        : events.length ? 'Every clip matched' : 'No clips scanned yet';
+        ? `${held.length} clip${held.length === 1 ? '' : 's'} need${held.length === 1 ? 's' : ''} a guest`
+        : events.length ? 'No clip decisions waiting' : 'No clips scanned yet';
       summary.className = `status-chip ${held.length ? 'warning' : 'success'}`;
       const attention = $('#stat-attention');
       if (attention) attention.textContent = number(held.length);
@@ -466,18 +666,32 @@
   function renderTimeline() {
     const target = $('#autopilot-next');
     if (!target) return;
-    const upcoming = (library.queue || [])
-      .filter((post) => post.status === 'scheduled' && post.scheduled_for)
+    const queue = library.queue || [];
+    const upcoming = queue
+      .filter((post) => post.status === 'scheduled' && post.scheduled_for && !isHeldPost(post))
       .sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for));
+    const heldPosts = queue.filter(isHeldPost);
+    let heldNote = '';
+    if (heldPosts.length) {
+      const platforms = [...new Set(heldPosts.map((post) => platformLabel(post.platform)))].join(', ');
+      heldNote = `<p class="next-held-note"><span class="status-chip warning">${number(heldPosts.length)} held</span><span>${escape(`${number(heldPosts.length)} post${heldPosts.length === 1 ? '' : 's'} waiting for ${platforms} to be connected — ${heldPosts.length === 1 ? 'it' : 'they'} will publish automatically after reconnecting.`)}</span></p>`;
+    }
     if (!upcoming.length) {
-      target.textContent = 'No posts booked yet. The next guest week fills this automatically.';
+      target.innerHTML = `<p class="stack-empty">No actionable posts are scheduled yet. New release-week clips appear here automatically.</p>${heldNote}`;
       return;
     }
-    const first = upcoming[0];
-    const date = new Date(first.scheduled_for);
-    const when = `${date.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} at ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
-    const remaining = upcoming.length - 1;
-    target.textContent = `Next: ${when} — ${first.topic} with ${first.guest_name || 'Mirror Talk'} on ${labels[first.platform] || first.platform}.${remaining ? ` ${remaining} more post${remaining === 1 ? '' : 's'} queued below.` : ''}`;
+    const shown = upcoming.slice(0, 3);
+    const remaining = upcoming.length - shown.length;
+    target.innerHTML = `<div class="next-heading"><span>Next actionable posts</span>${remaining ? `<span class="field-hint">+${number(remaining)} more in the queue</span>` : ''}</div>
+      <ol class="next-list">${shown.map((post, index) => {
+        const date = new Date(post.scheduled_for);
+        return `<li class="next-item${index === 0 ? ' is-next' : ''}">
+          <div class="next-time"><strong>${escape(formatTime(date))}</strong><span>${escape(dayLabel(date))}</span></div>
+          ${platformMarkHtml(post.platform)}
+          <div class="next-body"><strong>${escape(post.topic || 'Mirror Talk clip')}</strong><small>${escape(post.guest_name || 'Mirror Talk')} · ${escape(platformLabel(post.platform))}</small></div>
+          ${index === 0 ? '<span class="status-chip success">Next up</span>' : ''}
+        </li>`;
+      }).join('')}</ol>${heldNote}`;
   }
 
   async function loadAccounts() {
@@ -662,6 +876,17 @@
     button.textContent = showArchive ? 'Hide archived' : 'Show archived';
     clipLimit = 24;
     renderClips();
+  });
+  $('#queue-filters')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-queue-filter]');
+    if (!button) return;
+    queueFilter = button.dataset.queueFilter || 'upcoming';
+    queueLimit = 24;
+    renderQueue();
+  });
+  $('#queue-more')?.addEventListener('click', () => {
+    queueLimit += 24;
+    renderQueue();
   });
   $('#schedule-close').addEventListener('click', () => { $('#schedule-panel').hidden = true; });
 
@@ -971,7 +1196,7 @@ document.getElementById("amplification-refresh")?.addEventListener("click", asyn
     const tone = state === 'connected' ? 'success' : state === 'not_configured' || state === 'not_implemented' ? '' : 'error';
     message(
       state === 'connected' ? `${label} connected. Autopilot will include it from the next post.`
-        : state === 'denied' ? `${label} authorization was cancelled.`
+        : state === 'denied' ? `${label} authorization did not complete. Check that the app has API access approved, then try again from the account card.`
         : state === 'error' ? `${label} could not be connected.${reason ? ` ${reason}` : ' Try again from the accounts panel.'}`
         : `${label} is not configured yet.`,
       tone,

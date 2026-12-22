@@ -8,17 +8,17 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261221.2">
   <link rel="stylesheet" href="/static/insights.css?v=20261221.1">
-  <link rel="stylesheet" href="/static/social.css?v=20261222.1">
+  <link rel="stylesheet" href="/static/social.css?v=20261222.3">
 </head>
 <body>
 <main class="page-shell social-page">
-  <header class="hero social-hero">
+  <header class="social-hero">
     <div class="social-hero-copy">
       <p class="eyebrow">Social Studio</p>
-      <h1>Your clips, already handled.</h1>
-      <p class="hero-copy">Drop a clip in the folder and it is matched to the guest, scheduled for the best moment, and published. You only step in when something looks wrong.</p>
+      <h1>Every post, clearly in view.</h1>
+      <p class="hero-copy">Mirror Talk clips are matched, scheduled, and published automatically to connected accounts. See what goes live next, what is held, and what needs your attention.</p>
       <div id="hero-status" class="hero-status" aria-live="polite">
-        <span class="status-chip neutral">Reading the studio…</span>
+        <span class="status-chip neutral">Loading studio status…</span>
       </div>
     </div>
     <nav class="social-nav" aria-label="Social Studio navigation">
@@ -26,30 +26,30 @@
       <a class="dashboard-link" href="/insights">Podcast Reach</a>
       <a class="dashboard-link" href="/newsletter">Newsletter</a>
       <a class="dashboard-link" href="/partners">Partners</a>
-      <a class="dashboard-link" href="#setup-guide">Setup guide</a>
+      <a class="dashboard-link" href="#setup-guide">Connection guide</a>
     </nav>
   </header>
 
   <section class="social-status-grid" aria-label="Publishing status">
     <article class="status-card status-card-primary">
-      <p class="eyebrow">Next post</p>
+      <p class="eyebrow">Next publish</p>
       <strong id="stat-next">—</strong>
       <small id="stat-next-when">Loading the schedule…</small>
     </article>
     <article class="status-card">
-      <p class="eyebrow">Queued</p>
+      <p class="eyebrow">Scheduled</p>
       <strong id="stat-scheduled">—</strong>
-      <small>posts waiting to publish</small>
+      <small id="stat-scheduled-note">posts ready to publish</small>
     </article>
     <article class="status-card">
-      <p class="eyebrow">Accounts</p>
+      <p class="eyebrow">Connected accounts</p>
       <strong id="stat-accounts">—</strong>
-      <small>platforms connected</small>
+      <small id="stat-accounts-note">accounts connected</small>
     </article>
     <article class="status-card">
-      <p class="eyebrow">Needs you</p>
+      <p class="eyebrow">Needs attention</p>
       <strong id="stat-attention">—</strong>
-      <small>clips waiting for a decision</small>
+      <small id="stat-attention-note">nothing waiting</small>
     </article>
   </section>
 
@@ -57,12 +57,12 @@
     <div class="section-heading">
       <div>
         <p class="eyebrow">Autopilot</p>
-        <h2 id="autopilot-title">Matched, booked, and watched</h2>
-        <p class="tool-copy">Only the current release week posts automatically. Archive clips wait, long clips never post, and anything unmatched asks you first.</p>
+        <h2 id="autopilot-title">Publishing overview</h2>
+        <p class="tool-copy">Short clips from the current release week are matched and scheduled automatically. Archive clips stay out of the queue, long clips never post, and unmatched clips wait here for you.</p>
       </div>
       <span id="autopilot-summary" class="status-chip neutral">Loading…</span>
     </div>
-    <p id="autopilot-next" class="autopilot-next" aria-live="polite">Loading the next posts…</p>
+    <div id="autopilot-next" class="autopilot-next" aria-live="polite">Loading the next posts…</div>
     <div class="autopilot-layout">
       <div class="autopilot-column">
         <h3 class="autopilot-heading">Waiting for you</h3>
@@ -75,12 +75,12 @@
     </div>
   </section>
 
-  <section class="panel" aria-labelledby="accounts-title">
+  <section class="panel accounts-panel" aria-labelledby="accounts-title">
     <div class="section-heading">
       <div>
         <p class="eyebrow">Accounts</p>
         <h2 id="accounts-title">Connected platforms</h2>
-        <p class="tool-copy">Connect each platform once. The setup fields disappear as soon as it is live, and credentials stay encrypted.</p>
+        <p class="tool-copy">Each account is connected once and stored encrypted. Platforms marked <strong>Held</strong> in the queue will publish automatically as soon as their account is connected.</p>
       </div>
       <span id="accounts-summary" class="status-chip neutral">Loading…</span>
     </div>
@@ -98,85 +98,56 @@
     <p id="accounts-note" class="field-hint"></p>
 
     <details id="setup-guide" class="setup-guide">
-      <summary>Setup guide — exact steps and links</summary>
+      <summary><span>Connection guide</span><span class="field-hint">Optional help — connected accounts need nothing here</span></summary>
       <div class="setup-guide-body">
         <article class="setup-step">
-          <h3>Facebook, Instagram and Threads</h3>
-          <ol>
-            <li>Click <a href="https://developers.facebook.com/apps/creation/?app_creation_source=dfc_my_apps_app_create" target="_blank" rel="noopener">Open Meta setup</a> — it opens Meta's own developer site in a new tab.</li>
-            <li>Name the app <strong>Mirror Talk Publisher</strong>, choose the <strong>Pages</strong> use case, and link the <strong>Mirror Talk Soulful Conversations</strong> business portfolio.</li>
-            <li>When Meta shows <strong>“Bitte gib dein Passwort erneut ein”</strong>, type your Facebook password and click <strong>Senden</strong>. That prompt is Meta's security check, not a Social Studio screen.</li>
-            <li>Come back here and tell the assistant “Meta confirmed”. The app ID, secret and all three accounts are then connected for you.</li>
-          </ol>
-          <p class="field-hint">One Meta app unlocks the Facebook Page, <strong>mirrortalk.podcast</strong>, <strong>thereelconvos</strong> and Threads at once.</p>
+          <h3>How publishing works</h3>
+          <p>Short clips up to 3 minutes from the current release week are scheduled for the best posting window on each connected platform. Archive clips and longer clips stay out of the queue. Unmatched clips wait under <strong>Waiting for you</strong>.</p>
+          <p>If a platform is disconnected, its posts are marked <strong>Held</strong> and automatically release when the account is reconnected.</p>
         </article>
         <article class="setup-step">
-          <h3>Bluesky</h3>
+          <h3>Meta: Facebook, Instagram &amp; Threads</h3>
           <ol>
-            <li>Open <a href="https://bsky.app/settings/app-passwords" target="_blank" rel="noopener">Bluesky → App Passwords</a>.</li>
-            <li>Choose <strong>Add App Password</strong>, name it <strong>Mirror Talk Publisher</strong>, and copy the generated password.</li>
-            <li>Use <strong>Connect another platform → Bluesky</strong> with the handle <code>mirrortalk.bsky.social</code> and that password.</li>
+            <li>Open the <a href="https://developers.facebook.com/apps/" target="_blank" rel="noopener">Meta developer apps</a> page and use the existing Mirror Talk app, or ask the assistant to finish any pending setup.</li>
+            <li>Connect the Facebook Page, Instagram accounts, and Threads from the cards above.</li>
+            <li>Each connected account appears under <strong>Connected platforms</strong>; no further action is needed.</li>
           </ol>
-          <p class="field-hint">This is a one-time setup. Skip it if Bluesky already appears under Connected platforms.</p>
+        </article>
+        <article class="setup-step">
+          <h3>LinkedIn</h3>
+          <p>LinkedIn publishes only to the Mirror Talk Company Page. The app needs approved <strong>Community Management API</strong> access before its Connect button can complete. Once connected, held LinkedIn posts release automatically.</p>
         </article>
         <article class="setup-step">
           <h3>Pinterest</h3>
           <ol>
-            <li>Open <a href="https://developers.pinterest.com/apps/" target="_blank" rel="noopener">Pinterest Developer Apps</a> and create an app for Mirror Talk.</li>
-            <li>Request Standard access with scopes <code>boards:read</code>, <code>boards:write</code>, <code>pins:read</code>, <code>user_accounts:read</code> and add the callback URL shown by the assistant.</li>
-            <li>Create or confirm a Pinterest board for Mirror Talk, then use <strong>Connect</strong> under Accounts.</li>
-          </ol>
-          <p class="field-hint">Pins publish one cover image with the episode link. Pinterest requires an approved developer app before its Connect button can complete.</p>
-        </article>
-        <article class="setup-step">
-          <h3>Tumblr</h3>
-          <ol>
-            <li>Open <a href="https://www.tumblr.com/oauth/apps" target="_blank" rel="noopener">Tumblr OAuth Applications</a> and create an app for Mirror Talk.</li>
-            <li>Set its callback URL to the redirect URL shown by the assistant and request scopes <code>basic write offline_access</code>.</li>
-            <li>Use <strong>Connect</strong> under Accounts and authorize the Mirror Talk blog.</li>
-          </ol>
-          <p class="field-hint">Tumblr publishes photo carousels through the Neue Post Format API. Its access tokens refresh automatically.</p>
-        </article>
-        <article class="setup-step">
-          <h3>Mastodon</h3>
-          <p>Click <strong>Connect</strong> on the Mastodon card and authorize Mirror Talk on mastodon.social. The publisher uploads up to four images with alt text and uses the 500-character caption.</p>
-        </article>
-        <article class="setup-step">
-          <h3>Reddit</h3>
-          <p>Reddit’s app registration is currently capped for new clients, so Mirror Talk uses the saved authenticated account session and reuses it automatically. If that session expires, reconnect under <strong>Connect another platform → Reddit</strong>. Posts go to the account profile by default; set a subreddit to override.</p>
-        </article>
-        <article class="setup-step">
-          <h3>Telegram</h3>
-          <ol>
-            <li>In Telegram, message <strong>@BotFather</strong>, run <code>/newbot</code>, and copy the bot token.</li>
-            <li>Add the bot to your channel or group as an admin.</li>
-            <li>Use <strong>Connect another platform → Telegram</strong> with the bot token and channel <code>@username</code> or numeric chat ID.</li>
+            <li>Confirm the Pinterest developer app has <strong>Standard access</strong> approved.</li>
+            <li>Click <strong>Connect</strong> on the Pinterest card and authorize the Mirror Talk board.</li>
+            <li>Pins use a 2:3 cover image with the episode link in the destination field.</li>
           </ol>
         </article>
         <article class="setup-step">
-          <h3>Discord</h3>
-          <ol>
-            <li>Open the channel settings in Discord → <strong>Integrations → Webhooks → New Webhook</strong>.</li>
-            <li>Name it <strong>Mirror Talk Publisher</strong> and copy the webhook URL.</li>
-            <li>Use <strong>Connect another platform → Discord</strong> with that URL.</li>
-          </ol>
+          <h3>Bluesky, Mastodon, Tumblr</h3>
+          <p>Click <strong>Connect</strong> on the platform card. For Bluesky you can create an app password at <a href="https://bsky.app/settings/app-passwords" target="_blank" rel="noopener">Bluesky → App Passwords</a>. Mastodon and Tumblr use OAuth authorization.</p>
         </article>
         <article class="setup-step">
-          <h3>Medium, Substack and Flipboard</h3>
-          <p>These networks publish through their authenticated web session rather than a public write API. Mirror Talk stores the session encrypted and reuses it automatically, so connecting is not a one-time paste. If a session expires, reconnect under <strong>Connect another platform</strong> with the full session cookie from DevTools (for Medium include both <code>sid</code> and <code>xsrf</code>; for Substack include <code>substack.sid</code>; for Flipboard include the full cookie header).</p>
+          <h3>YouTube</h3>
+          <p>Click <strong>Connect</strong> on either YouTube channel card and authorize Google access. Shorts are rendered as 1080×1920 vertical videos from the platform media pack.</p>
+        </article>
+        <article class="setup-step">
+          <h3>Telegram &amp; Discord</h3>
+          <p>Telegram uses a bot token from <code>@BotFather</code> added to the target channel; Discord uses a channel webhook URL. Add them with <strong>Connect another platform</strong>.</p>
         </article>
         <article class="setup-step">
           <h3>WordPress</h3>
           <ol>
-            <li>Open <a href="https://mirrortalkpodcast.com/wp-admin/profile.php" target="_blank" rel="noopener">your WordPress profile</a>.</li>
-            <li>Under <strong>Application Passwords</strong>, create one named <strong>Mirror Talk Publisher</strong>.</li>
-            <li>Use <strong>Connect another platform → WordPress</strong> with the site URL, your username and that password.</li>
+            <li>Open your <a href="https://mirrortalkpodcast.com/wp-admin/profile.php" target="_blank" rel="noopener">WordPress profile</a>.</li>
+            <li>Create an <strong>Application Password</strong> named Mirror Talk Publisher.</li>
+            <li>Connect it from <strong>Connect another platform → WordPress</strong>.</li>
           </ol>
-          <p class="field-hint">This is a one-time setup. Skip it if WordPress already appears under Connected platforms.</p>
         </article>
         <article class="setup-step">
-          <h3>Platform availability</h3>
-          <p>Every supported platform appears as a card under Accounts. Anything that still needs an external approval or account action shows its current state there; no other setup is required for connected channels.</p>
+          <h3>Medium, Substack, Flipboard &amp; Reddit</h3>
+          <p>These platforms use an authenticated browser session stored encrypted and reused automatically. If a session expires, reconnect it from <strong>Connect another platform</strong> using the full session cookie from DevTools. For Medium include <code>sid</code> and <code>xsrf</code>; Substack uses <code>substack.sid</code>; Flipboard uses the full cookie header.</p>
         </article>
       </div>
     </details>
@@ -187,7 +158,7 @@
       <div>
         <p class="eyebrow">Release week</p>
         <h2 id="release-window-title">Book a guest’s daily clips</h2>
-        <p class="tool-copy">One short clip per day from release through the following Monday. Autopilot already does this; use this when you want to book a guest by hand.</p>
+        <p class="tool-copy">Autopilot fills release-week slots automatically. Use this only when you want to book a guest’s window manually.</p>
       </div>
       <button id="window-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="release-window-form">Book manually</button>
     </div>
@@ -204,15 +175,23 @@
     <div class="section-heading">
       <div>
         <p class="eyebrow">Clip library</p>
-        <h2 id="clip-library-title">Every short clip</h2>
-        <p class="tool-copy">Clips up to 3 minutes enter the queue. Platforms with stricter limits, like Facebook Reels at 90 seconds, receive a trimmed cut automatically.</p>
+        <h2 id="clip-library-title">Clips ready for the calendar</h2>
+        <p class="tool-copy">Short clips up to 3 minutes enter the schedule. Platform-specific limits, like Facebook Reels at 90 seconds, are handled with automatic trimmed cuts.</p>
       </div>
-      <div class="social-toolbar">
-        <label>Search<input id="clip-search" type="search" placeholder="Guest or topic" autocomplete="off"></label>
-        <label>Guest<select id="clip-guest"><option value="">All guests</option></select></label>
-        <label>Status<select id="clip-status"><option value="">Active</option><option value="ready">Ready</option><option value="local">Waiting for media</option></select></label>
-        <button id="archive-toggle" class="secondary-button" type="button" aria-pressed="false">Show archived</button>
-      </div>
+    </div>
+    <div class="social-toolbar" role="search" aria-label="Filter clips">
+      <label>Search<input id="clip-search" type="search" placeholder="Guest or topic" autocomplete="off"></label>
+      <label>Guest<select id="clip-guest"><option value="">All guests</option></select></label>
+      <label>Status
+        <select id="clip-status">
+          <option value="">All active</option>
+          <option value="scheduled">Scheduled</option>
+          <option value="published">Published</option>
+          <option value="ready">Ready to schedule</option>
+          <option value="local">Waiting for media</option>
+        </select>
+      </label>
+      <button id="archive-toggle" class="secondary-button" type="button" aria-pressed="false">Show archived</button>
     </div>
     <p id="social-message" class="message" aria-live="polite"></p>
     <p id="clip-count" class="field-hint"></p>
@@ -220,7 +199,7 @@
     <button id="clip-more" class="secondary-button" type="button" hidden>Show more clips</button>
   </section>
 
-  <section class="panel" id="schedule-panel" hidden aria-labelledby="schedule-title">
+  <section class="panel schedule-panel" id="schedule-panel" hidden aria-labelledby="schedule-title">
     <div class="section-heading">
       <div><p class="eyebrow">Schedule clip</p><h2 id="schedule-title">Choose the time and platforms</h2></div>
       <button id="schedule-close" class="ghost-button" type="button">Close</button>
@@ -236,19 +215,36 @@
     </form>
   </section>
 
-  <section class="panel" aria-labelledby="queue-title">
+  <section class="panel" aria-labelledby="timing-title">
     <div class="section-heading">
-      <div><p class="eyebrow">Queue</p><h2 id="queue-title">The schedule, one row per post</h2><p class="tool-copy">Every scheduled, published or failed post appears exactly once, in date order.</p></div>
+      <div>
+        <p class="eyebrow">Timing intelligence</p>
+        <h2 id="timing-title">Best posting windows</h2>
+        <p class="tool-copy">Audience hours guide early posts. As each platform collects measured results, the schedule shifts to the windows that actually perform best; low-confidence slots stay conservative.</p>
+      </div>
+    </div>
+    <div id="timing-intelligence" aria-live="polite">Loading timing intelligence…</div>
+  </section>
+
+  <section class="panel queue-panel" aria-labelledby="queue-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Queue</p>
+        <h2 id="queue-title">Publishing queue</h2>
+        <p class="tool-copy">Every scheduled, published, held or failed post appears once. Filter the list to see what is coming up or what needs attention.</p>
+      </div>
+    </div>
+    <div class="queue-toolbar">
+      <div id="queue-filters" class="segmented" role="group" aria-label="Filter publishing queue">
+        <button type="button" class="seg-button is-active" data-queue-filter="upcoming" aria-pressed="true">Upcoming</button>
+        <button type="button" class="seg-button" data-queue-filter="posted" aria-pressed="false">Published</button>
+        <button type="button" class="seg-button" data-queue-filter="attention" aria-pressed="false">Needs attention</button>
+        <button type="button" class="seg-button" data-queue-filter="all" aria-pressed="false">All</button>
+      </div>
       <span id="queue-summary" class="status-chip neutral">Loading…</span>
     </div>
     <div id="social-queue" class="social-queue" aria-live="polite">Loading queue…</div>
-  </section>
-
-  <section class="panel" aria-labelledby="timing-title">
-    <div class="section-heading">
-      <div><p class="eyebrow">Timing intelligence</p><h2 id="timing-title">Learned posting windows</h2><p class="tool-copy">Prior audience hours are used until each platform has enough independent measured posts; then the model uses the evidence it has. Low-confidence slots stay conservative.</p></div>
-    </div>
-    <div id="timing-intelligence" aria-live="polite">Loading timing intelligence…</div>
+    <button id="queue-more" class="secondary-button" type="button" hidden>Show more posts</button>
   </section>
 
   <details class="panel panel-collapsible">
@@ -269,6 +265,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
-<script src="/static/social.js?v=20261222.7"></script>
+<script src="/static/social.js?v=20261222.8"></script>
 </body>
 </html>

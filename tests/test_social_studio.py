@@ -261,6 +261,10 @@ def test_linkedin_hold_release_and_requeue_failed_post(temp_db):
     assert row[1] == 0
     assert row[2].startswith("Holding LinkedIn")
     assert row[3]
+    held_clip = next(item for item in studio.library()["clips"] if int(item["id"]) == int(clip_id))
+    assert held_clip["scheduled_count"] == 1
+    assert held_clip["held_count"] == 1
+    assert held_clip["next_post_at"] is None
 
     assert studio.release_holds("linkedin") == 1
     with connect_database(temp_db.db_path) as conn:
