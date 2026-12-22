@@ -1707,6 +1707,7 @@ class ContentAmplification:
             rows = conn.execute(
                 """SELECT * FROM amplification_posts
                    WHERE status = 'queued'
+                     AND COALESCE(provider_status, '') != 'STEP_UP'
                      AND (next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)
                      AND (scheduled_for IS NULL OR scheduled_for <= CURRENT_TIMESTAMP)
                    ORDER BY id LIMIT ?""",
@@ -1961,6 +1962,44 @@ class ContentAmplification:
                 conn.commit()
         _retry_locked(write)
 
+    @staticmethod
+    def is_step_up_error(error: Any) -> bool:
+        message = " ".join(str(error or "").split()).casefold()
+        return any(token in message for token in (
+            "identity confirmation", "reauthentication_required", "reauthenticate",
+            "authenticator check",
+        ))
+
+    def hold_post_for_step_up(self, post_id: int, *, error: str) -> None:
+        """Park a post in the queue until a fresh provider identity check is completed."""
+        def write() -> None:
+            with connect_database(self.db_path) as conn:
+                conn.execute(
+                    """UPDATE amplification_posts
+                       SET status = 'queued', last_error = ?, next_attempt_at = NULL,
+                           provider_status = 'STEP_UP'
+                       WHERE id = ? AND status = 'sending'""",
+                    (_text(error)[:500], int(post_id)),
+                )
+                conn.commit()
+        _retry_locked(write)
+
+    def release_step_up_holds(self, platform: str) -> int:
+        """Make posts waiting on an identity step-up due after confirmation."""
+        def write() -> int:
+            with connect_database(self.db_path) as conn:
+                cursor = conn.execute(
+                    """UPDATE amplification_posts
+                       SET next_attempt_at = CURRENT_TIMESTAMP, last_error = '',
+                           provider_status = ''
+                       WHERE platform = ? AND status = 'queued'
+                         AND provider_status = 'STEP_UP'""",
+                    (_text(platform).lower(),),
+                )
+                conn.commit()
+                return int(cursor.rowcount or 0)
+        return int(_retry_locked(write) or 0)
+
     def hold_post(self, post_id: int, *, error: str, retry_minutes: int = 60) -> None:
         """Return a claimed post to the queue while its publisher is disconnected."""
         next_attempt = (
@@ -1988,6 +2027,7 @@ class ContentAmplification:
                        SET next_attempt_at = NULL, last_error = '',
                            provider_status = CASE WHEN provider_status = 'HELD' THEN '' ELSE provider_status END
                        WHERE platform = ? AND status = 'queued'
+                         AND COALESCE(provider_status, '') != 'STEP_UP'
                          AND (provider_status = 'HELD' OR last_error LIKE 'Holding %')""",
                     (_text(platform).lower(),),
                 )

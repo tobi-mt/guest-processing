@@ -479,3 +479,70 @@ def test_auto_publish_worker_starts_for_direct_only_accounts_when_bundle_disable
         assert service._amplification_worker_thread.is_alive()
     finally:
         service.stop_amplification_publish_worker()
+
+
+def test_amplification_worker_holds_substack_step_up_in_queue(temp_db, monkeypatch):
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "substack-step-up-test-key")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "true")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "substack")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "1")
+    monkeypatch.delenv("BUNDLE_SOCIAL_API_KEY", raising=False)
+    monkeypatch.delenv("BUNDLE_SOCIAL_TEAM_ID", raising=False)
+    monkeypatch.delenv("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", raising=False)
+    service = GuestWebService(temp_db.db_path)
+    service.social_accounts.save(
+        platform="substack",
+        account_label="Substack @mirrortalk",
+        username="mirrortalk",
+        credentials={"session_cookie": "substack.sid=test"},
+    )
+    episode = _episode(service)
+    service.content_amplification.queue_auto_publish(
+        [{
+            "episode_id": episode["id"], "score": 95,
+            "drafts": {"substack": "Held Substack draft"},
+            "tracked_links": {"substack": "https://example.com/held?utm_source=substack"},
+        }],
+        allowed_platforms=["substack"], min_score=85, daily_limit=1,
+    )
+
+    def fail_step_up(*_args, **_kwargs):
+        raise RuntimeError(
+            "Substack requires a fresh identity confirmation before publishing; "
+            "complete the authenticator check and try again."
+        )
+
+    monkeypatch.setattr(service, "_direct_social_publish", fail_step_up)
+    service.start_amplification_publish_worker(interval_seconds=60)
+    try:
+        row = None
+        for _ in range(80):
+            with temp_db._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT id, status, provider_status, attempts, last_error, next_attempt_at "
+                    "FROM amplification_posts WHERE episode_id=?",
+                    (episode["id"],),
+                ).fetchone()
+            if row and row["provider_status"] == "STEP_UP":
+                break
+            time.sleep(0.05)
+    finally:
+        service.stop_amplification_publish_worker()
+    assert row is not None
+    assert row["status"] == "queued"
+    assert row["provider_status"] == "STEP_UP"
+    assert row["attempts"] == 0
+    assert "identity confirmation" in row["last_error"]
+    assert row["next_attempt_at"] is None
+    # Generic reconnect release must not release a step-up hold.
+    assert service.content_amplification.release_holds("substack") == 0
+    assert service.content_amplification.claim_due_posts(limit=5) == []
+    assert service.content_amplification.release_step_up_holds("substack") == 1
+    with temp_db._connect() as conn:
+        row = conn.execute(
+            "SELECT status, provider_status, last_error, next_attempt_at FROM amplification_posts WHERE id=?",
+            (int(row["id"]),),
+        ).fetchone()
+    assert row[0] == "queued" and row[1] == ""
+    assert row[2] == "" and row[3] is not None

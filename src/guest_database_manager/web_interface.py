@@ -228,6 +228,7 @@ EMAIL_FROM_NAME_ENV_VAR = "MIRROR_TALK_FROM_NAME"
 EMAIL_CC_ENV_VAR = "MIRROR_TALK_CC_EMAIL"
 EMAIL_ARCHIVE_BCC_ENV_VAR = "MIRROR_TALK_ARCHIVE_BCC_EMAIL"
 EMAIL_RESEND_WEBHOOK_SECRET_ENV_VAR = "MIRROR_TALK_RESEND_WEBHOOK_SECRET"
+NEWSLETTER_CRON_SECRET_ENV_VAR = "MIRROR_TALK_NEWSLETTER_CRON_SECRET"
 GOOGLE_CLIENT_ID_ENV_VAR = "MIRROR_TALK_GOOGLE_CLIENT_ID"
 GOOGLE_CLIENT_SECRET_ENV_VAR = "MIRROR_TALK_GOOGLE_CLIENT_SECRET"
 GOOGLE_REFRESH_TOKEN_ENV_VAR = "MIRROR_TALK_GOOGLE_REFRESH_TOKEN"
@@ -2034,6 +2035,11 @@ class GuestWebService:
                                     provider = "webhook"
                                     provider_status = "accepted"
                             except Exception as exc:
+                                if platform == "substack" and self.content_amplification.is_step_up_error(exc):
+                                    self.content_amplification.hold_post_for_step_up(
+                                        int(post["id"]), error=str(exc)[:500]
+                                    )
+                                    continue
                                 known_error = isinstance(
                                     exc,
                                     (BundleSocialError, PublisherError, requests.RequestException, ValueError),
@@ -13258,6 +13264,39 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid webhook event"})
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
+            return
+
+        if urlsplit(self.path).path == "/api/newsletter/automation/cron":
+            secret = os.environ.get(NEWSLETTER_CRON_SECRET_ENV_VAR, "").strip()
+            if not secret:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "Newsletter cron trigger is not configured"},
+                )
+                return
+            provided = str(self.headers.get("X-Newsletter-Cron-Secret") or "").strip()
+            if not provided or not hmac.compare_digest(provided, secret):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Unauthorized newsletter cron request"},
+                )
+                return
+            try:
+                content_length = int(self.headers.get("Content-Length", "0") or "0")
+            except (TypeError, ValueError):
+                content_length = 0
+            if 0 < content_length <= 10_000:
+                self.rfile.read(content_length)
+            try:
+                result = self.service.newsletter.run_automation(actor="newsletter-cron")
+            except Exception:
+                logger.exception("Newsletter cron trigger failed")
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "Newsletter automation failed"},
+                )
+                return
+            self._send_json(HTTPStatus.OK, result)
             return
 
         if urlsplit(self.path).path == "/api/newsletter/subscribe":
