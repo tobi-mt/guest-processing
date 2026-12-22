@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from html import escape as html_escape
@@ -2931,6 +2932,10 @@ class DiscordPublisher:
 # ---- Medium ---------------------------------------------------------------
 
 MEDIUM_GRAPHQL_URL = "https://medium.com/_/graphql"
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+)
 
 
 class MediumPublisher:
@@ -2951,6 +2956,7 @@ class MediumPublisher:
         )
         self.xsrf = _text(self.credentials.get("xsrf")) or values.get("xsrf") or values.get("x-xsrf-token") or ""
         self.cookie_header = raw if ("=" in raw and self.sid) else f"sid={self.sid}"
+        self.user_agent = _text(self.credentials.get("user_agent")) or BROWSER_USER_AGENT
         if not self.sid:
             raise PublisherError("A Medium session cookie is required.")
 
@@ -2958,9 +2964,10 @@ class MediumPublisher:
         headers = {
             "Cookie": self.cookie_header,
             "Accept": "application/json",
+            "Accept-Language": "en-GB,en;q=0.9",
             "Origin": "https://medium.com",
             "Referer": "https://medium.com/",
-            "User-Agent": "Mozilla/5.0",
+            "User-Agent": self.user_agent,
         }
         if operation:
             headers["graphql-operation"] = operation
@@ -3133,7 +3140,7 @@ class MediumPublisher:
 
 # ---- Substack -------------------------------------------------------------
 
-SUBSTACK_USER_AGENT = "Mozilla/5.0"
+SUBSTACK_USER_AGENT = BROWSER_USER_AGENT
 
 
 class SubstackPublisher:
@@ -3151,6 +3158,7 @@ class SubstackPublisher:
         self.cookie_header = _cookie_header(raw_cookie, single_name="substack.sid")
         if not self.cookie_header:
             raise PublisherError("A Substack session cookie is required.")
+        self.user_agent = _text(self.credentials.get("user_agent")) or BROWSER_USER_AGENT
         publication = (
             _text(self.credentials.get("publication"))
             .replace("https://", "")
@@ -3164,7 +3172,7 @@ class SubstackPublisher:
     def _headers(self, *, json_body: bool = False, referer: str = "") -> Dict[str, str]:
         headers = {
             "Cookie": self.cookie_header,
-            "User-Agent": SUBSTACK_USER_AGENT,
+            "User-Agent": self.user_agent,
             "Accept": "application/json",
             "Origin": "https://substack.com",
             "Referer": referer or "https://substack.com/",
@@ -3368,14 +3376,15 @@ class FlipboardPublisher:
         self.magazine_id = _text(self.credentials.get("magazine_id"))
         if not self.magazine_id:
             raise PublisherError("A Flipboard magazine ID is required.")
+        self.user_agent = _text(self.credentials.get("user_agent")) or BROWSER_USER_AGENT
         uid = _text(self.credentials.get("userid"))
         if not uid:
-            magazine_tail = self.magazine_id.rsplit(":m:", 1)
-            if len(magazine_tail) == 2 and magazine_tail[1].split("%")[0].isdigit():
-                uid = magazine_tail[1].split("%")[0]
-            else:
-                digits = "".join(character for character in (self.magazine_id.rsplit(":", 1)[-1]) if character.isdigit())
-                uid = digits
+            match = re.search(r"(?::|%3A)m(?::|%3A)(\d+)", self.magazine_id, flags=re.IGNORECASE)
+            if match:
+                uid = match.group(1)
+        if not uid:
+            tail = re.split(r"(?::|%3A)", self.magazine_id)[-1]
+            uid = "".join(character for character in tail if character.isdigit())
         if not uid:
             raise PublisherError("Flipboard magazine ID must include the owner user id.")
         self.userid = uid
@@ -3386,7 +3395,7 @@ class FlipboardPublisher:
         headers = {
             "Cookie": self.cookie_header,
             "Accept": "application/json",
-            "User-Agent": "Mozilla/5.0",
+            "User-Agent": self.user_agent,
             "Origin": "https://flipboard.com",
             "Referer": "https://flipboard.com/",
         }
