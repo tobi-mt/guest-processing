@@ -15,7 +15,17 @@ FRESH_WINDOW_DAYS = {"weekly": 10, "monthly": 36}
 FRESH_LIMIT = {"weekly": 2, "monthly": 3}
 RECOMMENDED_LIMIT = {"weekly": 3, "monthly": 3}
 LOVED_LIMIT = {"weekly": 2, "monthly": 2}
-FALLBACK_IMAGE_PATH = "/static/mirror-talk-logo.png"
+# Newsletter images must be served from a stable public CDN rather than the
+# Railway app, which can sleep/cold-start and reject HEAD requests. Pinning the
+# jsDelivr URL to a commit keeps the assets immutable and always reachable.
+NEWSLETTER_ASSET_BASE_URL = (
+    "https://cdn.jsdelivr.net/gh/tobi-mt/guest-processing@"
+    "0e3e1bc776c1720f25daff959b2e34e9d72afd83/"
+    "src/guest_database_manager/static"
+)
+HERO_IMAGE_URL = f"{NEWSLETTER_ASSET_BASE_URL}/newsletter-hero.gif"
+LOGO_IMAGE_URL = f"{NEWSLETTER_ASSET_BASE_URL}/mirror-talk-logo.png"
+FALLBACK_IMAGE_URL = LOGO_IMAGE_URL
 BOILERPLATE_RE = re.compile(r"become a paid subscriber:\s*https?://\S+", re.I)
 
 
@@ -153,7 +163,7 @@ def _pick_diverse(
 def _card(episode: Dict[str, Any], *, base_url: str, style: str = "standard") -> Dict[str, Any]:
     image_url = str(episode.get("rss_artwork_url") or "").strip()
     if not image_url.startswith("https://"):
-        image_url = f"{base_url.rstrip('/')}{FALLBACK_IMAGE_PATH}"
+        image_url = FALLBACK_IMAGE_URL
     return {
         "episode_id": int(episode["id"]),
         "title": episode["title"],
@@ -380,8 +390,8 @@ def _section_html(overline: str, heading: str, cards: list[Dict[str, Any]], *, q
 
 def render_issue_html(plan: Dict[str, Any], *, base_url: str) -> str:
     """Render a polished, email-client-safe HTML issue with animated hero art."""
-    hero_url = f"{base_url.rstrip('/')}/static/newsletter-hero.gif"
-    logo_url = f"{base_url.rstrip('/')}/static/mirror-talk-logo.png"
+    hero_url = HERO_IMAGE_URL
+    logo_url = LOGO_IMAGE_URL
     eyebrow = html.escape(plan["eyebrow"])
     headline = html.escape(plan["headline"])
     intro = html.escape(plan["intro"])

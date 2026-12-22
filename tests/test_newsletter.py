@@ -504,7 +504,11 @@ def test_intelligent_editorial_issue_plan_renders_rich_animated_html(temp_db):
     assert len(picks["fresh"]) == 2
     assert len(picks["recommended"]) == 3
     assert len(picks["loved"]) >= 1
-    assert "/static/newsletter-hero.gif" in preview["body_html"]
+    assert "cdn.jsdelivr.net/gh/tobi-mt/guest-processing@" in preview["body_html"]
+    assert "newsletter-hero.gif" in preview["body_html"]
+    assert "mirror-talk-logo.png" in preview["body_html"]
+    assert "https://guest-processing-production.up.railway.app/static/newsletter-hero.gif" not in preview["body_html"]
+    assert "https://guest-processing-production.up.railway.app/static/mirror-talk-logo.png" not in preview["body_html"]
     assert "/l/" in preview["body_html"] and "/newsletter" in preview["body_html"]
     assert "{{" not in preview["body_text"]
     assert "{{" not in preview["body_html"]

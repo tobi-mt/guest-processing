@@ -11470,6 +11470,25 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
 
+    def do_HEAD(self) -> None:  # noqa: N802
+        request_path = urlsplit(self.path).path
+        if request_path.startswith("/static/"):
+            self._serve_static(
+                request_path.removeprefix("/static/"), head_only=True,
+            )
+            return
+        if request_path == "/healthz":
+            body = b'{"status": "ok", "service": "guest-processing"}'
+            self.send_response(HTTPStatus.OK)
+            self._send_cors_headers(self.headers.get("Origin"))
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return
+        self.send_response(HTTPStatus.NOT_FOUND)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:  # noqa: N802
         request_path = urlsplit(self.path).path
 
@@ -15484,16 +15503,25 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
-    def _serve_static(self, relative_path: str, set_session_cookie: bool = False) -> None:
+    def _serve_static(
+        self, relative_path: str, set_session_cookie: bool = False, head_only: bool = False,
+    ) -> None:
         safe_path = (STATIC_DIR / relative_path).resolve()
         if not safe_path.is_file() or STATIC_DIR.resolve() not in safe_path.parents and safe_path != STATIC_DIR.resolve():
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Static file not found"})
+            if head_only:
+                self.send_response(HTTPStatus.NOT_FOUND)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Static file not found"})
             return
 
+        data = safe_path.read_bytes()
         content_type, _ = mimetypes.guess_type(safe_path.name)
         self.send_response(HTTPStatus.OK)
         self._send_cors_headers(self.headers.get("Origin"))
         self.send_header("Content-Type", content_type or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
         versioned = bool(self._query_params(self.path).get("v")) and safe_path.suffix.lower() not in {".html"}
         if versioned:
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
@@ -15504,7 +15532,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         if set_session_cookie and self._session_should_rotate():
             self._send_dashboard_session_cookies()
         self.end_headers()
-        self.wfile.write(safe_path.read_bytes())
+        if not head_only:
+            self.wfile.write(data)
 
     def _redirect(self, location: str, *, visitor_cookie: str = "") -> None:
         self.send_response(HTTPStatus.FOUND)

@@ -594,6 +594,24 @@ def test_versioned_assets_cache_but_private_api_does_not(monkeypatch, temp_db):
         assert "no-store" in private_api.headers["Cache-Control"]
 
 
+def test_static_assets_and_healthz_support_head(monkeypatch, temp_db):
+    with running_server(temp_db.db_path) as base_url:
+        head = requests.head(f"{base_url}/static/mirror-talk-logo.png", timeout=5)
+        get = requests.get(f"{base_url}/static/mirror-talk-logo.png", timeout=5)
+        missing_head = requests.head(f"{base_url}/static/does-not-exist.png", timeout=5)
+        health_head = requests.head(f"{base_url}/healthz", timeout=5)
+
+        assert head.status_code == 200
+        assert head.headers["Content-Type"] == "image/png"
+        assert int(head.headers["Content-Length"]) == len(get.content) > 0
+        assert head.content == b""
+        assert missing_head.status_code == 404
+        assert missing_head.content == b""
+        assert health_head.status_code == 200
+        assert int(health_head.headers["Content-Length"]) > 0
+        assert health_head.content == b""
+
+
 def test_viewer_session_cannot_write(monkeypatch, temp_db):
     configure_auth(monkeypatch, role="viewer")
     with running_server(temp_db.db_path) as base_url:
