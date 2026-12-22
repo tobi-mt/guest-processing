@@ -14,17 +14,31 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
-from zoneinfo import ZoneInfo
 
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.scheduling_intelligence import (
+    AUDIENCE_TZ_ENV,
+    BEST_TIME_PRIORS,
+    DEFAULT_AUDIENCE_TZ,
+    audience_timezone,
+    choose_best_slot,
+    release_window,
+    timing_insights as build_timing_insights,
+    to_utc,
+)
 from guest_database_manager.social_studio import (
     ACTIVE_PLATFORMS,
     MAX_CLIP_SECONDS,
     SocialStudio,
 )
 
-AUDIENCE_TZ_ENV = "MIRROR_TALK_AUDIENCE_TZ"
-DEFAULT_AUDIENCE_TZ = "Europe/Berlin"
+__all__ = [
+    "AUDIENCE_TZ_ENV",
+    "BEST_TIME_PRIORS",
+    "DEFAULT_AUDIENCE_TZ",
+    "audience_timezone",
+    "release_window",
+]
 
 GUEST_INITIALS = {
     "BB": "Ben Barbic",
@@ -46,19 +60,8 @@ GUEST_INITIALS = {
     "XB": "Xenia Brandstetter",
 }
 
-# Local audience hours, highest weight first, used until real metrics exist.
-BEST_TIME_PRIORS = {
-    "instagram": [(11, 1.0), (12, 0.9), (19, 1.05), (20, 1.1), (21, 0.95)],
-    "tiktok": [(11, 0.95), (12, 0.9), (18, 1.0), (19, 1.1), (20, 1.05), (21, 0.95)],
-    "youtube": [(15, 1.0), (16, 1.05), (17, 1.0), (18, 0.9)],
-    "facebook": [(9, 1.0), (10, 1.05), (11, 0.95), (19, 0.9)],
-    "threads": [(9, 1.0), (10, 1.0), (12, 1.05), (13, 1.0), (15, 0.95)],
-    "bluesky": [(9, 1.0), (10, 1.05), (11, 0.95), (13, 0.9)],
-    "linkedin": [(8, 1.0), (9, 1.1), (10, 1.0)],
-    "x": [(9, 1.0), (12, 1.05), (17, 0.95)],
-    "pinterest": [(20, 1.05), (21, 1.0), (22, 0.9)],
-}
-
+# Local audience hours and slot selection live in scheduling_intelligence.py so
+# the automatic ingest path and the manual release-window path use one model.
 CONFIDENCE_AUTO = 0.8
 # One clip per day is the target; a second cut is allowed when a guest has more
 # clips than release days.
@@ -69,14 +72,6 @@ _SCHEDULE_LOCK = threading.Lock()
 
 class SocialIngestError(ValueError):
     """A clip could not be accepted."""
-
-
-def audience_timezone() -> ZoneInfo:
-    name = os.environ.get(AUDIENCE_TZ_ENV, "").strip() or DEFAULT_AUDIENCE_TZ
-    try:
-        return ZoneInfo(name)
-    except Exception:  # pragma: no cover - invalid configuration falls back
-        return ZoneInfo(DEFAULT_AUDIENCE_TZ)
 
 
 def content_hash(path: str | Path, *, sample_bytes: int = 1024 * 1024) -> str:
@@ -103,12 +98,6 @@ def parse_topic(filename: str) -> str:
     stem = Path(str(filename or "")).stem
     _, _, topic = stem.partition(" - ")
     return " ".join((topic or stem).replace("_", " ").split()).strip()
-
-
-def release_window(release_day: date) -> list[date]:
-    """Release day through the following Monday, inclusive."""
-    ahead = (7 - release_day.weekday()) % 7 or 7
-    return [release_day + timedelta(days=offset) for offset in range(ahead + 1)]
 
 
 class SocialIngest:
@@ -644,26 +633,20 @@ class SocialIngest:
                 return day
         return None
 
+    def best_slot(self, conn: sqlite3.Connection, platform: str, day: date) -> Dict[str, Any]:
+        """Return the best local slot with its evidence provenance."""
+        return choose_best_slot(conn, platform, day)
+
     def best_hour(self, conn: sqlite3.Connection, platform: str, day: date) -> int:
-        learned = conn.execute(
-            """SELECT hour, learned, samples FROM social_time_slots
-               WHERE platform=? AND weekday=? AND samples >= 3 AND learned > 0.2
-               ORDER BY learned DESC LIMIT 1""",
-            (platform, day.weekday()),
-        ).fetchone()
-        if learned:
-            return int(learned[0])
-        priors = BEST_TIME_PRIORS.get(platform) or [(19, 1.0)]
-        # Rotate the starting point by weekday so identical platform sets vary.
-        index = day.weekday() % len(priors)
-        ordered = priors[index:] + priors[:index]
-        return int(max(ordered, key=lambda item: item[1])[0])
+        return int(self.best_slot(conn, platform, day)["hour"])
+
+    def timing_insights(self, *, platforms: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        with connect_database(self.db_path) as conn:
+            return build_timing_insights(conn, platforms=platforms)
 
     @staticmethod
     def _to_utc(day: date, hour: int, *, offset_minutes: int = 0) -> datetime:
-        local = datetime(day.year, day.month, day.day, hour % 24, offset_minutes % 60,
-                         tzinfo=audience_timezone())
-        return local.astimezone(timezone.utc)
+        return to_utc(day, hour, offset_minutes=offset_minutes)
 
     def learn_from_post(self, *, platform: str, posted_at: datetime, score: float) -> None:
         with connect_database(self.db_path) as conn:
@@ -687,3 +670,48 @@ class SocialIngest:
                  updated_at=CURRENT_TIMESTAMP""",
             (platform, local.weekday(), local.hour, max(0.0, min(2.0, float(score)))),
         )
+
+    def rebuild_slot_model_from_posts(self) -> Dict[str, Any]:
+        """Rebuild learned slots from distinct, actually measured published posts."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT id, platform, sent_at, metric_score
+                   FROM social_clip_posts
+                   WHERE status='posted' AND metrics_at IS NOT NULL
+                     AND sent_at IS NOT NULL AND metric_score IS NOT NULL
+                   ORDER BY sent_at, id"""
+            ).fetchall()
+            conn.execute("DELETE FROM social_time_slots")
+            learned_posts = 0
+            skipped = 0
+            for row in rows:
+                try:
+                    posted_at = datetime.fromisoformat(str(row["sent_at"]).replace("Z", "+00:00"))
+                    if posted_at.tzinfo is None:
+                        posted_at = posted_at.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    skipped += 1
+                    continue
+                platform = str(row["platform"] or "").strip().lower()
+                if not platform:
+                    skipped += 1
+                    continue
+                self.record_slot_result(
+                    conn,
+                    platform=platform,
+                    posted_at=posted_at,
+                    score=float(row["metric_score"] or 0.0),
+                )
+                learned_posts += 1
+            conn.commit()
+            slots = [dict(row) for row in conn.execute(
+                """SELECT platform, weekday, hour, learned, samples
+                   FROM social_time_slots ORDER BY platform, weekday, hour"""
+            ).fetchall()]
+        return {
+            "posts_learned": learned_posts,
+            "skipped": skipped,
+            "slot_cells": len(slots),
+            "timezone": str(audience_timezone()),
+        }

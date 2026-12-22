@@ -252,11 +252,18 @@ class GrowthLoops:
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                f"""SELECT arm, COUNT(*) AS samples, AVG(value) AS score
-                   FROM growth_signals
-                   WHERE domain='social' AND metric='score' AND arm != ''
-                     AND {measured}
-                   GROUP BY arm"""
+                f"""WITH latest AS (
+                       SELECT arm, value,
+                              ROW_NUMBER() OVER (
+                                PARTITION BY COALESCE(CAST(entity_id AS TEXT), 'row:' || id)
+                                ORDER BY created_at DESC, id DESC
+                              ) AS rn
+                       FROM growth_signals
+                       WHERE domain='social' AND metric='score' AND arm != ''
+                         AND {measured}
+                   )
+                   SELECT arm, COUNT(*) AS samples, AVG(value) AS score
+                   FROM latest WHERE rn=1 GROUP BY arm"""
             ).fetchall()
         min_samples = int(loop["min_samples"] or 3)
         updated = 0
@@ -309,13 +316,19 @@ class GrowthLoops:
             conn.row_factory = sqlite3.Row
             try:
                 rows = conn.execute(
-                    f"""SELECT arm, json_extract(meta_json, '$.style') AS style,
-                              COUNT(*) AS n, AVG(value) AS score
-                       FROM growth_signals
-                       WHERE domain='social' AND metric='score'
-                         AND json_extract(meta_json, '$.style') IS NOT NULL
-                         AND {measured}
-                       GROUP BY arm, style HAVING n >= 3"""
+                    f"""WITH latest AS (
+                           SELECT arm, json_extract(meta_json, '$.style') AS style, value,
+                                  ROW_NUMBER() OVER (
+                                    PARTITION BY COALESCE(CAST(entity_id AS TEXT), 'row:' || id)
+                                    ORDER BY created_at DESC, id DESC
+                                  ) AS rn
+                           FROM growth_signals
+                           WHERE domain='social' AND metric='score'
+                             AND json_extract(meta_json, '$.style') IS NOT NULL
+                             AND {measured}
+                       )
+                       SELECT arm, style, COUNT(*) AS n, AVG(value) AS score
+                       FROM latest WHERE rn=1 GROUP BY arm, style HAVING n >= 3"""
                 ).fetchall()
             except sqlite3.Error:
                 rows = []
@@ -349,14 +362,22 @@ class GrowthLoops:
                                 decisions += 1
             try:
                 experiment_rows = conn.execute(
-                    f"""SELECT json_extract(meta_json, '$.copy_arm') AS copy_arm,
-                               json_extract(meta_json, '$.art_arm') AS art_arm,
-                               json_extract(meta_json, '$.timing_arm') AS timing_arm,
-                               value
-                        FROM growth_signals
-                        WHERE domain='social' AND metric='score'
-                          AND {measured}
-                          AND created_at >= datetime('now', '-30 days')"""
+                    f"""WITH latest AS (
+                           SELECT json_extract(meta_json, '$.copy_arm') AS copy_arm,
+                                  json_extract(meta_json, '$.art_arm') AS art_arm,
+                                  json_extract(meta_json, '$.timing_arm') AS timing_arm,
+                                  value,
+                                  ROW_NUMBER() OVER (
+                                    PARTITION BY COALESCE(CAST(entity_id AS TEXT), 'row:' || id)
+                                    ORDER BY created_at DESC, id DESC
+                                  ) AS rn
+                           FROM growth_signals
+                           WHERE domain='social' AND metric='score'
+                             AND {measured}
+                             AND created_at >= datetime('now', '-30 days')
+                       )
+                       SELECT copy_arm, art_arm, timing_arm, value
+                       FROM latest WHERE rn=1"""
                 ).fetchall()
             except sqlite3.Error:
                 experiment_rows = []

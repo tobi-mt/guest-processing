@@ -18,6 +18,26 @@
   display: none !important;
 }
 
+.timing-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.timing-card {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 0.85rem;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.timing-card h3 { margin: 0.1rem 0 0.35rem; }
+.timing-card h3 small { font-size: 0.72rem; color: var(--muted); font-weight: 500; }
+.timing-card p { margin: 0.3rem 0; }
+.timing-card details { margin-top: 0.4rem; }
+.timing-card ul { margin: 0.4rem 0 0; padding-left: 1.1rem; font-size: 0.78rem; line-height: 1.6; }
+
 /* ------------------------------------------------------------------ hero */
 
 .social-hero {

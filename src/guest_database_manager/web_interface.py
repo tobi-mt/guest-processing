@@ -2447,24 +2447,28 @@ class GuestWebService:
                 replies=counts["replies"],
                 score=score,
             )
-            self.social_ingest.learn_from_post(
-                platform=str(post["platform"]), posted_at=posted_at, score=score
-            )
-            local = posted_at.astimezone(audience_timezone())
-            self.growth_loops.record_signal(
-                domain="social",
-                entity_type="social_post",
-                entity_id=int(post["id"]),
-                metric="score",
-                value=score,
-                arm=f"{post['platform']}|{local.weekday()}|{local.hour}",
-                source=str(post["platform"]),
-                meta={
-                    "style": str(post.get("experiment_arm") or "default"),
-                    "experiment_arm": str(post.get("experiment_arm") or ""),
-                    **signal_meta,
-                },
-            )
+            if not post.get("slot_learned_at"):
+                # Feed the timing model exactly once per published post so daily
+                # metric refreshes cannot masquerade as independent samples.
+                self.social_ingest.learn_from_post(
+                    platform=str(post["platform"]), posted_at=posted_at, score=score
+                )
+                local = posted_at.astimezone(audience_timezone())
+                self.growth_loops.record_signal(
+                    domain="social",
+                    entity_type="social_post",
+                    entity_id=int(post["id"]),
+                    metric="score",
+                    value=score,
+                    arm=f"{post['platform']}|{local.weekday()}|{local.hour}",
+                    source=str(post["platform"]),
+                    meta={
+                        "style": str(post.get("experiment_arm") or "default"),
+                        "experiment_arm": str(post.get("experiment_arm") or ""),
+                        **signal_meta,
+                    },
+                )
+                self.social_studio.mark_slot_learned(int(post["id"]))
             measured += 1
         return measured
 
@@ -12217,6 +12221,18 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
                 return
             self._send_json(HTTPStatus.OK, self.service.social_studio.library())
+            return
+
+        if request_path == "/api/social/timing":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            raw_platforms = self._query_params(self.path).get("platforms", "")
+            platforms = [item.strip().lower() for item in raw_platforms.split(",") if item.strip()]
+            self._send_json(
+                HTTPStatus.OK,
+                self.service.social_ingest.timing_insights(platforms=platforms or None),
+            )
             return
 
         if request_path == "/api/podcast-insights":

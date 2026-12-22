@@ -2724,6 +2724,21 @@ class SchemaManager:
             )
 
     @staticmethod
+    def _migration_070_slot_learning_once(conn: sqlite3.Connection) -> None:
+        """Learn each clip's timing signal once instead of counting daily refreshes."""
+        SchemaManager._add_column_if_missing(
+            conn, "social_clip_posts", "slot_learned_at", "TIMESTAMP"
+        )
+        # Existing measured posts already fed the timing model in earlier
+        # releases; mark them as learned so refreshes cannot inflate samples.
+        conn.execute(
+            """UPDATE social_clip_posts
+               SET slot_learned_at = COALESCE(metrics_at, sent_at)
+               WHERE slot_learned_at IS NULL
+                 AND status = 'posted' AND metrics_at IS NOT NULL"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2798,6 +2813,7 @@ class SchemaManager:
             (67, "newsletter_engagement", SchemaManager._migration_067_newsletter_engagement),
             (68, "social_cta_experiment", SchemaManager._migration_068_social_cta_experiment),
             (69, "delivery_retries", SchemaManager._migration_069_delivery_retries),
+            (70, "slot_learning_once", SchemaManager._migration_070_slot_learning_once),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

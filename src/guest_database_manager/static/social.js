@@ -521,6 +521,23 @@
     }
   });
 
+  async function loadTimingIntelligence() {
+    const target = $('#timing-intelligence');
+    if (!target) return;
+    try {
+      const payload = await request('/api/social/timing');
+      const platforms = payload.platforms || [];
+      if (!platforms.length) {
+        target.innerHTML = '<p class="empty-state">No timing model data yet.</p>';
+        return;
+      }
+      const sourceLabel = {weekday_learned: 'Learned by weekday', platform_learned: 'Pooled platform evidence', prior: 'Audience prior'};
+      target.innerHTML = `<p class="field-hint">${escape(payload.evidence_note || '')} · ${escape(payload.timezone || '')} · ${Number(payload.learned_slots || 0)}/${Number(payload.model_rows || 0)} learned slots</p><div class="timing-grid">${platforms.map((item) => `<article class="timing-card"><p class="eyebrow">${escape(labels[item.platform] || item.platform)}</p><h3>${escape(item.local_time || '')} <small>local</small></h3><p class="field-hint">${escape(sourceLabel[item.source] || item.source)} · ${escape(item.confidence)}${Number(item.samples || 0) ? ` · ${Number(item.samples)} measured` : ''}</p><p>${escape(item.reason || '')}</p><details><summary>Next 7 days</summary><ul>${(item.week_ahead || []).map((day) => `<li>${escape(day.date)} · ${escape(day.local_time)} · ${escape(sourceLabel[day.source] || day.source)}</li>`).join('')}</ul></details></article>`).join('')}</div>`;
+    } catch (error) {
+      target.textContent = error.message;
+    }
+  }
+
   async function load() {
     library = await request('/api/social/library');
     renderStats();
@@ -530,6 +547,7 @@
     renderNextPost();
     await loadAccounts();
     await loadAutopilot();
+    await loadTimingIntelligence();
   }
 
   async function openSchedule(clipId) {

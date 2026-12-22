@@ -9,11 +9,17 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.scheduling_intelligence import (
+    audience_timezone,
+    choose_best_slot,
+    release_window as shared_release_window,
+    to_utc,
+)
 from guest_database_manager.social_text import clean_post_text, plain_line
 
 PUBLIC_BASE = (
@@ -260,10 +266,7 @@ class SocialStudio:
     @staticmethod
     def release_window(release_day: date) -> list[date]:
         """One post per day from release through the following Monday."""
-        days_ahead = (7 - release_day.weekday()) % 7
-        if days_ahead == 0:
-            days_ahead = 7
-        return [release_day + timedelta(days=offset) for offset in range(days_ahead + 1)]
+        return shared_release_window(release_day)
 
     def schedule_clip(
         self,
@@ -334,7 +337,17 @@ class SocialStudio:
         start_date: Optional[date] = None,
         actor: str,
     ) -> Dict[str, Any]:
-        """Assign the guest's next short clips one per day through the following Monday."""
+        """Assign the guest's next short clips one per day through the following Monday.
+
+        Each platform gets its own confidence-aware best local hour from the
+        shared scheduling model, converted to UTC. This is the same model used
+        by automatic clip intake, so manual booking cannot silently bypass
+        learned timing.
+        """
+        requested = [str(platform).strip().lower() for platform in platforms]
+        requested = [platform for platform in dict.fromkeys(requested) if platform in PLATFORM_LIMITS]
+        if not requested:
+            raise SocialStudioError("Choose at least one supported platform.")
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
             episode = conn.execute(
@@ -353,22 +366,128 @@ class SocialStudio:
                    ORDER BY id LIMIT ?""",
                 (int(episode["id"]), MAX_CLIP_SECONDS, len(window)),
             ).fetchall()]
+            plan: list[tuple[Dict[str, Any], date, str, datetime, Dict[str, Any]]] = []
+            for clip, post_day in zip(clips, window):
+                same_day = int(conn.execute(
+                    """SELECT COUNT(DISTINCT p.clip_id) FROM social_clip_posts p
+                       JOIN social_clips c ON c.id = p.clip_id
+                       WHERE lower(c.guest_name)=lower(?)
+                         AND substr(p.scheduled_for, 1, 10)=?
+                         AND p.status IN ('scheduled', 'sending', 'posted')""",
+                    (str(episode["guest_name"]), post_day.isoformat()),
+                ).fetchone()[0] or 0)
+                for index, platform in enumerate(requested):
+                    slot = choose_best_slot(conn, platform, post_day)
+                    hour = (int(slot["hour"]) + 6 * same_day) % 24
+                    moment = to_utc(post_day, hour, offset_minutes=index * 7)
+                    plan.append((clip, post_day, platform, moment, slot))
         if not clips:
             raise SocialStudioError("No unscheduled short clips are ready for this guest.")
-        created = []
-        for clip, post_day in zip(clips, window):
-            moment = datetime.combine(post_day, time(9, 0), tzinfo=timezone.utc)
+        created_by_clip: Dict[int, Dict[str, Any]] = {}
+        timing_plan: list[Dict[str, Any]] = []
+        for clip, post_day, platform, moment, slot in plan:
             result = self.schedule_clip(
-                int(clip["id"]), platforms=platforms, scheduled_for=moment, actor=actor
+                int(clip["id"]), platforms=[platform], scheduled_for=moment, actor=actor
             )
-            created.append({"clip_id": clip["id"], "date": post_day.isoformat(), "posts": result["created"]})
+            entry = created_by_clip.setdefault(
+                int(clip["id"]),
+                {"clip_id": int(clip["id"]), "date": post_day.isoformat(), "posts": []},
+            )
+            entry["posts"].extend(result.get("created") or [])
+            timing_plan.append({
+                "clip_id": int(clip["id"]),
+                "date": post_day.isoformat(),
+                "platform": platform,
+                "scheduled_for": moment.isoformat(),
+                "local_hour": int(slot["hour"]),
+                "source": slot["source"],
+                "confidence": slot["confidence"],
+                "samples": int(slot.get("samples") or 0),
+            })
+        created = list(created_by_clip.values())
         return {
             "guest": episode["guest_name"],
             "release_date": release_day.isoformat(),
             "window": [day.isoformat() for day in window],
             "clips_scheduled": len(created),
             "created": created,
+            "timing_plan": timing_plan,
             "actor": actor,
+        }
+
+    def retime_pending_slots(
+        self,
+        *,
+        only_after: Optional[datetime] = None,
+        limit: int = 500,
+    ) -> Dict[str, Any]:
+        """Re-align future scheduled posts to the current learned/prior slot model."""
+        now = datetime.now(timezone.utc)
+        threshold = only_after or (now + timedelta(minutes=10))
+        if threshold.tzinfo is None:
+            threshold = threshold.replace(tzinfo=timezone.utc)
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = [dict(row) for row in conn.execute(
+                """SELECT p.id, p.clip_id, p.platform, p.scheduled_for, c.guest_name
+                   FROM social_clip_posts p
+                   JOIN social_clips c ON c.id = p.clip_id
+                   WHERE p.status='scheduled' AND p.scheduled_for > ?
+                   ORDER BY p.id LIMIT ?""",
+                (threshold.astimezone(timezone.utc).isoformat(), max(1, int(limit))),
+            ).fetchall()]
+            groups: Dict[tuple[int, str], list[Dict[str, Any]]] = {}
+            for row in rows:
+                day = str(row.get("scheduled_for") or "")[:10]
+                groups.setdefault((int(row["clip_id"]), day), []).append(row)
+            updated = []
+            for (clip_id, day_text), group in groups.items():
+                try:
+                    post_day = date.fromisoformat(day_text)
+                except ValueError:
+                    continue
+                platform_order = list(PLATFORM_LIMITS)
+                group.sort(key=lambda item: (
+                    platform_order.index(str(item["platform"]))
+                    if str(item["platform"]) in platform_order else len(platform_order),
+                    int(item["id"]),
+                ))
+                for index, row in enumerate(group):
+                    platform = str(row["platform"]).lower()
+                    if platform not in PLATFORM_LIMITS:
+                        continue
+                    slot = choose_best_slot(conn, platform, post_day)
+                    moment = to_utc(post_day, int(slot["hour"]), offset_minutes=index * 7)
+                    if moment <= now + timedelta(minutes=5):
+                        continue
+                    current_text = str(row.get("scheduled_for") or "")
+                    try:
+                        current = datetime.fromisoformat(current_text)
+                        if current.tzinfo is None:
+                            current = current.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        current = None
+                    if current is not None and abs((moment - current.astimezone(timezone.utc)).total_seconds()) < 60:
+                        continue
+                    conn.execute(
+                        "UPDATE social_clip_posts SET scheduled_for=? WHERE id=? AND status='scheduled'",
+                        (moment.isoformat(), int(row["id"])),
+                    )
+                    updated.append({
+                        "id": int(row["id"]),
+                        "clip_id": clip_id,
+                        "platform": platform,
+                        "from": current_text,
+                        "to": moment.isoformat(),
+                        "source": slot["source"],
+                        "confidence": slot["confidence"],
+                    })
+            conn.commit()
+        return {
+            "checked": len(rows),
+            "updated": len(updated),
+            "changes": updated[:100],
+            "timezone": str(audience_timezone()),
         }
 
     # --------------------------------------------------------------- publishing
@@ -450,23 +569,42 @@ class SocialStudio:
         return [dict(row) for row in rows]
 
     def posts_needing_metrics(self, *, limit: int = 10) -> list[Dict[str, Any]]:
-        """Posted clips old enough to measure and not measured in the last day."""
+        """Posted clips within the 14-day measurement window needing a fresh read.
+
+        Unlearned posts go first so new timing evidence is never starved by
+        daily refreshes of already-measured posts.
+        """
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
             rows = conn.execute(
                 """SELECT p.id, p.platform, p.provider_post_id, p.sent_at, p.experiment_arm,
-                          p.metric_score, c.guest_name, c.topic
+                          p.metric_score, p.metrics_at, p.slot_learned_at,
+                          c.guest_name, c.topic
                    FROM social_clip_posts p
                    JOIN social_clips c ON c.id = p.clip_id
                    WHERE p.status='posted'
                      AND p.provider_post_id != ''
                      AND p.sent_at IS NOT NULL
                      AND p.sent_at <= datetime('now', '-6 hours')
+                     AND p.sent_at >= datetime('now', '-14 days')
                      AND (p.metrics_at IS NULL OR p.metrics_at <= datetime('now', '-1 day'))
-                   ORDER BY p.sent_at LIMIT ?""",
+                   ORDER BY CASE WHEN p.slot_learned_at IS NULL THEN 0 ELSE 1 END,
+                            p.sent_at
+                   LIMIT ?""",
                 (max(1, int(limit)),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def mark_slot_learned(self, post_id: int) -> None:
+        """Record that a post's one independent timing observation was captured."""
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE social_clip_posts
+                   SET slot_learned_at = COALESCE(slot_learned_at, CURRENT_TIMESTAMP)
+                   WHERE id=?""",
+                (int(post_id),),
+            )
+            conn.commit()
 
     def record_metrics(
         self, post_id: int, *, likes: int, reposts: int, replies: int, score: float
