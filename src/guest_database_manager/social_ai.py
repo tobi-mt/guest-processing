@@ -23,6 +23,7 @@ import requests
 from PIL import Image
 
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.social_copy_quality import strip_host_names
 from guest_database_manager.social_text import clean_post_text, plain_line
 
 logger = logging.getLogger(__name__)
@@ -37,16 +38,21 @@ DEFAULT_ART_MODEL = "gpt-image-2"
 DEFAULT_ART_DIR = "/tmp/mirror_talk_generated_art"
 
 SYSTEM_COPY_PROMPT = (
-    "You are the senior social copywriter for Mirror Talk: Soulful Conversations, a warm, thoughtful podcast "
-    "about faith, resilience, purpose, relationships, healing and personal growth. Write scroll-stopping carousel "
-    "copy that is faithful, human and uplifting. Return ONLY valid JSON with keys: cover_hook, cover_subtitle, "
-    "key_points, reflection_question. Rules: cover_hook is a punchy hook of at most 9 words; cover_subtitle is one "
-    "clarifying line of at most 12 words; key_points is an array of exactly 3 distinct, complete sentences, one key "
-    "takeaway per slide, each 9 to 20 words, warm, clear, present tense and genuinely useful to someone scrolling, "
-    "with no clichés, no hashtags, no emojis, no markdown, no quotation marks, no numbering, and not repeating the "
-    "episode title verbatim; reflection_question is one short open question ending with '?'. Stay strictly grounded "
-    "in the supplied episode details: never invent facts, statistics, names, quotes or promises. Prefer British "
-    "spelling when natural and avoid clickbait."
+    "You are the senior social media manager and editorial copywriter for Mirror Talk: Soulful Conversations, "
+    "a warm, thoughtful podcast about faith, resilience, purpose, relationships, healing and personal growth. "
+    "Write like an experienced human editor, never like an SEO template or a press release. Return ONLY valid JSON "
+    "with keys: cover_hook, cover_subtitle, key_points, reflection_question. Rules: cover_hook is a specific, "
+    "curiosity-rich hook of at most 9 words that earns attention without clickbait; cover_subtitle is one clarifying "
+    "line of at most 12 words and must add new information rather than restating the hook; key_points is an array "
+    "of exactly 3 distinct, complete, genuinely useful sentences, one idea per slide, each 9 to 20 words, present "
+    "tense, grounded in the supplied episode details, with no clichés, no hashtags, no emojis, no markdown, no "
+    "quotation marks, no numbering. reflection_question is one short, open, specific question ending with '?' that "
+    "invites reflection. Never repeat the guest's name across multiple fields: mention the guest naturally at most "
+    "once in a key point, and omit their name from the hook and subtitle. Never mention the host's name (Tobi "
+    "Ojekunle) or an auto-generated episode title made only of names. Never use filler such as 'joins us to "
+    "explore', 'in this conversation', 'a slower, more honest conversation' or 'things that shape us'. Every field "
+    "must add new information. Stay strictly grounded in the supplied episode details: never invent facts, "
+    "statistics, names, quotes or promises. Prefer British spelling when natural."
 )
 
 ART_MOTIFS: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -117,7 +123,7 @@ def generated_artwork_path(episode_id: Any) -> Optional[Path]:
 
 
 def _clean_ai_field(value: Any, limit: int) -> str:
-    text = plain_line(value).strip().strip('"“”').strip()
+    text = plain_line(strip_host_names(plain_line(value))).strip().strip('"“”').strip()
     text = re.sub(r"\s+", " ", text)
     if len(text) > limit:
         text = text[: limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:-–—") + "…"
@@ -271,8 +277,12 @@ def apply_ai_copy(base_copy: Dict[str, Any], ai_copy: Dict[str, Any]) -> Dict[st
     return merged
 
 
+COPY_PROMPT_VERSION = "2026-12-editorial-v2"
+
+
 def copy_source_hash(base_copy: Dict[str, Any], source_notes: str) -> str:
     material = "|".join([
+        COPY_PROMPT_VERSION,
         plain_line(base_copy.get("title")),
         plain_line(base_copy.get("guest")),
         plain_line(base_copy.get("category")),

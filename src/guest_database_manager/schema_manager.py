@@ -2739,6 +2739,18 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_071_episode_page_context(conn: sqlite3.Connection) -> None:
+        """Cache editorial context fetched from published episode pages."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS episode_page_context (
+                episode_id INTEGER PRIMARY KEY,
+                source_url TEXT NOT NULL,
+                context_json TEXT NOT NULL,
+                fetched_at REAL NOT NULL
+            )"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2814,6 +2826,7 @@ class SchemaManager:
             (68, "social_cta_experiment", SchemaManager._migration_068_social_cta_experiment),
             (69, "delivery_retries", SchemaManager._migration_069_delivery_retries),
             (70, "slot_learning_once", SchemaManager._migration_070_slot_learning_once),
+            (71, "episode_page_context", SchemaManager._migration_071_episode_page_context),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

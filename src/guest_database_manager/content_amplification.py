@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 from html import escape as html_escape
+import json
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,16 @@ from guest_database_manager.db_connection import connect_database
 from guest_database_manager.episode_planner import build_episode_copy_assist
 from guest_database_manager.podcast_insights import PodcastInsights
 from guest_database_manager.media_packs import caption_limit, media_pack, media_pack_brief
+from guest_database_manager.social_copy_quality import (
+    clean_episode_title,
+    context_source_notes,
+    contains_any_name,
+    display_guest_name,
+    fetch_show_notes_context,
+    is_name_only_title,
+    strip_host_names,
+    tidy_caption,
+)
 from guest_database_manager.publish_reliability import (
     MAX_PUBLISH_ATTEMPTS,
     classify_publish_error,
@@ -58,6 +69,107 @@ from guest_database_manager.social_text import clean_post_text, plain_line
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
+
+
+_CATEGORY_FALLBACK_BODIES = (
+    ("healing", "An honest conversation about healing, boundaries and beginning again."),
+    ("health", "A grounded conversation about caring for your body, mind and energy."),
+    ("wellbeing", "A grounded conversation about caring for your body, mind and energy."),
+    ("personal development", "A grounded conversation about growth, confidence and the small choices that change how we show up."),
+    ("spirit", "A thoughtful conversation about faith, doubt and what it means to belong."),
+    ("faith", "A thoughtful conversation about faith, doubt and what it means to belong."),
+    ("relationship", "A thoughtful conversation about love, connection and showing up for each other."),
+    ("love", "A thoughtful conversation about love, connection and showing up for each other."),
+    ("leader", "A practical conversation about leading with clarity, courage and care."),
+    ("business", "A candid conversation about building something meaningful without losing yourself."),
+    ("entrepreneur", "A candid conversation about building something meaningful without losing yourself."),
+    ("purpose", "A thoughtful conversation about purpose, courage and the choices that shape a life."),
+    ("resilience", "A grounded conversation about resilience, recovery and beginning again."),
+)
+
+
+def _category_fallback_body(category: str) -> str:
+    key = plain_line(category).casefold()
+    for needle, sentence in _CATEGORY_FALLBACK_BODIES:
+        if needle in key:
+            return sentence
+    return "A thoughtful conversation about the moments that shape how we live and relate to one another."
+
+
+def _truncate_words(text: Any, limit: int) -> str:
+    value = plain_line(text)
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    cut = value[: max(1, limit - 1)].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
+    cut = cut or value[: max(1, limit - 1)].rstrip()
+    return f"{cut}…" if cut else value[:limit]
+
+
+def _fit_sentence_to_limit(text: Any, limit: int) -> str:
+    """Keep complete sentences/clauses when trimming copy to an available budget."""
+    value = plain_line(text)
+    if limit <= 0 or not value:
+        return ""
+    if len(value) <= limit:
+        return value
+    first = _raw_sentences(value)[0].strip() if _raw_sentences(value) else value
+    if len(first) <= limit:
+        return first
+    for separator in ("; ", " — ", ", and ", " and ", ", "):
+        index = first.rfind(separator, 0, limit)
+        if index >= 24:
+            cut = first[:index].rstrip(" ,;:-–—")
+            if cut and not re.search(r"[.!?]$", cut):
+                cut += "."
+            if len(cut) <= limit:
+                return cut
+    return _truncate_words(first, limit)
+
+
+def _pack_caption(
+    *,
+    head: str = "",
+    body: str = "",
+    credit: str = "",
+    cta: str = "",
+    tags: str = "",
+    limit: int = 0,
+    separator: str = "\n\n",
+) -> str:
+    """Join caption sections and trim flexible middle sections to fit a limit."""
+    order = ("head", "body", "credit", "cta", "tags")
+    values = {"head": head, "body": body, "credit": credit, "cta": cta, "tags": tags}
+
+    def joined(current: Dict[str, str]) -> str:
+        return separator.join(
+            current[key].strip() for key in order if current.get(key, "").strip()
+        ).strip()
+
+    text = joined(values)
+    if limit <= 0 or len(text) <= limit:
+        return text
+    for key in ("body", "credit", "head"):
+        if len(text) <= limit:
+            break
+        if not values[key].strip():
+            continue
+        without = dict(values)
+        without[key] = ""
+        occupied = len(joined(without))
+        available = limit - occupied - len(separator)
+        if available >= 24:
+            if key == "body":
+                values[key] = _fit_sentence_to_limit(values[key], available)
+            else:
+                values[key] = _truncate_words(values[key], available)
+        else:
+            values[key] = ""
+        text = joined(values)
+    if len(text) > limit:
+        text = _truncate_words(text, limit)
+    return text
 
 
 def _retry_locked(operation: Callable[[], Any], *, attempts: int = 4) -> Any:
@@ -101,16 +213,8 @@ FALLBACK_KEY_POINTS = (
 
 
 def _clean_episode_title(title: str, guest_raw: str) -> str:
-    """Remove guest suffixes, "Guest:" prefixes and show branding from a title."""
-    value = plain_line(title) or "Mirror Talk"
-    if guest_raw:
-        escaped = re.escape(guest_raw)
-        value = re.sub(rf"\s*[\(\[]\s*(?:with\s+)?{escaped}\s*[\)\]]\s*$", "", value, flags=re.I)
-        value = re.sub(rf"\s*[-–—:|]?\s*with\s+{escaped}\s*$", "", value, flags=re.I)
-        value = re.sub(rf"^{escaped}\s*[:\-–—]\s*", "", value, flags=re.I)
-    value = re.sub(r"\s*[|·–—]\s*Mirror Talk.*$", "", value, flags=re.I)
-    value = re.sub(r"\s+", " ", value).strip(" -–—:|,")
-    return value or plain_line(title) or "Mirror Talk"
+    """Remove names, suffixes, show branding and name-only shells from a title."""
+    return clean_episode_title(title, guest_raw)
 
 
 def _split_cover_title(title: str) -> tuple[str, str]:
@@ -128,15 +232,39 @@ def _split_cover_title(title: str) -> tuple[str, str]:
             left, right = value[:index].strip(), value[index + len(sep) :].strip()
         if len(left) >= 8 and len(right) >= 10:
             return left, right
+    if len(value) > 46:
+        for sep in (" about ", " to ", " that ", " because "):
+            index = value.casefold().find(sep)
+            if index < 0:
+                continue
+            left = value[:index].strip()
+            right = value[index + len(sep):].strip()
+            if len(left) >= 18 and len(right) >= 8:
+                return left, right
     return value, ""
 
 
-def _split_sentences(text: str) -> list[str]:
-    """Split plain text into complete, readable sentences."""
-    sentences: list[str] = []
+def _raw_sentences(text: str) -> list[str]:
+    protected = plain_line(text)
+    protected = re.sub(r"\b([A-Z])\.(?=\s+[A-Z])", lambda match: match.group(1) + "§", protected)
+    protected = re.sub(
+        r"\b(Dr|Mr|Mrs|Ms|Prof|St|vs|etc|Jr|Sr|No)\.",
+        lambda match: match.group(1) + "§",
+        protected,
+        flags=re.IGNORECASE,
+    )
     pattern = r"""(?<=[.!?])\s+(?=[A-Z0-9'‘“"£$])"""
-    for raw in re.split(pattern, plain_line(text)):
-        sentence = re.sub(r"\s+", " ", raw).strip()
+    return [
+        re.sub(r"\s+", " ", raw.replace("§", ".")).strip()
+        for raw in re.split(pattern, protected)
+        if raw.strip()
+    ]
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split plain text into complete sentences without cutting initials/abbreviations."""
+    sentences: list[str] = []
+    for sentence in _raw_sentences(text):
         if len(sentence) < 24 or len(sentence) > 380:
             continue
         if not re.search(r"[A-Za-z]{3}", sentence):
@@ -269,6 +397,8 @@ def _insight_score(sentence: str) -> int:
         score -= 8
     if re.match(r"^[A-Z][a-z]+ [A-Z][a-z]+,\s+(?:known as|host of|author of|founder)", sentence):
         score -= 2
+    if re.search(r"(?i)\bjoins (?:us|mirror talk)\b|\bsits down with\b", sentence):
+        score -= 4
     if key.startswith(("together, we explore",)):
         score += 1
     return score
@@ -282,11 +412,12 @@ def _key_points(
     title: str,
     guest_raw: str,
     needed: int = 3,
+    priority_sentences: Optional[list[str]] = None,
 ) -> list[str]:
     """Return up to ``needed`` distinct, complete key ideas for carousel slides."""
     candidates: list[tuple[int, int, str]] = []
 
-    def add(value: str, order: int) -> None:
+    def add(value: str, order: int, bonus: int = 0) -> None:
         text = _polish_key_point(value)
         if len(text) < 26 or len(text) > 245:
             return
@@ -295,13 +426,17 @@ def _key_points(
             return
         if any(existing[2].casefold() == key for existing in candidates):
             return
-        candidates.append((_insight_score(text), order, text))
+        candidates.append((_insight_score(text) + bonus, order, text))
 
-    for index, sentence in enumerate(editorial):
-        add(sentence, index)
-    next_order = len(editorial)
+    next_order = 0
+    for sentence in priority_sentences or []:
+        add(sentence, next_order, bonus=8)
+        next_order += 1
+    for sentence in editorial:
+        add(sentence, next_order)
+        next_order += 1
     for bullet in _bullet_points(raw_description):
-        add(_polish_bullet(bullet), next_order)
+        add(_polish_bullet(bullet), next_order, bonus=4)
         next_order += 1
     if len(candidates) < needed:
         for field in ("summary", "social_caption"):
@@ -422,6 +557,123 @@ class ContentAmplification:
 
     def episode_record(self, episode_id: int) -> Optional[Dict[str, Any]]:
         return self._episode_records([int(episode_id)]).get(int(episode_id))
+
+    PAGE_CONTEXT_TTL_SECONDS = 7 * 24 * 60 * 60
+    PAGE_CONTEXT_ERROR_TTL_SECONDS = 2 * 60 * 60
+
+    def _episode_page_context(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Return cached editorial context parsed from the published episode page."""
+        source_url = _text(record.get("show_notes_url") or record.get("public_episode_url"))
+        if not source_url.startswith(("http://", "https://")):
+            return {}
+        try:
+            episode_id = int(record.get("id") or 0)
+        except (TypeError, ValueError):
+            episode_id = 0
+        now = time.time()
+        if episode_id:
+            try:
+                with connect_database(self.db_path) as conn:
+                    row = conn.execute(
+                        """SELECT source_url, context_json, fetched_at
+                           FROM episode_page_context WHERE episode_id = ?""",
+                        (episode_id,),
+                    ).fetchone()
+            except sqlite3.Error:
+                row = None
+            if row and str(row[0]) == source_url:
+                try:
+                    cached = json.loads(str(row[1]) or "{}")
+                    age = now - float(row[2] or 0)
+                    ttl = self.PAGE_CONTEXT_TTL_SECONDS if cached else self.PAGE_CONTEXT_ERROR_TTL_SECONDS
+                    if age < ttl:
+                        return cached if isinstance(cached, dict) else {}
+                except (TypeError, ValueError):
+                    pass
+        context = fetch_show_notes_context(source_url, guest_name=record.get("guest_name"))
+        if not isinstance(context, dict):
+            context = {}
+        if episode_id:
+            try:
+                with connect_database(self.db_path) as conn:
+                    conn.execute(
+                        """INSERT INTO episode_page_context
+                           (episode_id, source_url, context_json, fetched_at)
+                           VALUES (?, ?, ?, ?)
+                           ON CONFLICT(episode_id) DO UPDATE SET
+                             source_url=excluded.source_url,
+                             context_json=excluded.context_json,
+                             fetched_at=excluded.fetched_at""",
+                        (
+                            episode_id,
+                            source_url,
+                            json.dumps(context, ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                    conn.commit()
+            except sqlite3.Error:
+                pass
+        return context
+
+    @staticmethod
+    def _needs_page_context(record: Dict[str, Any], guest_raw: str) -> bool:
+        source_url = _text(record.get("show_notes_url") or record.get("public_episode_url"))
+        if not source_url:
+            return False
+        cleaned_title = ContentAmplification._preferred_episode_title(record, guest_raw)
+        description = clean_post_text(record.get("published_description"))
+        return (
+            not cleaned_title
+            or is_name_only_title(record.get("episode_title") or "", guest_raw)
+            or len(description) < 70
+        )
+
+    @staticmethod
+    def _preferred_episode_title(record: Dict[str, Any], guest_raw: str) -> str:
+        for field in ("published_title", "episode_title", "working_title"):
+            cleaned = clean_episode_title(record.get(field) or "", guest_raw)
+            if cleaned and not is_name_only_title(cleaned, guest_raw):
+                return cleaned
+        return ""
+
+    def _enrich_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Add published-page context to sparse episode records for copywriting."""
+        enriched = dict(record or {})
+        guest_raw = plain_line(enriched.get("guest_name"))
+        if guest_raw and not plain_line(enriched.get("guest_display_name")):
+            enriched["guest_display_name"] = display_guest_name(guest_raw)
+        context: Dict[str, Any] = {}
+        cached_context = enriched.get("page_context")
+        if isinstance(cached_context, dict) and cached_context:
+            context = dict(cached_context)
+        elif self._needs_page_context(enriched, guest_raw):
+            context = self._episode_page_context(enriched)
+        if not context:
+            return enriched
+        page_title = _text(context.get("title"))
+        description = clean_post_text(enriched.get("published_description"))
+        current_title = self._preferred_episode_title(enriched, guest_raw)
+        raw_episode_title = _text(enriched.get("episode_title"))
+        if page_title and (
+            not current_title
+            or is_name_only_title(raw_episode_title, guest_raw)
+            or len(description) < 70
+        ):
+            enriched["episode_title"] = page_title
+            enriched["published_title"] = page_title
+        if len(description) < 70:
+            combined = context_source_notes(context, limit=3000)
+            if combined:
+                enriched["published_description"] = combined
+        if context.get("guest_display"):
+            enriched["guest_display_name"] = display_guest_name(context["guest_display"])
+        if context.get("hook"):
+            enriched["copy_hook"] = _text(context["hook"])
+        if context.get("question"):
+            enriched["copy_question"] = _text(context["question"])
+        enriched["page_context"] = context
+        return enriched
 
     @staticmethod
     def episode_destination(record: Dict[str, Any]) -> str:
@@ -554,6 +806,7 @@ class ContentAmplification:
         experiment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Plain, grounded, non-repeating copy for the illustrated carousel."""
+        record = self._enrich_record(record)
         experiment = experiment or {}
         copy_arm = plain_line(experiment.get("copy_arm")).lower()
         if copy_arm not in EXPERIMENT_COPY_ARMS:
@@ -565,17 +818,21 @@ class ContentAmplification:
             _text(record.get("published_title"))
             or _text(record.get("working_title"))
             or _text(record.get("episode_title"))
-        ) or "Mirror Talk"
+        ) or ""
         guest_raw = plain_line(record.get("guest_name"))
-        is_series = self._is_series_guest(guest_raw)
-        guest = "" if is_series else guest_raw
-        title = _clean_episode_title(raw_title, guest_raw)
-        cover_hook, cover_subtitle = _split_cover_title(title)
+        guest_display = plain_line(record.get("guest_display_name")) or display_guest_name(guest_raw)
+        is_series = self._is_series_guest(guest_raw or guest_display)
+        guest = "" if is_series else guest_display
         category = plain_line(record.get("category"))
+        title = clean_episode_title(raw_title, guest_raw) or self._preferred_episode_title(record, guest_raw)
+        if not title:
+            title = f"Conversations on {category}" if category else "Mirror Talk"
+        cover_hook, cover_subtitle = _split_cover_title(title)
         topic = plain_line(record.get("topic"))
         editorial = _editorial_sentences(record.get("published_description"))
         if not editorial and topic and topic.casefold() != title.casefold():
-            editorial = _split_sentences(topic)
+            topic_clean = clean_episode_title(topic, guest_raw)
+            editorial = _split_sentences(topic_clean) if topic_clean else []
 
         release_text = str(record.get("release_date") or "")[:10]
         try:
@@ -596,8 +853,31 @@ class ContentAmplification:
         summary = plain_line(copy_assist.get("summary"))
         social = plain_line(copy_assist.get("social_caption"))
         raw_quote = plain_line(copy_assist.get("quote_pull"))
-
-        story = _trim_story_chars(editorial, 310)
+        page_context = record.get("page_context") if isinstance(record.get("page_context"), dict) else {}
+        context_bullets = [
+            plain_line(item) for item in (page_context.get("bullets") or [])
+            if plain_line(item)
+        ][:4]
+        hook_value = plain_line(record.get("copy_hook"))
+        if hook_value:
+            cleaned_editorial = []
+            for sentence in editorial:
+                value = strip_host_names(sentence)
+                if value.casefold() == hook_value.casefold():
+                    continue
+                value = re.sub(r"\bjoins Mirror Talk to share\b", "shares", value, flags=re.IGNORECASE)
+                value = re.sub(r"\bjoins us to explore\b", "explores", value, flags=re.IGNORECASE)
+                if guest_raw and guest_display:
+                    value = re.sub(
+                        rf"\b{re.escape(guest_raw)}\b",
+                        guest_display,
+                        value,
+                        flags=re.IGNORECASE,
+                    )
+                cleaned_editorial.append(_polish_sentence(value))
+            story = _trim_story_chars(cleaned_editorial or editorial, 310)
+        else:
+            story = _trim_story_chars(editorial, 310)
         if not story:
             for candidate in (social, summary):
                 if not candidate:
@@ -612,15 +892,19 @@ class ContentAmplification:
                     story = _polish_sentence(cleaned)
                     break
         if not story:
-            story = "A slower, more honest conversation about the things that shape us."
+            story = _category_fallback_body(category)
         story = _polish_sentence(story)
 
-        # A complete, polished transcript quote remains a nice supporting line
-        # for the SVG card; carousel slides use one key idea per image.
+        # A complete, polished transcript or published-page quote is a strong
+        # supporting line for the SVG card; carousel slides use one key idea each.
         quote_is_verbatim = False
         quote_text = ""
-        if raw_quote:
-            candidate = _polish_sentence(raw_quote).strip().strip("“”\"'")
+        quote_candidates = [raw_quote] if raw_quote else []
+        quote_candidates.extend(page_context.get("quotes") or [])
+        for candidate_source in quote_candidates:
+            if not candidate_source:
+                continue
+            candidate = _polish_sentence(str(candidate_source)).strip().strip("“”\"'")
             words = candidate.split()
             if (
                 re.search(r"""[.!?][”"']?$""", candidate)
@@ -630,16 +914,21 @@ class ContentAmplification:
             ):
                 quote_text = candidate
                 quote_is_verbatim = True
+                break
         key_points = _key_points(
             editorial, record.get("published_description"), copy_assist,
             title=title, guest_raw=guest_raw, needed=3,
+            priority_sentences=context_bullets,
         )
         if not quote_text:
             quote_text = next(
                 (point for point in key_points if point.casefold() not in story.casefold()),
                 key_points[0],
             )
-        reflection = reflection_question(category, " ".join([title, topic, category, story] + key_points))
+        page_question = plain_line(record.get("copy_question"))
+        reflection = page_question or reflection_question(
+            category, " ".join([title, topic, category, story] + key_points)
+        )
         episode_id = int(record.get("id") or 0)
         raw_description = record.get("published_description")
         source_notes = " ".join(editorial + _bullet_points(raw_description)).strip()
@@ -1994,85 +2283,298 @@ class ContentAmplification:
         if normalized_cta not in EXPERIMENT_CTA_ARMS:
             normalized_cta = "listen_only"
         subscribe_cta = normalized_cta == "subscribe_alerts"
-        guest_raw = plain_line(guest_name)
-        guest_key = " ".join(re.sub(r"[^a-z0-9 ]+", " ", guest_raw.casefold()).split())
-        is_series = guest_key in cls.SERIES_GUEST_LABELS
-        guest = "" if is_series else guest_raw
-        title = plain_line(title) or "Mirror Talk"
-        category = plain_line(category)
-        summary = plain_line(copy_assist.get("summary"))
-        social = plain_line(copy_assist.get("social_caption"))
-        quote = plain_line(copy_assist.get("quote_pull"))
-        description = plain_line(episode.get("published_description") or episode.get("topic"))
-
-        def clean_sentence(value: str, limit: int = 220) -> str:
-            value = re.sub(r"^new on mirror talk:\s*", "", value, flags=re.I).strip()
-            value = re.sub(rf"^{re.escape(guest_raw)}\s+joins us\s+(to\s+)?", "", value, flags=re.I)
-            value = value.replace("Confessions Series joins us to ", "This Confessions Series episode explores ")
-            value = re.sub(r"\s+", " ", value).strip()
-            if len(value) > limit:
-                value = value[: limit - 1].rsplit(" ", 1)[0].rstrip(" ,.;") + "…"
-            return value
-
-        editorial = _editorial_sentences(episode.get("published_description"))
-        quote_clean = _polish_sentence(quote).strip("“”\"'")
-        quote_valid = bool(
-            quote_clean
-            and re.search(r"""[.!?][”"']?$""", quote_clean)
-            and 6 <= len(quote_clean.split()) <= 34
-            and not _BOILERPLATE_SENTENCE_RE.search(quote_clean)
+        episode = dict(episode or {})
+        guest_raw_input = plain_line(guest_name) or plain_line(episode.get("guest_name"))
+        guest_display = display_guest_name(
+            plain_line(episode.get("guest_display_name")) or guest_raw_input
         )
-        if quote_valid:
-            hook_source = quote_clean
-        elif editorial:
-            hook_source = editorial[0]
+        guest_key = " ".join(
+            re.sub(r"[^a-z0-9 ]+", " ", (guest_display or guest_raw_input).casefold()).split()
+        )
+        is_series = guest_key in cls.SERIES_GUEST_LABELS
+        guest = "" if is_series else guest_display
+        raw_title = plain_line(title) or plain_line(
+            episode.get("published_title") or episode.get("episode_title") or ""
+        )
+        clean_title = clean_episode_title(raw_title, guest_raw_input)
+        if not clean_title and guest_raw_input:
+            clean_title = clean_episode_title(raw_title, guest_display)
+        if not clean_title:
+            for candidate in (episode.get("published_title"), episode.get("episode_title")):
+                cleaned_candidate = clean_episode_title(candidate or "", guest_raw_input)
+                if cleaned_candidate:
+                    clean_title = cleaned_candidate
+                    break
+        category = plain_line(category)
+        editorial = _editorial_sentences(episode.get("published_description"))
+        if not editorial:
+            topic_raw = plain_line(episode.get("topic"))
+            topic_clean = clean_episode_title(topic_raw, guest_raw_input) if topic_raw else ""
+            if topic_clean:
+                editorial = _split_sentences(topic_clean)
+        summary_raw = plain_line(copy_assist.get("summary"))
+        social_raw = plain_line(copy_assist.get("social_caption"))
+        quote_raw = plain_line(copy_assist.get("quote_pull"))
+        engagement_question = plain_line(episode.get("copy_question"))
+
+        def tidy_sentence(value: Any) -> str:
+            text = strip_host_names(value)
+            text = re.sub(r"https?://\S+|www\.\S+", "", text)
+            text = re.sub(r"^new on mirror talk:\s*", "", text, flags=re.IGNORECASE)
+            text = re.sub(r"^(?:in this conversation|in this episode),?\s*", "", text, flags=re.IGNORECASE)
+            text = re.sub(r"^this week on mirror talk[:,]?\s*", "", text, flags=re.IGNORECASE)
+            if guest_raw_input:
+                escaped = re.escape(guest_raw_input)
+                text = re.sub(
+                    rf"^{escaped}\s+joins us\s+(?:to\s+)?(?:explore\s+)?",
+                    "",
+                    text,
+                    flags=re.IGNORECASE,
+                )
+                text = re.sub(rf"^{escaped}\s+joins\s+", "", text, flags=re.IGNORECASE)
+            text = re.sub(r"\bjoins us to explore\b", "explores", text, flags=re.IGNORECASE)
+            text = re.sub(
+                r"\bjoins (?:us|mirror talk) to (?:share|discuss|explore)\b",
+                "shares",
+                text,
+                flags=re.IGNORECASE,
+            )
+            text = re.sub(r"\bjoins us for\b", "on", text, flags=re.IGNORECASE)
+            if guest_display:
+                text = re.sub(
+                    rf"^with\s+{re.escape(guest_display)}\b[.:,]?\s*",
+                    "",
+                    text,
+                    flags=re.IGNORECASE,
+                )
+                text = re.sub(
+                    rf"^{re.escape(guest_display)}\s+joins us\s+(?:to\s+)?(?:explore\s+)?",
+                    "",
+                    text,
+                    flags=re.IGNORECASE,
+                )
+            text = re.sub(r"\s+", " ", text).strip(" ,;:-–—")
+            if text:
+                text = text[0].upper() + text[1:]
+            if text and not re.search(r"""[.!?][”"']?$""", text):
+                text += "."
+            return _polish_sentence(text)
+
+        def clean_hook(value: Any) -> str:
+            text = tidy_sentence(value).strip("“”\"'")
+            text = re.sub(r"^new on mirror talk:\s*", "", text, flags=re.IGNORECASE)
+            return _polish_sentence(text)
+
+        def hook_is_usable(value: str) -> bool:
+            if not value or len(value) < 12 or len(value.split()) < 3:
+                return False
+            if len(value.split()) > 40:
+                return False
+            low = value.casefold()
+            if _BOILERPLATE_SENTENCE_RE.search(value):
+                return False
+            if "joins us" in low or "joins mirror talk" in low:
+                return False
+            if low in {"a thoughtful conversation.", "a conversation worth sharing."}:
+                return False
+            return True
+
+        quote_candidate = _polish_sentence(quote_raw).strip("“”\"'")
+        quote_words = quote_candidate.split()
+        quote_valid = bool(
+            quote_candidate
+            and re.search(r"""[.!?][”"']?$""", quote_candidate)
+            and 6 <= len(quote_words) <= 34
+            and not _BOILERPLATE_SENTENCE_RE.search(quote_candidate)
+        )
+        hook_candidates = [
+            plain_line(episode.get("copy_hook")),
+            plain_line(copy_assist.get("hook")),
+            quote_candidate if quote_valid else "",
+            *editorial,
+            social_raw,
+            summary_raw,
+            clean_title,
+        ]
+        hook = ""
+        for candidate in hook_candidates:
+            if not candidate:
+                continue
+            cleaned = clean_hook(candidate)
+            if hook_is_usable(cleaned):
+                hook = _truncate_words(cleaned, 210)
+                break
+        if not hook:
+            hook = _category_fallback_body(category)
+
+        cleaned_editorial: list[str] = []
+        for sentence in editorial:
+            value = tidy_sentence(sentence)
+            if not value or value.casefold() == hook.casefold():
+                continue
+            if _BOILERPLATE_SENTENCE_RE.search(value):
+                continue
+            if len(value.split()) < 5:
+                continue
+            if value not in cleaned_editorial:
+                cleaned_editorial.append(value)
+        if hook.rstrip().endswith("?"):
+            statements = [s for s in cleaned_editorial if not s.rstrip().endswith("?")]
+            questions = [s for s in cleaned_editorial if s.rstrip().endswith("?")]
+            ordered_body = statements + questions
         else:
-            hook_source = description or social or summary or title
-        hook = clean_sentence(hook_source, 210)
-        if is_series:
-            body = ""
-        elif editorial:
-            remaining = [
-                sentence for sentence in editorial
-                if sentence.casefold() not in hook.casefold()
-                and hook.casefold() not in sentence.casefold()
-            ]
-            body = clean_sentence(_trim_story_chars(remaining or editorial, 260), 260)
-        else:
-            body = clean_sentence(social or summary or description, 240)
-        if body.casefold() == hook.casefold():
-            body = ""
-        body = re.sub(rf"^{re.escape(title)}[.!:]?\s*", "", body, flags=re.I)
-        if body.casefold().startswith(title[:40].casefold()) and ". " in body:
-            body = body.split(". ", 1)[1]
-        body = re.sub(r"\bexplores explore\b", "explores", body)
-        body = re.sub(r"\s+", " ", body).strip()
+            ordered_body = list(cleaned_editorial)
+        if guest and contains_any_name(hook, guest):
+            preferred_body = [s for s in ordered_body if not contains_any_name(s, guest)]
+            if preferred_body:
+                ordered_body = preferred_body
+        consolidated: list[str] = []
+        prefix_index: dict[str, int] = {}
+        for sentence in ordered_body:
+            norm = re.sub(r"\s+", " ", sentence.casefold())
+            prefix = norm[:60]
+            if prefix and prefix in prefix_index:
+                index = prefix_index[prefix]
+                if len(sentence) > len(consolidated[index]):
+                    consolidated[index] = sentence
+                continue
+            if prefix:
+                prefix_index[prefix] = len(consolidated)
+            consolidated.append(sentence)
+        ordered_body = consolidated
+        chosen_sentences: list[str] = []
+        seen_prefixes: set[str] = set()
+        total = 0
+        for sentence in ordered_body:
+            norm = re.sub(r"\s+", " ", sentence.casefold())
+            if norm in {s.casefold() for s in chosen_sentences}:
+                continue
+            prefix = norm[:64]
+            if prefix and prefix in seen_prefixes:
+                continue
+            if hook.casefold().startswith(prefix[:40]) or (
+                prefix[:40] and prefix[:40] in hook.casefold()
+            ):
+                continue
+            if (
+                guest
+                and contains_any_name(sentence, guest)
+                and any(contains_any_name(chosen, guest) for chosen in chosen_sentences)
+            ):
+                continue
+            candidate_len = len(sentence)
+            if chosen_sentences and total + 1 + candidate_len > 260:
+                continue
+            if not chosen_sentences and candidate_len > 250:
+                sentence = _truncate_words(sentence, 250)
+            chosen_sentences.append(sentence)
+            seen_prefixes.add(prefix)
+            total += len(sentence) + 1
+            if len(chosen_sentences) >= 2:
+                break
+        body = _polish_sentence(" ".join(chosen_sentences)) if chosen_sentences else ""
         if not body:
-            body = "A slower, more honest conversation about the things that shape us."
+            for candidate in (summary_raw, social_raw):
+                value = plain_line(candidate)
+                value = re.sub(r"^new on mirror talk:\s*", "", value, flags=re.IGNORECASE)
+                if clean_title:
+                    value = re.sub(
+                        rf"^{re.escape(clean_title)}[.!:]?\s*",
+                        "",
+                        value,
+                        flags=re.IGNORECASE,
+                    )
+                if guest_raw_input:
+                    escaped = re.escape(guest_raw_input)
+                    value = re.sub(
+                        rf"^{escaped}\s+joins us\s+(?:to\s+)?(?:explore\s+)?",
+                        "",
+                        value,
+                        flags=re.IGNORECASE,
+                    )
+                    value = re.sub(
+                        rf"^{escaped}\s+(?:explores|shares)\s+",
+                        "",
+                        value,
+                        flags=re.IGNORECASE,
+                    )
+                if is_series and guest_raw_input:
+                    value = re.sub(
+                        rf"\b{re.escape(guest_raw_input)}\b\s*",
+                        "",
+                        value,
+                        flags=re.IGNORECASE,
+                    )
+                value = tidy_sentence(value)
+                value = re.sub(r"^with\s+\S+(?:\s+\S+){0,3}[.:]?\s*", "", value, flags=re.IGNORECASE)
+                if len(value.split()) >= 4 and value.casefold() != hook.casefold():
+                    body = _truncate_words(value, 220)
+                    break
+        if not body or body.casefold() == hook.casefold():
+            body = _category_fallback_body(category)
+        body = tidy_sentence(body) or _category_fallback_body(category)
+        if guest and contains_any_name(hook, guest) and contains_any_name(body, guest):
+            without_name = re.sub(rf"\b{re.escape(guest)}\b", "", body, flags=re.IGNORECASE)
+            without_name = re.sub(r"\s+", " ", without_name).strip(" ,;:-–—")
+            if len(without_name.split()) >= 4:
+                body = without_name[0].upper() + without_name[1:]
+
+        series_line = f"A {guest_raw_input} episode of Mirror Talk." if is_series else ""
+        guest_mentioned = bool(guest and (contains_any_name(hook, guest) or contains_any_name(body, guest)))
+        credit = series_line or (f"With {guest}." if guest and not guest_mentioned else "")
 
         category_label = _text(category)
-        category_tag = "#" + "".join(part for part in category_label.title() if part.isalnum()) if category_label else ""
+        category_tag = (
+            "#" + "".join(part for part in category_label.title() if part.isalnum())
+            if category_label else ""
+        )
+        topic_tags: list[str] = []
+        keyword_sources = [
+            ("faith", "#Faith"),
+            ("worship", "#Faith"),
+            ("belong", "#Belonging"),
+            ("communit", "#Community"),
+            ("curiosit", "#Curiosity"),
+            ("connection", "#Connection"),
+            ("forgive", "#Forgiveness"),
+            ("self-compassion", "#SelfCompassion"),
+            ("boundar", "#Boundaries"),
+            ("burnout", "#Burnout"),
+            ("anxiety", "#MentalHealth"),
+            ("purpose", "#Purpose"),
+            ("confidence", "#Confidence"),
+            ("resilien", "#Resilience"),
+            ("leader", "#Leadership"),
+            ("business", "#Business"),
+            ("relations", "#Relationships"),
+            ("love", "#Love"),
+            ("parent", "#Parenting"),
+            ("health", "#Wellness"),
+            ("sleep", "#Sleep"),
+            ("grief", "#Grief"),
+            ("growth", "#Growth"),
+        ]
+        keyword_text = " ".join([clean_title, hook, body, category]).casefold()
+        for needle, tag in keyword_sources:
+            if needle in keyword_text and tag not in topic_tags:
+                topic_tags.append(tag)
         base_tags = ["#MirrorTalk"]
-        if category_tag:
+        if category_tag and category_tag not in base_tags:
             base_tags.append(category_tag)
-        base_tags.append("#SoulfulConversations")
+        for tag in topic_tags:
+            if tag not in base_tags:
+                base_tags.append(tag)
         if is_series:
-            series_tag = "#" + "".join(part for part in guest_raw.title() if part.isalnum())
+            series_tag = "#" + "".join(part for part in guest_raw_input.title() if part.isalnum())
             if series_tag and series_tag not in base_tags:
                 base_tags.append(series_tag)
-        theme_tags = {
-            "healing": "#Healing", "spirituality": "#FaithAndGrowth", "relationships": "#Relationships",
-            "personal development": "#PersonalGrowth", "leadership": "#Leadership",
-            "entrepreneurship": "#Entrepreneurship", "health": "#Wellbeing",
-        }
-        if category_label.casefold() in theme_tags and theme_tags[category_label.casefold()] not in base_tags:
-            base_tags.append(theme_tags[category_label.casefold()])
+        if "#SoulfulConversations" not in base_tags:
+            base_tags.append("#SoulfulConversations")
 
-        def hashtags(limit: int) -> str:
-            return " ".join(base_tags[:limit])
+        def tags(platform: str) -> str:
+            count = int(media_pack(platform).get("hashtag_count") or 0)
+            return " ".join(base_tags[:count]) if count > 0 else ""
 
-        series_line = f"A {guest_raw} episode of Mirror Talk." if is_series else (f"with {guest}" if guest else "")
-        guest_line = "" if is_series else (f"With {guest}." if guest else "")
         episode_id = int(episode.get("id") or 0)
 
         def short_link(platform: str) -> str:
@@ -2099,167 +2601,183 @@ class ContentAmplification:
         link_discord = _with_cta_arm(short_link("discord"), normalized_cta)
         link_newsletter = _with_cta_arm(short_link("guest"), normalized_cta)
 
+        headline = clean_title or hook.rstrip(".")
+        if len(headline) > 140:
+            headline = _truncate_words(headline, 140)
+        question_line = engagement_question if engagement_question and engagement_question.casefold() not in body.casefold() else ""
+        body_with_question = body + (f"\n\n{question_line}" if question_line else "")
+
         instagram_cta = (
             "🎧 Listen to the full conversation and subscribe for episode alerts — link in bio."
             if subscribe_cta else "🎧 Listen to the full conversation — link in bio."
         )
-        instagram_parts = [f"“{hook}”" if hook and not hook.startswith("“") else hook]
-        identity_line = series_line if is_series else guest_line
-        if identity_line:
-            instagram_parts.append(identity_line)
-        if body:
-            instagram_parts.append(body)
-        instagram_parts.append(instagram_cta)
-        instagram = "\n\n".join(part for part in instagram_parts if part) + f"\n\n{hashtags(4)}"
+        instagram = _pack_caption(
+            head=hook, body=body, credit=credit, cta=instagram_cta,
+            tags=tags("instagram"), limit=caption_limit("instagram"),
+        )
 
         tiktok_cta = (
             "Listen + subscribe for episode alerts — link in bio."
             if subscribe_cta else "Full conversation — link in bio."
         )
-        tiktok_parts = [hook, guest_line or series_line, tiktok_cta]
-        tiktok = "\n\n".join(part for part in tiktok_parts if part) + f"\n\n{hashtags(3)}"
+        tiktok = _pack_caption(
+            head=hook, body=body, credit=credit, cta=tiktok_cta,
+            tags=tags("tiktok"), limit=caption_limit("tiktok"),
+        )
 
-        identity_line = series_line if is_series else guest_line
-        linkedin_body = body or (
-            f"A grounded conversation about {category_label.lower() if category_label else 'the human questions behind the work'}."
-        )
         linkedin_cta = (
-            f"If this topic is close to your work, listen here and subscribe for episode alerts: {link_linkedin}"
-            if subscribe_cta else f"If this topic is close to your work, listen here: {link_linkedin}"
+            f"If this conversation resonates, listen here and subscribe for episode alerts: {link_linkedin}"
+            if subscribe_cta else f"Listen to the full conversation: {link_linkedin}"
         )
-        linkedin = (
-            f"{hook}\n\n"
-            + (f"{identity_line}\n\n" if identity_line else "")
-            + f"{linkedin_body}\n\n"
-            f"{linkedin_cta}\n\n"
-            f"{hashtags(3)}"
+        linkedin = _pack_caption(
+            head=hook, body=body_with_question, credit=credit, cta=linkedin_cta,
+            tags=tags("linkedin"), limit=caption_limit("linkedin"),
         )
+
         facebook_cta = (
             f"Listen and subscribe for episode alerts: {link_facebook}"
-            if subscribe_cta else f"Listen here: {link_facebook}"
+            if subscribe_cta else f"Listen to the full conversation: {link_facebook}"
         )
-        facebook_parts = [hook, series_line or guest_line, body, facebook_cta]
-        facebook = "\n\n".join(part for part in facebook_parts if part) + f"\n\n{hashtags(3)}"
+        facebook = _pack_caption(
+            head=hook, body=body_with_question, credit=credit, cta=facebook_cta,
+            tags=tags("facebook"), limit=caption_limit("facebook"),
+        )
+
         threads_cta = (
             f"Listen + subscribe for episode alerts: {link_threads}"
             if subscribe_cta else f"Listen: {link_threads}"
         )
-        threads_parts = [hook, series_line or guest_line, body[:160] if body else "", threads_cta]
-        threads = "\n\n".join(part for part in threads_parts if part) + f"\n\n{hashtags(2)}"
-        bluesky_suffix = (
-            f" Listen + subscribe for alerts: {link_bluesky} #MirrorTalk"
-            if subscribe_cta else f" Listen: {link_bluesky} #MirrorTalk"
+        threads = _pack_caption(
+            head=hook, body=body_with_question, credit=credit, cta=threads_cta,
+            tags=tags("threads"), limit=caption_limit("threads"),
         )
-        bluesky_prefix = " ".join(f"{hook} {series_line or guest_line} {body[:70] if body else ''}".split())
-        bluesky = (bluesky_prefix[: max(0, 300 - len(bluesky_suffix))].rstrip() + bluesky_suffix)[:300]
-        x_suffix = (
-            f" Listen + subscribe for alerts: {link_x}"
-            if subscribe_cta else f" Listen: {link_x}"
+
+        def compact_post(cta: str, tag_text: str, limit: int) -> str:
+            body_sentences = _raw_sentences(body) if body else []
+            first_sentence = body_sentences[0].strip() if body_sentences else ""
+            fixed = " ".join(part for part in (cta, tag_text) if part)
+            available = limit - len(hook) - 1 - len(fixed) - (1 if fixed else 0)
+            candidates = []
+            if first_sentence and available >= 35:
+                fitted = _fit_sentence_to_limit(first_sentence, available)
+                if fitted:
+                    candidates.append(" ".join([hook, fitted, fixed]).strip())
+            if credit:
+                candidates.append(" ".join(part for part in (hook, credit, cta, tag_text) if part))
+            candidates.append(" ".join(part for part in (hook, cta, tag_text) if part))
+            for candidate in candidates:
+                if len(candidate) <= limit:
+                    return candidate
+            return _pack_caption(head=hook, cta=cta, tags=tag_text, limit=limit, separator=" ")
+
+        bluesky_cta = (
+            f"Listen + subscribe for episode alerts: {link_bluesky}"
+            if subscribe_cta else f"Listen: {link_bluesky}"
         )
-        x_thread = (hook[: max(0, 280 - len(x_suffix))].rstrip() + x_suffix)[:280]
+        bluesky = compact_post(bluesky_cta, tags("bluesky"), caption_limit("bluesky"))
+
+        x_cta = (
+            f"Listen + subscribe for episode alerts: {link_x}"
+            if subscribe_cta else f"Listen: {link_x}"
+        )
+        x_thread = compact_post(x_cta, "", caption_limit("x"))
+
         youtube_cta = (
             f"Listen or watch, and subscribe for episode alerts: {link_youtube}"
             if subscribe_cta else f"Listen or watch: {link_youtube}"
         )
-        youtube = (
-            f"{title}\n\n"
-            f"{body or summary or hook}\n\n"
-            f"{series_line + ' ' if series_line else ''}"
-            f"{youtube_cta}\n\n"
-            "Mirror Talk: Soulful Conversations explores faith, resilience, purpose, relationships, "
-            "healing, and personal growth through honest, human conversations."
+        youtube = _pack_caption(
+            head=headline,
+            body=body,
+            credit=credit,
+            cta=(
+                f"{youtube_cta}\n\nMirror Talk: Soulful Conversations explores faith, "
+                "resilience, purpose, relationships, healing and personal growth through "
+                "honest, human conversations."
+            ),
+            tags=tags("youtube"),
+            limit=caption_limit("youtube"),
         )
+
         newsletter_cta = (
             f"Listen and subscribe for episode alerts: {link_newsletter}"
             if subscribe_cta else f"Listen: {link_newsletter}"
         )
-        newsletter = (
-            f"{hook}\n\n"
-            f"{body or summary}\n\n"
-            f"{newsletter_cta}"
+        newsletter = _pack_caption(
+            head=hook, body=body, credit=credit, cta=newsletter_cta,
+            limit=caption_limit("newsletter"),
         )
+
         wordpress_cta = (
-            f"Listen to the full conversation with {guest or 'our guest'} and subscribe for episode alerts: {link_wordpress}"
-            if subscribe_cta else f"Listen to the full conversation with {guest or 'our guest'}: {link_wordpress}"
+            f"Listen to the full conversation and subscribe for episode alerts: {link_wordpress}"
+            if subscribe_cta else f"Listen to the full conversation: {link_wordpress}"
         )
-        wordpress = (
-            f"{hook}\n\n"
-            f"{body or summary}\n\n"
-            f"{series_line + ' ' if series_line else ''}"
-            f"{wordpress_cta}"
-        ).strip()
+        wordpress = _pack_caption(
+            head=headline, body=body, credit=credit, cta=wordpress_cta,
+            limit=caption_limit("wordpress"),
+        )
+
         pinterest_cta = (
             f"Save this pin and subscribe for episode alerts. Listen: {link_pinterest}"
             if subscribe_cta else f"Save this pin and listen to the full conversation: {link_pinterest}"
         )
-        pinterest = (
-            f"{hook}\n\n"
-            f"{series_line + ' ' if series_line else ''}{guest_line + ' ' if guest_line else ''}"
-            f"{body or summary}\n\n"
-            f"{pinterest_cta}\n\n"
-            f"{hashtags(3)}"
-        ).strip()[:500]
+        pinterest = _pack_caption(
+            head=hook, body=body, credit=credit, cta=pinterest_cta,
+            tags=tags("pinterest"), limit=caption_limit("pinterest"),
+        )
+
         tumblr_cta = (
             f"Listen and subscribe for episode alerts: {link_tumblr}"
             if subscribe_cta else f"Listen to the full conversation: {link_tumblr}"
         )
-        tumblr = (
-            f"{hook}\n\n"
-            f"{body or summary}\n\n"
-            f"{series_line + ' ' if series_line else ''}"
-            f"{tumblr_cta}\n\n"
-            f"{hashtags(3)}"
-        ).strip()
+        tumblr = _pack_caption(
+            head=hook, body=body, credit=credit, cta=tumblr_cta,
+            tags=tags("tumblr"), limit=caption_limit("tumblr"),
+        )
+
         mastodon_cta = (
-            f"Listen + subscribe: {link_mastodon}"
+            f"Listen + subscribe for episode alerts: {link_mastodon}"
             if subscribe_cta else f"Listen: {link_mastodon}"
         )
-        mastodon = (
-            f"{hook}\n\n"
-            f"{series_line + ' ' if series_line else ''}{guest_line + ' ' if guest_line else ''}"
-            f"{body or summary}\n\n"
-            f"{mastodon_cta}\n\n"
-            f"{hashtags(3)}"
-        ).strip()
-        reddit = (
-            f"{title}\n\n"
-            f"{body or summary}\n\n"
-            f"{series_line + ' ' if series_line else ''}"
-            f"Listen to the full conversation: {link_reddit}"
-        ).strip()
-        medium = (
-            f"{title}\n\n"
-            f"{series_line + ' ' if series_line else ''}"
-            f"{body or summary}\n\n"
-            f"Listen to the full conversation: {link_medium}"
-        ).strip()
-        substack = (
-            f"{hook}\n\n"
-            f"{body or summary}\n\n"
-            f"{series_line + ' ' if series_line else ''}"
-            f"Listen and subscribe: {link_substack}"
-        ).strip()
-        flipboard = (
-            f"{hook}\n\n"
-            f"{(body or summary)[:180]}\n\n"
-            f"Flip and listen: {link_flipboard}\n\n"
-            f"{hashtags(2)}"
-        ).strip()
-        telegram = (
-            f"{hook}\n\n"
-            f"{body or summary}\n\n"
-            f"Listen: {link_telegram}\n\n"
-            f"{hashtags(2)}"
-        ).strip()
-        discord = (
-            f"{title}\n\n"
-            f"{body or summary}\n\n"
-            f"Join the conversation and listen: {link_discord}"
-        ).strip()
+        mastodon = _pack_caption(
+            head=hook, body=body, credit=credit, cta=mastodon_cta,
+            tags=tags("mastodon"), limit=caption_limit("mastodon"),
+        )
+
+        reddit = _pack_caption(
+            head=headline, body=body, credit=credit,
+            cta=f"Listen to the full conversation: {link_reddit}",
+            limit=caption_limit("reddit"),
+        )
+        medium = _pack_caption(
+            head=headline, body=body, credit=credit,
+            cta=f"Listen to the full conversation: {link_medium}",
+            limit=caption_limit("medium"),
+        )
+        substack = _pack_caption(
+            head=hook, body=body, credit=credit,
+            cta=f"Listen and subscribe: {link_substack}",
+            limit=caption_limit("substack"),
+        )
+        flipboard = _pack_caption(
+            head=hook, body=body, credit=credit,
+            cta=f"Flip and listen: {link_flipboard}",
+            tags=tags("flipboard"), limit=caption_limit("flipboard"),
+        )
+        telegram = _pack_caption(
+            head=hook, body=body, credit=credit,
+            cta=f"Listen: {link_telegram}",
+            tags=tags("telegram"), limit=caption_limit("telegram"),
+        )
+        discord = _pack_caption(
+            head=headline, body=body, credit=credit,
+            cta=f"Join the conversation and listen: {link_discord}",
+            limit=caption_limit("discord"),
+        )
         guest_kit = (
-            f"Guest co-promotion kit for {guest or guest_raw or 'our guest'}:\n\n"
+            f"Guest co-promotion kit for {guest or guest_raw_input or 'our guest'}:\n\n"
             f"Short caption: {instagram.split('🎧')[0].strip()}\n\n"
-            f"Newsletter blurb: {newsletter}\n\n"
+            f"Newsletter blurb: {plain_line(copy_assist.get('newsletter_blurb')) or newsletter}\n\n"
             f"Link: {short_link('guest')}\n\n"
             "Suggested ask: share the episode with one sentence about why the conversation mattered to you."
         )
@@ -2287,10 +2805,10 @@ class ContentAmplification:
         }
         cleaned: Dict[str, str] = {}
         for platform, value in drafts.items():
-            text = clean_post_text(value)
+            text = tidy_caption(strip_host_names(value, preserve_lines=True))
             limit = caption_limit(platform)
-            if limit:
-                text = text[:limit].rstrip()
+            if limit and len(text) > limit:
+                text = _pack_caption(head=text, limit=limit, separator="")
             cleaned[platform] = text.strip()
         return cleaned
 
@@ -2319,6 +2837,7 @@ class ContentAmplification:
             record = records.get(episode_id, {})
             if not record:
                 continue
+            record = self._enrich_record(record)
             release_date = self._parse_date(item.get("release_date"))
             age_days = max(0, (now - release_date).days) if release_date else None
             measured = item.get("measurement_status") == "measured" and item.get("activity") is not None
@@ -2327,11 +2846,16 @@ class ContentAmplification:
             category_median = float(category_medians.get(category) or global_median or 0)
             relative = (activity / category_median) if activity is not None and category_median else None
             providers = len(item.get("providers") or [])
-            guest_name = plain_line(record.get("guest_name"))
-            title = _clean_episode_title(
+            guest_raw = plain_line(record.get("guest_name"))
+            guest_name = plain_line(record.get("guest_display_name")) or display_guest_name(guest_raw)
+            title = clean_episode_title(
                 item.get("title") or record.get("published_title") or record.get("episode_title") or "",
-                guest_name,
+                guest_raw,
             )
+            if not title:
+                title = self._preferred_episode_title(record, guest_raw)
+            if not title:
+                title = plain_line(record.get("copy_hook")) or plain_line(category) or "Mirror Talk"
 
             score, action, reason = 30, "Maintain and monitor", "No urgent amplification signal yet."
             if not measured:

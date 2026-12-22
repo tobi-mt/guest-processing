@@ -70,7 +70,18 @@ def test_short_amplification_link_redirects_and_supports_every_social_platform(t
         assert "/r/amplify?" in short.headers["Location"]
         assert "platform=instagram" in short.headers["Location"]
 
-        for platform in ("linkedin", "instagram", "facebook", "threads", "bluesky", "x"):
+        for platform in (
+            "linkedin", "instagram", "facebook", "threads", "bluesky", "x",
+            "pinterest", "tumblr", "mastodon", "reddit", "medium", "substack",
+            "flipboard", "telegram", "discord", "wordpress", "youtube",
+        ):
+            short_platform = requests.get(
+                f"{base_url}/l/{episode_id}/{platform}",
+                allow_redirects=False,
+                timeout=5,
+            )
+            assert short_platform.status_code == 302, platform
+            assert f"platform={platform}" in short_platform.headers["Location"], platform
             response = requests.get(
                 f"{base_url}/r/amplify",
                 params={"episode": episode_id, "platform": platform},

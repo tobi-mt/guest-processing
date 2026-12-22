@@ -18,6 +18,11 @@ from guest_database_manager.production_governance import (
     flagship_eligibility,
 )
 from guest_database_manager.openai_scheduling_copilot import build_month_context
+from guest_database_manager.social_copy_quality import (
+    clean_episode_title,
+    display_guest_name,
+)
+from guest_database_manager.social_text import clean_post_text, plain_line
 
 
 RECOMMENDATION_HORIZON_WEEKS = 12
@@ -57,11 +62,11 @@ def _guest_research_payload(value: Any) -> Dict[str, Any]:
 
 
 def _topic_like_text(value: str, guest_name: str) -> str:
-    """Return topic text only when it carries more meaning than the guest name itself."""
-    text = _clean_text(value)
-    guest = _clean_text(guest_name)
+    """Return topic text only when it carries more meaning than names/shells."""
+    text = clean_episode_title(value, guest_name)
     if not text:
         return ""
+    guest = plain_line(guest_name)
     text_words = {word.casefold() for word in _slug_words(text)}
     guest_words = {word.casefold() for word in _slug_words(guest)}
     if not text_words:
@@ -717,37 +722,43 @@ def build_episode_title_suggestions(episode: Dict[str, Any]) -> list[str]:
 
 
 def build_episode_copy_assist(episode: Dict[str, Any]) -> Dict[str, str]:
-    """Build simple, grounded promo copy from the episode record."""
-    guest_name = _clean_text(episode.get("guest_name")) or "our guest"
+    """Build grounded promo copy from the episode record without name soup."""
+    guest_name = display_guest_name(episode.get("guest_name")) or "our guest"
     topic = _topic_like_text(episode.get("topic"), guest_name)
     if not topic:
         topic = _topic_like_text(episode.get("episode_title"), guest_name)
     category = _clean_text(episode.get("category"))
-    episode_title = _clean_text(episode.get("episode_title")) or topic or guest_name
+    description = clean_post_text(episode.get("published_description"), keep_paragraphs=False)
     transcript_sentences = _transcript_sentences(episode, limit=2)
     guest_research = _guest_research_payload(episode.get("guest_research"))
     research_topics = [str(item).strip() for item in guest_research.get("likely_topics", []) if str(item).strip()]
     research_summary = _clean_text(guest_research.get("summary"))
 
-    if topic:
+    if description and len(description.split()) >= 5:
+        sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", description) if part.strip()]
+        summary = " ".join(sentences[:3])[:360] or description
+        social_caption = summary
+        newsletter_blurb = (sentences[0] if sentences else summary)[:320]
+    elif topic:
         summary = f"{guest_name} joins Mirror Talk for a conversation about {topic.lower()}."
-        social_caption = f"New on Mirror Talk: {episode_title}. {guest_name} joins us to explore {topic.lower()}."
-        newsletter_blurb = f"This week on Mirror Talk, {guest_name} joins us for {topic.lower()}."
+        social_caption = f"{topic} — a new conversation with {guest_name} on Mirror Talk."
+        newsletter_blurb = f"This week on Mirror Talk: {guest_name} on {topic.lower()}."
     elif research_topics:
         topic_list = ", ".join(research_topics[:3]).lower()
-        summary = f"{guest_name} joins Mirror Talk for a conversation shaped by their public work in {topic_list}."
-        social_caption = f"New on Mirror Talk: {episode_title}. {guest_name} brings perspective on {topic_list}."
-        newsletter_blurb = f"This week on Mirror Talk, {guest_name} joins us with grounded perspective on {topic_list}."
+        summary = f"A grounded conversation with {guest_name}, shaped by their public work in {topic_list}."
+        social_caption = f"{guest_name} brings grounded perspective on {topic_list}."
+        newsletter_blurb = f"This week on Mirror Talk: {guest_name} on {topic_list}."
     else:
-        summary = f"{guest_name} joins Mirror Talk for a thoughtful conversation."
-        social_caption = f"New on Mirror Talk: {episode_title}. {guest_name} joins us for a thoughtful conversation."
-        newsletter_blurb = f"This week on Mirror Talk, we are joined by {guest_name} for a thoughtful conversation."
-    if category:
-        summary += f" The episode sits within our {category} conversations."
-    if transcript_sentences:
-        summary += f" In the conversation, {transcript_sentences[0][0].lower() + transcript_sentences[0][1:] if len(transcript_sentences[0]) > 1 else transcript_sentences[0].lower()}."
-    elif research_summary and research_summary.casefold() not in summary.casefold():
-        summary += f" Public profile research suggests: {research_summary}"
+        summary = f"A thoughtful conversation with {guest_name}."
+        social_caption = f"A thoughtful conversation with {guest_name}, new on Mirror Talk."
+        newsletter_blurb = f"This week on Mirror Talk: a thoughtful conversation with {guest_name}."
+    if category and not description:
+        summary += f" Part of our {category} conversations."
+    if transcript_sentences and not description:
+        first = transcript_sentences[0]
+        summary += f" In the conversation, {first[0].lower() + first[1:] if len(first) > 1 else first.lower()}."
+    elif research_summary and research_summary.casefold() not in summary.casefold() and not description:
+        summary += f" {research_summary}"
 
     show_notes_intro = transcript_sentences[0] if transcript_sentences else summary
     quote_pull = transcript_sentences[1] if len(transcript_sentences) > 1 else ""

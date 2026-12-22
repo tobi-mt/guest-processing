@@ -11653,6 +11653,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             if platform not in {
                 "linkedin", "instagram", "x", "newsletter", "youtube", "guest",
                 "facebook", "threads", "bluesky", "tiktok", "wordpress",
+                "pinterest", "tumblr", "mastodon", "reddit", "medium", "substack",
+                "flipboard", "telegram", "discord",
             } or episode_id <= 0:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid amplification link"})
                 return
