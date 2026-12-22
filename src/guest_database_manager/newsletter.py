@@ -1192,6 +1192,101 @@ class NewsletterService:
             "provider_message_id": provider_message_id,
         }
 
+    def prepare_christmas_eve_special(
+        self, *, issue_date: datetime, actor: str = "operator",
+    ) -> Dict[str, Any]:
+        """Create a draft Christmas Eve special campaign without sending anything."""
+        current = issue_date.astimezone(timezone.utc)
+        if current.month != 12 or current.day != 24:
+            raise NewsletterError("Christmas Eve specials must be dated December 24.")
+        issue_key = f"{current.date().isoformat()}-christmas-eve"
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            existing = conn.execute(
+                """SELECT * FROM newsletter_campaigns
+                   WHERE kind = 'seasonal' AND issue_key = ?
+                   ORDER BY id DESC LIMIT 1""",
+                (issue_key,),
+            ).fetchone()
+            if existing:
+                return {"status": "exists", "campaign": dict(existing), "summary": self.summary()}
+            recent_ids = self._recent_issue_pick_ids(conn, "weekly", 4)
+            try:
+                plan = build_issue_plan(
+                    conn, issue_type="weekly", issue_key=issue_key, now=current,
+                    base_url=self._base_url(), recently_featured_ids=recent_ids,
+                )
+            except ValueError as exc:
+                raise NewsletterError(str(exc)) from exc
+            plan["fresh"] = plan["fresh"][:1]
+            plan["recommended"] = plan["recommended"][:2]
+            plan["loved"] = plan["loved"][:1]
+            plan["picks"] = {
+                "fresh": [card["episode_id"] for card in plan["fresh"]],
+                "recommended": [card["episode_id"] for card in plan["recommended"]],
+                "loved": [card["episode_id"] for card in plan["loved"]],
+            }
+            plan["all_episode_ids"] = [
+                card["episode_id"]
+                for card in plan["fresh"] + plan["recommended"] + plan["loved"]
+            ]
+            lead_title = ""
+            for group in ("fresh", "recommended", "loved"):
+                if plan[group]:
+                    lead_title = str(plan[group][0]["short_title"])
+                    break
+            subject = f"A Mirror Talk Christmas Eve: {lead_title or 'A quiet Christmas Eve'}"
+            if len(subject) > 118:
+                subject = subject[:117].rsplit(" ", 1)[0] + "…"
+            plan["subject"] = subject
+            date_label = f"{current.strftime('%B')} {current.day}, {current.year}"
+            plan["eyebrow"] = f"THE CHRISTMAS EVE EDIT · {date_label.upper()}"
+            plan["headline"] = "A quiet Christmas Eve conversation"
+            plan["intro"] = (
+                "For Christmas Eve: one fresh conversation, two listens for the quiet "
+                "hours, and a line to carry into Christmas morning."
+            )
+            plan["preview_text"] = plan["intro"].split(". ", 1)[0].strip()[:150]
+            plan["recommended_overline"] = "Christmas Eve listening"
+            plan["recommended_heading"] = "A few conversations for the holiday"
+            plan["seasonal_theme"] = {
+                "slug": "christmas_eve",
+                "label": "Christmas Eve",
+                "window_start": current.date().isoformat(),
+                "window_end": current.date().isoformat(),
+            }
+            body_text = render_issue_text(plan)
+            body_html = render_issue_html(plan, base_url=self._base_url())
+            eligible = len(self._eligible_emails_conn(conn))
+            if eligible <= 0:
+                raise NewsletterError("There are no eligible subscribers for the Christmas Eve special.")
+            campaign_name = f"Christmas Eve special · {current.date().isoformat()}"
+            cursor = conn.execute(
+                """INSERT INTO newsletter_campaigns
+                   (name, subject, preview_text, body_text, body_html, status,
+                    created_by, total_recipients, kind, issue_key)
+                   VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, 'seasonal', ?)""",
+                (
+                    campaign_name, plan["subject"], plan["preview_text"], body_text,
+                    body_html, actor[:120], eligible, issue_key,
+                ),
+            )
+            campaign_id = int(cursor.lastrowid)
+            self._audit(
+                conn, entity_type="newsletter_campaign", entity_id=campaign_id,
+                event_type="seasonal_special_prepared", actor=actor,
+                after={
+                    "issue_key": issue_key,
+                    "subject": plan["subject"],
+                    "recipient_count": eligible,
+                    "scheduled_date": current.date().isoformat(),
+                    "episode_ids": plan["all_episode_ids"],
+                },
+            )
+            conn.commit()
+            campaign = self._campaign_row(conn, campaign_id)
+        return {"status": "created", "campaign": campaign, "summary": self.summary()}
+
     def _create_autonomous_issue(
         self, conn, *, plan: Dict[str, Any], rendered: Dict[str, str], now: datetime, actor: str,
     ) -> int:

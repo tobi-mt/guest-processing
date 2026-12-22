@@ -815,3 +815,73 @@ def test_monthly_autopilot_catches_up_and_replaces_same_day_weekly(temp_db):
         "weekly", datetime(2027, 1, 12, 15, 0, tzinfo=timezone.utc)
     )
     assert len(manager.sent) == 2
+
+
+def test_prepare_christmas_eve_special_creates_rich_idempotent_draft(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.newsletter import NewsletterError, NewsletterService
+    from guest_database_manager.web_interface import GuestWebService
+
+    manager = FakeEmailManager()
+    service = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    web_service = GuestWebService(temp_db.db_path)
+    web_service.newsletter = service
+    service.import_wordpress_csv(
+        _csv([("reader@example.com", "Reader", "Subscribed")]), actor="tester"
+    )
+    for index, release in enumerate((
+        "2026-12-21T04:00:00Z", "2026-12-18T04:00:00Z", "2026-12-15T04:00:00Z",
+    )):
+        _seed_editorial_episode(
+            web_service, temp_db, n=index, title=f"Christmas Eve Conversation {index + 1}",
+            release_date=release, guest=f"Christmas Guest {index + 1}",
+            category=["Health", "Personal Development", "Finance"][index],
+        )
+    for index, category in enumerate(("Business", "Career", "Family")):
+        _seed_editorial_episode(
+            web_service, temp_db, n=10 + index, title=f"Evergreen Holiday Reflection {index + 1}",
+            release_date=f"2024-0{index + 1}-10T09:00:00Z",
+            guest=f"Reflection Guest {index + 1}", category=category,
+        )
+
+    with pytest.raises(NewsletterError, match="December 24"):
+        service.prepare_christmas_eve_special(
+            issue_date=datetime(2026, 12, 23, 8, 0, tzinfo=timezone.utc),
+            actor="tester",
+        )
+
+    result = service.prepare_christmas_eve_special(
+        issue_date=datetime(2026, 12, 24, 8, 0, tzinfo=timezone.utc),
+        actor="tester",
+    )
+    campaign = result["campaign"]
+    assert result["status"] == "created"
+    assert campaign["status"] == "draft"
+    assert campaign["kind"] == "seasonal"
+    assert campaign["issue_key"] == "2026-12-24-christmas-eve"
+    assert campaign["subject"].startswith("A Mirror Talk Christmas Eve: ")
+    assert "THE CHRISTMAS EVE EDIT · DECEMBER 24, 2026" in campaign["body_html"]
+    assert "A quiet Christmas Eve conversation" in campaign["body_html"]
+    assert "Christmas Eve listening" in campaign["body_html"]
+    assert "#a6332e" in campaign["body_html"]
+    assert "cdn.jsdelivr.net/gh/tobi-mt/guest-processing@" in campaign["body_html"]
+    assert "{{first_name}}" in campaign["body_html"]
+    assert manager.sent == []
+    assert len(service.list_campaigns()) == 1
+
+    repeated = service.prepare_christmas_eve_special(
+        issue_date=datetime(2026, 12, 24, 8, 0, tzinfo=timezone.utc),
+        actor="tester",
+    )
+    assert repeated["status"] == "exists"
+    assert repeated["campaign"]["id"] == campaign["id"]
+    assert len(service.list_campaigns()) == 1
+
+    approved = service.approve_campaign(int(campaign["id"]), actor="tester")
+    assert approved["campaign"]["status"] == "approved"
+    assert manager.sent == []
