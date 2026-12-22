@@ -265,3 +265,50 @@ def test_direct_publish_fans_out_to_all_connected_youtube_channels(temp_db, monk
         "Mirror Talk: Soulful Conversations",
         "Mirror Talk: Short Soulful Conversations Videos",
     }
+
+
+def test_direct_publish_uses_copy_headline_instead_of_raw_name_title(temp_db, monkeypatch):
+    from guest_database_manager.social_providers import RedditPublisher
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "title-source-test-key")
+    service = GuestWebService(temp_db.db_path)
+    service.social_accounts.save(
+        platform="reddit",
+        account_label="Reddit u/Only-Podcast",
+        username="Only-Podcast",
+        credentials={"session_cookie": "reddit_session=test", "uh": "modhash"},
+    )
+    episode = service.create_episode({"guest_name": "Richard G. Riccardi", "episode_title": "Episode"})
+    episode_id = episode["id"] if isinstance(episode, dict) else int(episode)
+    with temp_db._connect() as conn:
+        conn.execute(
+            "UPDATE episodes SET published_title = ?, episode_title = ? WHERE id = ?",
+            ("Richard Riccardi and Tobi Ojekunle", "Richard Riccardi and Tobi Ojekunle", int(episode_id)),
+        )
+        conn.commit()
+    monkeypatch.setattr(
+        service.content_amplification, "publish_slides",
+        lambda *args, **kwargs: [{"index": 0, "alt_text": "Slide alt", "png": b"png"}],
+    )
+    calls = []
+
+    def fake_publish(self, *, text, title="", link_url="", **kwargs):
+        calls.append((title, text, link_url))
+        return {
+            "provider": "reddit",
+            "provider_post_id": "r1",
+            "provider_permalink": "https://www.reddit.com/r/u_Only-Podcast/comments/r1/",
+        }
+
+    monkeypatch.setattr(RedditPublisher, "publish_images", fake_publish)
+    credentials = service._first_party_account_credentials("reddit")
+    service._direct_social_publish(
+        int(episode_id),
+        "reddit",
+        "What Visiting 33 Places of Worship Teaches Us About Faith\n\nBody copy.",
+        credentials,
+        actor="tester",
+    )
+    assert calls[0][0] == "What Visiting 33 Places of Worship Teaches Us About Faith"
+    assert calls[0][1].startswith("What Visiting 33 Places of Worship")

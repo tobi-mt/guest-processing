@@ -93,6 +93,7 @@ from guest_database_manager.publish_reliability import (
     validate_publish_payload,
 )
 from guest_database_manager.social_text import clean_post_text, plain_line
+from guest_database_manager.social_copy_quality import clean_episode_title, is_name_only_title
 from guest_database_manager.bundle_social import BundleSocialClient, BundleSocialError
 from guest_database_manager.buffer_social import BufferPublisher, buffer_credentials_from_provider_app
 from guest_database_manager.social_video import render_pack_short
@@ -1384,6 +1385,18 @@ class GuestWebService:
                 )
 
         record = self.content_amplification.episode_record(episode_id) or {}
+        guest_raw = str(record.get("guest_name") or "").strip()
+
+        def publish_title(limit: int = 200) -> str:
+            first_line = plain_line((body or "").splitlines()[0] if body else "")
+            if first_line and not is_name_only_title(first_line, guest_raw):
+                return first_line[:limit].rstrip() or "Mirror Talk"
+            for field_name in ("published_title", "episode_title", "working_title"):
+                candidate = plain_line(clean_episode_title(record.get(field_name) or "", guest_raw))
+                if candidate:
+                    return candidate[:limit].rstrip() or "Mirror Talk"
+            return "Mirror Talk"
+
         instagram_urls = (
             [
                 f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
@@ -1396,9 +1409,7 @@ class GuestWebService:
         if platform == "youtube":
             if not youtube_app:
                 raise PublisherError("YouTube app credentials are not configured.")
-            youtube_title = plain_line(
-                record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-            ) or "Mirror Talk"
+            youtube_title = publish_title(88)
             if len(youtube_title) > 88:
                 youtube_title = youtube_title[:87].rsplit(" ", 1)[0].rstrip(" ,;:—-") + "…"
             youtube_title = f"{youtube_title} #Shorts"
@@ -1413,9 +1424,7 @@ class GuestWebService:
                         text=body, images=[slide["png"] for slide in slides], alt_texts=alt_texts
                     )
                 elif platform == "pinterest":
-                    title = plain_line(
-                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-                    ) or "Mirror Talk"
+                    title = publish_title()
                     account_id = target.get("id")
 
                     def save_pinterest(updated: Dict[str, Any], account_id=account_id) -> None:
@@ -1470,9 +1479,7 @@ class GuestWebService:
                         images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
                     )
                 elif platform == "wordpress":
-                    title = plain_line(
-                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-                    ) or "Mirror Talk"
+                    title = publish_title()
                     link_url = f"{self._public_base_url()}/l/{int(episode_id)}/wordpress"
                     result = WordPressPublisher(creds).publish_gallery(
                         title=title,
@@ -1495,9 +1502,7 @@ class GuestWebService:
                         alt_texts=alt_texts,
                     )
                 elif platform == "reddit":
-                    title = plain_line(
-                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-                    ) or "Mirror Talk"
+                    title = publish_title()
                     account_id = target.get("id")
 
                     def save_reddit(updated: Dict[str, Any], account_id=account_id) -> None:
@@ -1526,9 +1531,7 @@ class GuestWebService:
                         alt_texts=alt_texts,
                     )
                 elif platform == "medium":
-                    title = plain_line(
-                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-                    ) or "Mirror Talk"
+                    title = publish_title()
                     result = MediumPublisher(creds).publish_images(
                         text=body,
                         title=title,
@@ -1536,9 +1539,7 @@ class GuestWebService:
                         alt_texts=alt_texts,
                     )
                 elif platform == "substack":
-                    title = plain_line(
-                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-                    ) or "Mirror Talk"
+                    title = publish_title()
                     result = SubstackPublisher(creds).publish_images(
                         text=body,
                         title=title,
@@ -1547,9 +1548,7 @@ class GuestWebService:
                         link_url=f"{self._public_base_url()}/l/{int(episode_id)}/substack",
                     )
                 elif platform == "flipboard":
-                    title = plain_line(
-                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
-                    ) or "Mirror Talk"
+                    title = publish_title()
                     flipboard_url = str(
                         record.get("public_episode_url")
                         or record.get("show_notes_url")
