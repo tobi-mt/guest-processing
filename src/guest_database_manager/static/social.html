@@ -143,7 +143,7 @@
         </article>
         <article class="setup-step">
           <h3>Reddit</h3>
-          <p>Reddit’s app registration is currently capped for new clients, so Mirror Talk uses the authenticated account session. In DevTools on old.reddit.com copy the <strong>Cookie</strong> request header and paste it under <strong>Connect another platform → Reddit</strong>. Posts go to the account profile by default; set a subreddit to override.</p>
+          <p>Reddit’s app registration is currently capped for new clients, so Mirror Talk uses the saved authenticated account session and reuses it automatically. If that session expires, reconnect under <strong>Connect another platform → Reddit</strong>. Posts go to the account profile by default; set a subreddit to override.</p>
         </article>
         <article class="setup-step">
           <h3>Telegram</h3>
@@ -163,7 +163,7 @@
         </article>
         <article class="setup-step">
           <h3>Medium, Substack and Flipboard</h3>
-          <p>These networks publish through their authenticated web session rather than a public write API. Paste the session cookie from DevTools (for Medium include both <code>sid</code> and <code>xsrf</code>; for Substack include <code>substack.sid</code>; for Flipboard include the full cookie header) into <strong>Connect another platform</strong>.</p>
+          <p>These networks publish through their authenticated web session rather than a public write API. Mirror Talk stores the session encrypted and reuses it automatically, so connecting is not a one-time paste. If a session expires, reconnect under <strong>Connect another platform</strong> with the full session cookie from DevTools (for Medium include both <code>sid</code> and <code>xsrf</code>; for Substack include <code>substack.sid</code>; for Flipboard include the full cookie header).</p>
         </article>
         <article class="setup-step">
           <h3>WordPress</h3>
@@ -175,8 +175,8 @@
           <p class="field-hint">This is a one-time setup. Skip it if WordPress already appears under Connected platforms.</p>
         </article>
         <article class="setup-step">
-          <h3>Next in line</h3>
-          <p>YouTube, TikTok, X and Reddit need their own developer app approval. They appear here as connectable cards as each one is approved; nothing else is required from you until then.</p>
+          <h3>Platform availability</h3>
+          <p>Every supported platform appears as a card under Accounts. Anything that still needs an external approval or account action shows its current state there; no other setup is required for connected channels.</p>
         </article>
       </div>
     </details>
