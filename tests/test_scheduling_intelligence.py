@@ -136,6 +136,20 @@ def test_social_timing_loop_learns_from_amplification_clicks_without_growth_sign
     assert row[0] > 0.2
 
 
+def test_weak_noisy_pooled_evidence_does_not_override_priors(temp_db):
+    with connect_database(temp_db.db_path) as conn:
+        for weekday in (0, 1, 2, 3, 4):
+            conn.execute(
+                """INSERT INTO social_time_slots (platform, weekday, hour, prior, learned, samples)
+                   VALUES ('youtube', ?, 4, 1.0, 0.256, 1)""",
+                (weekday,),
+            )
+        conn.commit()
+        choice = choose_best_slot(conn, "youtube", date(2026, 12, 22))
+    assert choice["source"] == "prior"
+    assert choice["hour"] == 16
+
+
 def test_choose_best_slot_uses_prior_when_evidence_is_thin_or_noisy(temp_db):
     day = date(2026, 12, 15)  # Tuesday
     with connect_database(temp_db.db_path) as conn:

@@ -22,7 +22,7 @@ DEFAULT_AUDIENCE_TZ = "Europe/Berlin"
 BASELINE_SOCIAL_SCORE = 0.2
 MIN_SLOT_SAMPLES = 3
 PRIOR_SAMPLES = 5.0
-MIN_SLOT_LIFT = 0.03
+MIN_SLOT_LIFT = 0.15
 
 # Local audience hours, highest weight first, used until real metrics exist.
 BEST_TIME_PRIORS = {
