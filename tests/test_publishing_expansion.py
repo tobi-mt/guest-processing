@@ -238,9 +238,15 @@ def test_direct_publish_fans_out_to_all_connected_youtube_channels(temp_db, monk
         ],
     )
     render_calls = []
+    video_sizes = []
+
+    def fake_render_pack_short(slides, **kwargs):
+        render_calls.append(len(slides))
+        video_sizes.append(tuple(kwargs.get("size") or ()))
+        return b"mp4-bytes"
+
     monkeypatch.setattr(
-        web_interface, "render_pack_short",
-        lambda slides: render_calls.append(len(slides)) or b"mp4-bytes",
+        web_interface, "render_pack_short", fake_render_pack_short
     )
     uploads = []
 
@@ -258,6 +264,7 @@ def test_direct_publish_fans_out_to_all_connected_youtube_channels(temp_db, monk
         int(episode_id), "youtube", "Short description", first_credentials, actor="tester"
     )
     assert render_calls == [2]
+    assert video_sizes == [(1080, 1920)]
     assert len(uploads) == 2
     assert {item[0] for item in uploads} == {"refresh-main", "refresh-shorts"}
     assert len(result["deliveries"]) == 2

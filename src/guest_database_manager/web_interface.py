@@ -92,6 +92,7 @@ from guest_database_manager.publish_reliability import (
     next_retry_at,
     validate_publish_payload,
 )
+from guest_database_manager.media_packs import media_pack
 from guest_database_manager.social_text import clean_post_text, plain_line
 from guest_database_manager.social_copy_quality import clean_episode_title, is_name_only_title
 from guest_database_manager.bundle_social import BundleSocialClient, BundleSocialError
@@ -1403,7 +1404,10 @@ class GuestWebService:
                 for slide in slides
             ] if platform == "instagram" else []
         )
-        youtube_video = render_pack_short(slides) if platform == "youtube" else b""
+        youtube_video = b""
+        if platform == "youtube":
+            youtube_video_size = tuple(media_pack("youtube").get("video_size") or (1080, 1920))
+            youtube_video = render_pack_short(slides, size=youtube_video_size)
         youtube_app = self.provider_apps.get("youtube") if platform == "youtube" else None
         youtube_title = ""
         if platform == "youtube":
@@ -4862,21 +4866,65 @@ class GuestWebService:
         }
 
     def record_resend_webhook(self, payload: Mapping[str, Any], *, provider_event_id: str) -> Dict[str, Any]:
-        """Persist one verified Resend delivery event without storing message content."""
+        """Persist one verified Resend delivery/engagement event without storing message content."""
         event_type = _normalize_text(payload.get("type"))
         allowed = {
             "email.sent", "email.delivered", "email.delivery_delayed",
-            "email.bounced", "email.complained",
+            "email.bounced", "email.complained", "email.opened", "email.clicked",
+            "contact.updated",
         }
         if event_type not in allowed:
             return {"ignored": True}
         data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
-        provider_message_id = _normalize_text(data.get("email_id") or data.get("id"))
         event_at = _normalize_text(payload.get("created_at") or data.get("created_at"))
+        raw_recipients = data.get("to")
+        recipients = (
+            [str(item).strip() for item in raw_recipients if str(item).strip()]
+            if isinstance(raw_recipients, list)
+            else ([str(raw_recipients).strip()] if raw_recipients else [])
+        )
+        recipient = recipients[0] if recipients else ""
+
+        if event_type == "contact.updated":
+            email = _normalize_text(data.get("email")) or recipient
+            if not provider_event_id or not event_at:
+                raise WebInterfaceError("Incomplete Resend webhook event.")
+            if not bool(data.get("unsubscribed")):
+                return {"ignored": True, "matched": bool(email)}
+            if not email or not _is_valid_email_address(email):
+                return {"duplicate": False, "matched": False, "event_type": event_type}
+            if not self.newsletter.record_webhook_event_once(provider_event_id, event_type):
+                return {"duplicate": True, "matched": True, "event_type": event_type}
+            outcome = self.newsletter.suppress_email(
+                email, reason="resend_unsubscribed", actor="resend-webhook", source="resend-webhook",
+            )
+            self._invalidate_payload_cache("operations")
+            return {
+                "duplicate": False,
+                "matched": True,
+                "event_type": event_type,
+                "suppressed": bool(outcome.get("created")),
+            }
+
+        if event_type in {"email.opened", "email.clicked"}:
+            if not provider_event_id or not event_at:
+                raise WebInterfaceError("Incomplete Resend webhook event.")
+            click_payload = data.get("click") if isinstance(data.get("click"), Mapping) else {}
+            link = _normalize_text(click_payload.get("link"))
+            result = self.newsletter.record_provider_engagement(
+                kind="open" if event_type == "email.opened" else "click",
+                broadcast_id=_normalize_text(data.get("broadcast_id")),
+                email=recipient,
+                link=link,
+                provider_event_id=provider_event_id,
+                event_at=event_at,
+            )
+            self._invalidate_payload_cache("operations")
+            return result
+
+        provider_message_id = _normalize_text(data.get("email_id") or data.get("id"))
         if not provider_event_id or not provider_message_id or not event_at:
             raise WebInterfaceError("Incomplete Resend webhook event.")
-        recipients = data.get("to") if isinstance(data.get("to"), list) else []
-        recipient = _normalize_text(recipients[0]) if recipients else ""
         detail = ""
         for detail_key in ("bounce", "delivery_delayed", "complaint"):
             detail_payload = data.get(detail_key)
@@ -4891,12 +4939,6 @@ class GuestWebService:
         )
         self._invalidate_payload_cache("operations")
         if event_type in {"email.bounced", "email.complained"} and not result.get("duplicate"):
-            raw_recipients = data.get("to")
-            recipients = (
-                [str(item).strip() for item in raw_recipients if str(item).strip()]
-                if isinstance(raw_recipients, list)
-                else ([str(raw_recipients).strip()] if raw_recipients else [])
-            )
             reason = "resend_bounced" if event_type == "email.bounced" else "resend_complaint"
             suppressed = 0
             events_recorded = 0
@@ -4916,6 +4958,7 @@ class GuestWebService:
                         provider_event_id=provider_event_id,
                         detail=detail,
                         event_at=event_at,
+                        broadcast_id=_normalize_text(data.get("broadcast_id")),
                     )
                     if event.get("recorded"):
                         events_recorded += 1
@@ -13530,6 +13573,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                         actor=actor,
                     )
                     self._send_json(HTTPStatus.OK, result)
+                    return
+                if request_path == "/api/newsletter/broadcasts/sync":
+                    result = self.service.newsletter.sync_resend_audience(actor=actor)
+                    self._send_json(HTTPStatus.OK, {
+                        "result": result,
+                        "analytics": self.service.newsletter.analytics(),
+                    })
                     return
                 if request_path == "/api/newsletter/import/wordpress":
                     try:
