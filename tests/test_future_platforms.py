@@ -244,12 +244,21 @@ def test_medium_retries_cloudflare_challenge():
 
 def test_substack_cookie_publish_web_only():
     publisher = SubstackPublisher({"publication": "mirrortalk", "session_cookie": "substack.sid=ss-secret"})
-    profile = FakeResponse(200, {"id": "u1", "handle": "mirrortalk", "publicationUsers": [{"is_primary": True, "publication": {"subdomain": "mirrortalk", "name": "Mirror Talk"}}]})
+    profile = FakeResponse(200, {
+        "id": 140191343,
+        "handle": "mirrortalk",
+        "publicationUsers": [{
+            "id": 1554035,
+            "is_primary": True,
+            "publication": {"subdomain": "mirrortalk", "name": "Mirror Talk"},
+        }],
+    })
     draft = FakeResponse(200, {"id": "draft-1", "slug": "rebuilding-confidence", "canonical_url": "https://mirrortalk.substack.com/p/rebuilding-confidence"})
     publish = FakeResponse(200, {"id": "draft-1"})
     with patch("guest_database_manager.social_providers.requests.get", return_value=profile) as get:
         identity = publisher.verify()
     assert identity["publication"] == "mirrortalk"
+    assert identity["publication_user_id"] == "1554035"
     assert get.call_args.kwargs["headers"]["Cookie"] == "substack.sid=ss-secret"
     with patch("guest_database_manager.social_providers.requests.request", side_effect=[draft, publish]) as request:
         result = publisher.publish_images(text="Rebuilding Confidence\n\nA grounded conversation.", title="Rebuilding Confidence")
@@ -258,7 +267,26 @@ def test_substack_cookie_publish_web_only():
     create_call, publish_call = request.call_args_list
     assert create_call.args[0] == "POST" and create_call.args[1].endswith("/api/v1/drafts")
     assert "<p>A grounded conversation.</p>" in create_call.kwargs["json"]["draft_body"]
+    assert create_call.kwargs["json"]["draft_bylines"] == [{"id": 140191343, "publicationUserId": 1554035}]
+    assert create_call.kwargs["json"]["audience"] == "everyone"
     assert publish_call.kwargs["json"] == {"send": False, "share_automatically": False}
+
+
+def test_substack_image_upload_uses_json_data_uri():
+    publisher = SubstackPublisher({
+        "publication": "mirrortalk",
+        "session_cookie": "substack.sid=ss-secret",
+        "user_id": "140191343",
+        "publication_user_id": "1554035",
+    })
+    upload = FakeResponse(200, {"url": "https://substack-post-media.s3.amazonaws.com/public/images/test.png"})
+    with patch("guest_database_manager.social_providers.requests.post", return_value=upload) as post:
+        html = publisher._image_html(_png(), "Cover artwork")
+    assert 'src="https://substack-post-media.s3.amazonaws.com/public/images/test.png"' in html
+    assert 'alt="Cover artwork"' in html
+    call = post.call_args
+    assert call.args[0] == "https://mirrortalk.substack.com/api/v1/image"
+    assert call.kwargs["json"]["image"].startswith("data:image/png;base64,")
 
 
 def test_flipboard_cookie_publish():

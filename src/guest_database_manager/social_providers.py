@@ -2175,7 +2175,7 @@ def _response_detail(response: requests.Response, keys: tuple[str, ...] = ("mess
         if isinstance(errors, list) and errors:
             first = errors[0]
             if isinstance(first, dict):
-                return _text(first.get("detail") or first.get("message") or first.get("error"))[:200]
+                return _text(first.get("detail") or first.get("message") or first.get("msg") or first.get("error"))[:200]
             return _text(first)[:200]
     return ""
 
@@ -3213,6 +3213,8 @@ class SubstackPublisher:
             .lower()
         )
         self.publication = publication
+        self.user_id = _text(self.credentials.get("user_id"))
+        self.publication_user_id = _text(self.credentials.get("publication_user_id"))
 
     def _headers(self, *, json_body: bool = False, referer: str = "") -> Dict[str, str]:
         headers = {
@@ -3305,21 +3307,29 @@ class SubstackPublisher:
             self.publication = _text((selected.get("publication") or {}).get("subdomain")).lower()
         if self.publication:
             self.credentials["publication"] = self.publication
+        self.user_id = _text(payload.get("id")) or self.user_id
+        self.publication_user_id = _text((selected or {}).get("id")) or self.publication_user_id
+        if self.user_id:
+            self.credentials["user_id"] = self.user_id
+        if self.publication_user_id:
+            self.credentials["publication_user_id"] = self.publication_user_id
         return {
-            "id": _text(payload.get("id")),
+            "id": self.user_id,
             "username": username,
             "publication": self.publication,
             "publication_name": _text(((selected or {}).get("publication") or {}).get("name")),
+            "publication_user_id": self.publication_user_id,
         }
 
     def _image_html(self, image: bytes, alt_text: str) -> str:
         if not self.publication:
             return ""
+        data_uri = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
         try:
             response = requests.post(
-                f"https://{self.publication}.substack.com/api/v1/images",
-                headers=self._headers(referer=f"https://{self.publication}.substack.com/publish/post"),
-                files={"file": ("mirror-talk.png", image, "image/png")},
+                f"https://{self.publication}.substack.com/api/v1/image",
+                headers=self._headers(json_body=True, referer=f"https://{self.publication}.substack.com/publish/post"),
+                json={"image": data_uri},
                 timeout=90,
             )
             if not response.ok:
@@ -3344,10 +3354,22 @@ class SubstackPublisher:
         title: str = "",
         **_: Any,
     ) -> Dict[str, Any]:
-        if not self.publication:
+        if not self.publication or not self.user_id or not self.publication_user_id:
             self.verify()
         if not self.publication:
             raise PublisherError("Substack publication subdomain is missing; reconnect Substack in Social Studio.")
+        if not self.user_id or not self.publication_user_id:
+            raise PublisherError("Substack author identity is missing; reconnect Substack in Social Studio.")
+        try:
+            draft_bylines = [{
+                "id": int(self.user_id),
+                "publicationUserId": int(self.publication_user_id),
+            }]
+        except ValueError:
+            draft_bylines = [{
+                "id": self.user_id,
+                "publicationUserId": self.publication_user_id,
+            }]
         clean = clean_post_text(text)
         lines = clean.split("\n", 1)
         post_title = plain_line(title) or (lines[0].strip() if lines and lines[0].strip() else "Mirror Talk")
@@ -3372,6 +3394,8 @@ class SubstackPublisher:
                 "draft_subtitle": "",
                 "draft_body": "".join(html_parts) or f"<p>{html_escape(post_title)}</p>",
                 "type": "newsletter",
+                "draft_bylines": draft_bylines,
+                "audience": "everyone",
             },
         )
         draft_id = _text(draft.get("id"))
