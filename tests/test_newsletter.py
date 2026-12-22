@@ -678,3 +678,140 @@ def test_newsletter_dashboard_includes_seasonal_calendar(temp_db):
     assert "current" in seasonal and "upcoming" in seasonal
     assert any(theme["slug"] == "christmas" for theme in seasonal["themes"])
     assert any(theme["slug"] == "mental_health_month" for theme in seasonal["themes"])
+
+
+def test_weekly_autopilot_catches_up_after_missed_slot_using_scheduled_date(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.newsletter import NewsletterService
+    from guest_database_manager.web_interface import GuestWebService
+
+    manager = FakeEmailManager()
+    service = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    web_service = GuestWebService(temp_db.db_path)
+    web_service.newsletter = service
+    service.import_wordpress_csv(
+        _csv([("reader@example.com", "Reader", "Subscribed")]), actor="tester"
+    )
+    for index, release in enumerate((
+        "2026-12-17T04:00:00Z", "2026-12-15T04:00:00Z", "2026-11-20T04:00:00Z",
+    )):
+        _seed_editorial_episode(
+            web_service, temp_db, n=index, title=f"Christmas Catch-up Episode {index + 1}",
+            release_date=release, guest=f"Catch-up Guest {index + 1}",
+            category=["Health", "Personal Development", "Finance"][index],
+        )
+    service.update_automation_settings({
+        "weekly_enabled": True, "monthly_enabled": False,
+        "weekly_weekday": 1, "weekly_hour_utc": 14,
+    }, actor="tester")
+
+    # Tuesday Dec 22 14:00 UTC was missed; the next startup is Wednesday morning.
+    result = service.run_automation(now=datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc))
+
+    assert result["status"] == "sent"
+    assert result["issue_type"] == "weekly"
+    assert result["issue_key"] == "2026-W52"
+    assert result["scheduled_at"] == "2026-12-22T14:00:00Z"
+    assert result["catch_up"] is True
+    assert len(manager.sent) == 1
+    # The catch-up keeps the scheduled date's seasonal edition.
+    assert result["campaign"]["subject"].startswith("A Mirror Talk Christmas: ")
+
+    repeated = service.run_automation(now=datetime(2026, 12, 23, 10, 5, tzinfo=timezone.utc))
+    assert repeated["status"] == "already_processed"
+    assert len(manager.sent) == 1
+
+
+def test_autopilot_catch_up_window_expires_and_lock_prevents_overlap(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.newsletter import NewsletterService
+
+    manager = FakeEmailManager()
+    service = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    service.update_automation_settings({
+        "weekly_enabled": True, "monthly_enabled": False,
+        "weekly_weekday": 1, "weekly_hour_utc": 14,
+    }, actor="tester")
+
+    expired = service.run_automation(
+        now=datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc),
+        catchup_hours=12,
+    )
+    assert expired["status"] == "not_due"
+    assert manager.sent == []
+
+    assert service._acquire_automation_lock("other-worker") is True
+    busy = service.run_automation(now=datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc))
+    assert busy["status"] == "busy"
+    assert service._acquire_automation_lock("another-worker") is False
+    service._release_automation_lock("other-worker")
+    assert service._acquire_automation_lock("another-worker") is True
+    service._release_automation_lock("another-worker")
+
+
+def test_monthly_autopilot_catches_up_and_replaces_same_day_weekly(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.newsletter import NewsletterService
+    from guest_database_manager.web_interface import GuestWebService
+
+    manager = FakeEmailManager()
+    service = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    web_service = GuestWebService(temp_db.db_path)
+    web_service.newsletter = service
+    service.import_wordpress_csv(
+        _csv([("reader@example.com", "Reader", "Subscribed")]), actor="tester"
+    )
+    _seed_editorial_episode(
+        web_service, temp_db, n=0, title="Starting the Year with Intention",
+        release_date="2026-12-20T04:00:00Z", guest="New Year Guest",
+        category="Personal Development",
+    )
+    _seed_editorial_episode(
+        web_service, temp_db, n=1, title="An Evergreen Conversation About Rest",
+        release_date="2025-01-10T09:00:00Z", guest="Evergreen Guest", category="Health",
+    )
+    service.update_automation_settings({
+        "weekly_enabled": True, "monthly_enabled": True,
+        "weekly_weekday": 1, "weekly_hour_utc": 14,
+        "monthly_weekday": 1, "monthly_hour_utc": 14,
+    }, actor="tester")
+
+    # First Tuesday of January 2027 was Jan 5 14:00 UTC; wake next morning.
+    monthly = service.run_automation(now=datetime(2027, 1, 6, 10, 0, tzinfo=timezone.utc))
+    assert monthly["status"] == "sent"
+    assert monthly["issue_type"] == "monthly"
+    assert monthly["issue_key"] == "2027-01"
+    assert monthly["scheduled_at"] == "2027-01-05T14:00:00Z"
+    assert monthly["catch_up"] is True
+    assert monthly["campaign"]["subject"] == "The Mirror Talk Monthly · A fresh page for January"
+    assert len(manager.sent) == 1
+
+    # Monthly replaces weekly on the shared first-Tuesday slot.
+    same_week = service.run_automation(now=datetime(2027, 1, 6, 10, 5, tzinfo=timezone.utc))
+    assert same_week["status"] == "already_processed"
+    assert same_week["issue_type"] == "monthly"
+    assert len(manager.sent) == 1
+
+    # The weekly issue resumes on the following Tuesday.
+    next_week = service.run_automation(now=datetime(2027, 1, 12, 15, 0, tzinfo=timezone.utc))
+    assert next_week["status"] == "sent"
+    assert next_week["issue_type"] == "weekly"
+    assert next_week["issue_key"] == service._issue_key(
+        "weekly", datetime(2027, 1, 12, 15, 0, tzinfo=timezone.utc)
+    )
+    assert len(manager.sent) == 2

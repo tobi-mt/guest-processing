@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from html import escape, unescape
@@ -50,6 +51,9 @@ SEND_DELAY_ENV = "MIRROR_TALK_NEWSLETTER_SEND_DELAY_SECONDS"
 TRACKING_SECRET_ENV = "MIRROR_TALK_NEWSLETTER_TRACKING_SECRET"
 RESEND_WEBHOOK_SECRET_ENV = "MIRROR_TALK_RESEND_WEBHOOK_SECRET"
 SEND_MODE_ENV = "MIRROR_TALK_NEWSLETTER_SEND_MODE"
+AUTOMATION_CATCHUP_HOURS_ENV = "MIRROR_TALK_NEWSLETTER_CATCHUP_HOURS"
+DEFAULT_AUTOMATION_CATCHUP_HOURS = 48.0
+AUTOMATION_LOCK_LEASE_SECONDS = 1800
 BROADCAST_API_KEY_ENV = "MIRROR_TALK_RESEND_BROADCASTS_API_KEY"
 BROADCAST_SEGMENT_ID_ENV = "MIRROR_TALK_RESEND_SEGMENT_ID"
 BROADCAST_SEGMENT_NAME_ENV = "MIRROR_TALK_RESEND_SEGMENT_NAME"
@@ -972,6 +976,7 @@ class NewsletterService:
             "updated_at": str(settings.get("updated_at") or ""),
             "next_weekly_at": weekly_next.isoformat().replace("+00:00", "Z"),
             "next_monthly_at": monthly_next.isoformat().replace("+00:00", "Z"),
+            "catch_up_hours": self._automation_catchup_hours(),
             "summary": f"Weekly: {weekday_names[int(settings.get('weekly_weekday', 1))]} "
                        f"{int(settings.get('weekly_hour_utc', 14)):02d}:00 UTC · "
                        f"Monthly: first {weekday_names[int(settings.get('monthly_weekday', 1))]} "
@@ -1219,8 +1224,12 @@ class NewsletterService:
         self._audit(
             conn, entity_type="newsletter_campaign", entity_id=campaign_id,
             event_type="autonomous_issue_created", actor=actor,
-            after={"issue_type": plan["issue_type"], "issue_key": plan["issue_key"],
-                   "subject": plan["subject"], "recipient_count": eligible},
+            after={
+                "issue_type": plan["issue_type"], "issue_key": plan["issue_key"],
+                "subject": plan["subject"], "recipient_count": eligible,
+                "scheduled_at": plan.get("scheduled_at", ""),
+                "catch_up": bool(plan.get("catch_up")),
+            },
         )
         return campaign_id
 
@@ -1242,75 +1251,241 @@ class NewsletterService:
             )
             conn.commit()
 
-    def run_automation(self, *, now: Optional[datetime] = None, actor: str = "newsletter-autopilot") -> Dict[str, Any]:
+    @staticmethod
+    def _automation_catchup_hours() -> float:
+        raw = str(os.environ.get(AUTOMATION_CATCHUP_HOURS_ENV, "") or "").strip()
+        if not raw:
+            return DEFAULT_AUTOMATION_CATCHUP_HOURS
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_AUTOMATION_CATCHUP_HOURS
+        return max(1.0, min(168.0, value))
+
+    def _acquire_automation_lock(self, owner: str) -> bool:
+        """Claim a bounded database lease so concurrent runs cannot overlap."""
+        now = int(time.time())
+        expires = now + AUTOMATION_LOCK_LEASE_SECONDS
+        with connect_database(self.db_path) as conn:
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO newsletter_automation_locks
+                   (lock_name, owner, acquired_at, lease_until, updated_at)
+                   VALUES ('run_automation', ?, ?, ?, CURRENT_TIMESTAMP)""",
+                (owner, now, expires),
+            )
+            if cursor.rowcount == 0:
+                cursor = conn.execute(
+                    """UPDATE newsletter_automation_locks
+                       SET owner = ?, acquired_at = ?, lease_until = ?,
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE lock_name = 'run_automation'
+                         AND (lease_until <= ? OR owner = ?)""",
+                    (owner, now, expires, now, owner),
+                )
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    return False
+            conn.commit()
+            return True
+
+    def _release_automation_lock(self, owner: str) -> None:
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """DELETE FROM newsletter_automation_locks
+                   WHERE lock_name = 'run_automation' AND owner = ?""",
+                (owner,),
+            )
+            conn.commit()
+
+    @staticmethod
+    def _monthly_slot(current: datetime, weekday: int, hour: int) -> datetime:
+        first = current.replace(day=1, hour=int(hour), minute=0, second=0, microsecond=0)
+        offset = (int(weekday) - first.weekday()) % 7
+        return first + timedelta(days=offset)
+
+    @staticmethod
+    def _weekly_slot(current: datetime, weekday: int, hour: int) -> datetime:
+        candidate = current.replace(hour=int(hour), minute=0, second=0, microsecond=0)
+        candidate -= timedelta(days=(current.weekday() - int(weekday)) % 7)
+        if candidate > current:
+            candidate -= timedelta(days=7)
+        return candidate
+
+    def run_automation(
+        self, *, now: Optional[datetime] = None, actor: str = "newsletter-autopilot",
+        catchup_hours: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Generate and send a due weekly/monthly issue, respecting schedule and suppression."""
+        owner = f"{os.getpid()}:{time.time_ns()}:{secrets.token_hex(4)}"
+        if not self._acquire_automation_lock(owner):
+            return {"status": "busy", "action": "none", "reason": "automation_already_running"}
+        try:
+            return self._run_automation_locked(
+                now=now, actor=actor, catchup_hours=catchup_hours,
+            )
+        finally:
+            self._release_automation_lock(owner)
+
+    def _run_automation_locked(
+        self, *, now: Optional[datetime], actor: str,
+        catchup_hours: Optional[float],
+    ) -> Dict[str, Any]:
         current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         settings = self.automation_settings()
         if not settings["weekly_enabled"] and not settings["monthly_enabled"]:
             return {"status": "disabled", "action": "none"}
-        monthly_day = (
-            settings["monthly_enabled"]
-            and current.weekday() == settings["monthly_weekday"]
-            and current.day <= 7
+        try:
+            effective_catchup = float(
+                catchup_hours if catchup_hours is not None else self._automation_catchup_hours()
+            )
+        except (TypeError, ValueError):
+            effective_catchup = DEFAULT_AUTOMATION_CATCHUP_HOURS
+        grace = timedelta(hours=max(1.0, min(168.0, effective_catchup)))
+        monthly_slot = None
+        weekly_slot = None
+        if settings["monthly_enabled"]:
+            monthly_slot = self._monthly_slot(
+                current, settings["monthly_weekday"], settings["monthly_hour_utc"],
+            )
+            if current < monthly_slot and monthly_slot.date() == current.date():
+                return {
+                    "status": "waiting", "issue_type": "monthly", "reason": "before_schedule",
+                    "scheduled_at": monthly_slot.isoformat().replace("+00:00", "Z"),
+                }
+        if settings["weekly_enabled"]:
+            weekly_slot = self._weekly_slot(
+                current, settings["weekly_weekday"], settings["weekly_hour_utc"],
+            )
+        monthly_due = bool(
+            monthly_slot is not None and current >= monthly_slot
+            and (current - monthly_slot) <= grace
         )
-        issue_type = ""
-        if monthly_day:
-            if current.hour < settings["monthly_hour_utc"]:
-                return {"status": "waiting", "issue_type": "monthly", "reason": "before_schedule"}
-            issue_type = "monthly"
-        elif settings["weekly_enabled"] and current.weekday() == settings["weekly_weekday"]:
-            if current.hour < settings["weekly_hour_utc"]:
-                return {"status": "waiting", "issue_type": "weekly", "reason": "before_schedule"}
-            issue_type = "weekly"
-        else:
+        weekly_due = bool(
+            weekly_slot is not None and current >= weekly_slot
+            and (current - weekly_slot) <= grace
+        )
+        if not monthly_due and not weekly_due:
+            next_weekly = self._next_occurrence(
+                current, weekday=settings["weekly_weekday"],
+                hour=settings["weekly_hour_utc"], first_of_month=False,
+            )
+            if (
+                settings["weekly_enabled"]
+                and current < next_weekly
+                and next_weekly.date() == current.date()
+            ):
+                return {
+                    "status": "waiting", "issue_type": "weekly", "reason": "before_schedule",
+                    "scheduled_at": next_weekly.isoformat().replace("+00:00", "Z"),
+                }
             return {"status": "not_due", "action": "none"}
 
-        issue_key = self._issue_key(issue_type, current)
-        with connect_database(self.db_path) as conn:
-            conn.row_factory = __import__("sqlite3").Row
-            existing = conn.execute(
-                "SELECT * FROM newsletter_issues WHERE issue_type = ? AND issue_key = ?",
-                (issue_type, issue_key),
-            ).fetchone()
-            existing_campaign = None
-            if existing and existing["campaign_id"]:
-                existing_campaign = self._campaign_row(conn, int(existing["campaign_id"]))
-        if existing_campaign:
-            status = str(existing_campaign.get("status") or "")
-            if status in {"approved", "sending"}:
-                result = self.send_campaign(
-                    int(existing_campaign["id"]), actor=actor, confirm=True, batch_limit=50
-                )
-                campaign_status = str((result.get("campaign") or {}).get("status") or status)
-                self._update_issue_status(int(existing_campaign["id"]), campaign_status=campaign_status)
-                return {"status": "resumed", "issue_type": issue_type, "issue_key": issue_key, **result}
-            return {"status": "already_processed", "issue_type": issue_type,
-                    "issue_key": issue_key, "campaign_status": status}
+        candidates: list[tuple[str, datetime]] = []
+        if monthly_due and monthly_slot is not None:
+            candidates.append(("monthly", monthly_slot))
+        if weekly_due and weekly_slot is not None:
+            candidates.append(("weekly", weekly_slot))
+        processed_result: Optional[Dict[str, Any]] = None
+        issue_type = ""
+        scheduled_at_slot: Optional[datetime] = None
+        issue_key = ""
+        for candidate_type, candidate_slot in candidates:
+            candidate_key = self._issue_key(candidate_type, candidate_slot)
+            scheduled_label = candidate_slot.isoformat().replace("+00:00", "Z")
+            catch_up = (current - candidate_slot) > timedelta(minutes=10)
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                existing = conn.execute(
+                    "SELECT * FROM newsletter_issues WHERE issue_type = ? AND issue_key = ?",
+                    (candidate_type, candidate_key),
+                ).fetchone()
+                existing_campaign = None
+                if existing and existing["campaign_id"]:
+                    existing_campaign = self._campaign_row(conn, int(existing["campaign_id"]))
+            if existing_campaign or existing:
+                status = str((existing_campaign or {}).get("status") or "")
+                if existing_campaign and status in {"approved", "sending"}:
+                    result = self.send_campaign(
+                        int(existing_campaign["id"]), actor=actor, confirm=True, batch_limit=50,
+                    )
+                    campaign_status = str((result.get("campaign") or {}).get("status") or status)
+                    self._update_issue_status(
+                        int(existing_campaign["id"]), campaign_status=campaign_status,
+                    )
+                    return {
+                        "status": "resumed", "issue_type": candidate_type,
+                        "issue_key": candidate_key, "scheduled_at": scheduled_label,
+                        "catch_up": catch_up, **result,
+                    }
+                processed_result = {
+                    "status": "already_processed", "issue_type": candidate_type,
+                    "issue_key": candidate_key, "campaign_status": status,
+                    "scheduled_at": scheduled_label, "catch_up": catch_up,
+                }
+                # Monthly replaces the weekly issue when both slots share a date.
+                if candidate_type == "monthly" and any(
+                    other_type == "weekly" and other_slot.date() == candidate_slot.date()
+                    for other_type, other_slot in candidates
+                ):
+                    return processed_result
+                continue
+            issue_type = candidate_type
+            scheduled_at_slot = candidate_slot
+            issue_key = candidate_key
+            break
+        if not issue_type or scheduled_at_slot is None:
+            return processed_result or {"status": "not_due", "action": "none"}
 
+        scheduled_label = scheduled_at_slot.isoformat().replace("+00:00", "Z")
+        catch_up = (current - scheduled_at_slot) > timedelta(minutes=10)
         manager = self._email_manager()
         if not manager or not manager.is_configured():
-            return {"status": "sender_not_configured", "issue_type": issue_type, "issue_key": issue_key}
+            return {
+                "status": "sender_not_configured", "issue_type": issue_type,
+                "issue_key": issue_key, "scheduled_at": scheduled_label,
+                "catch_up": catch_up,
+            }
         self.sync_guest_profiles(actor=actor, confirm=True)
-        with connect_database(self.db_path) as conn:
-            conn.row_factory = __import__("sqlite3").Row
-            if len(self._eligible_emails_conn(conn)) <= 0:
-                return {"status": "no_recipients", "issue_type": issue_type, "issue_key": issue_key}
-            try:
-                plan, rendered = self._build_issue_payload(
-                    conn, issue_type=issue_type, issue_key=issue_key, now=current
+        try:
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                if len(self._eligible_emails_conn(conn)) <= 0:
+                    return {
+                        "status": "no_recipients", "issue_type": issue_type,
+                        "issue_key": issue_key, "scheduled_at": scheduled_label,
+                        "catch_up": catch_up,
+                    }
+                try:
+                    plan, rendered = self._build_issue_payload(
+                        conn, issue_type=issue_type, issue_key=issue_key,
+                        now=scheduled_at_slot,
+                    )
+                except (ValueError, NewsletterError) as exc:
+                    return {
+                        "status": "no_content", "issue_type": issue_type,
+                        "issue_key": issue_key, "error": str(exc),
+                        "scheduled_at": scheduled_label, "catch_up": catch_up,
+                    }
+                plan["scheduled_at"] = scheduled_label
+                plan["catch_up"] = catch_up
+                campaign_id = self._create_autonomous_issue(
+                    conn, plan=plan, rendered=rendered, now=scheduled_at_slot, actor=actor,
                 )
-            except (ValueError, NewsletterError) as exc:
-                return {"status": "no_content", "issue_type": issue_type,
-                        "issue_key": issue_key, "error": str(exc)}
-            campaign_id = self._create_autonomous_issue(
-                conn, plan=plan, rendered=rendered, now=current, actor=actor
-            )
-            conn.commit()
+                conn.commit()
+        except sqlite3.IntegrityError:
+            return {
+                "status": "already_processed", "issue_type": issue_type,
+                "issue_key": issue_key, "reason": "concurrent_run",
+                "scheduled_at": scheduled_label, "catch_up": catch_up,
+            }
         result = self.send_campaign(campaign_id, actor=actor, confirm=True, batch_limit=50)
         campaign_status = str((result.get("campaign") or {}).get("status") or "sending")
         self._update_issue_status(campaign_id, campaign_status=campaign_status)
-        return {"status": "sent" if campaign_status in {"sent", "completed_with_failures"} else "sending",
-                "issue_type": issue_type, "issue_key": issue_key, **result}
+        return {
+            "status": "sent" if campaign_status in {"sent", "completed_with_failures"} else "sending",
+            "issue_type": issue_type, "issue_key": issue_key,
+            "scheduled_at": scheduled_label, "catch_up": catch_up, **result,
+        }
 
     # ---------------------------------------------------------------- campaigns
     @staticmethod

@@ -297,7 +297,8 @@ function renderAutomation(settings) {
   $('nl-monthly-hour').value = String(settings.monthly_hour_utc ?? 14);
   const nextWeekly = settings.next_weekly_at ? shortDate(settings.next_weekly_at) : 'Not scheduled';
   const nextMonthly = settings.next_monthly_at ? shortDate(settings.next_monthly_at) : 'Not scheduled';
-  $('nl-autopilot-next').textContent = `${settings.summary || 'Weekly/monthly schedule'} · Next weekly: ${nextWeekly} · Next monthly: ${nextMonthly}`;
+  const catchUp = settings.catch_up_hours ? ` · Catch-up window: ${settings.catch_up_hours}h` : '';
+  $('nl-autopilot-next').textContent = `${settings.summary || 'Weekly/monthly schedule'} · Next weekly: ${nextWeekly} · Next monthly: ${nextMonthly}${catchUp}`;
 }
 
 function renderIssues(issues) {

@@ -2774,6 +2774,19 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_073_newsletter_automation_lock(conn: sqlite3.Connection) -> None:
+        """Serialize newsletter autopilot runs across worker threads and replicas."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_automation_locks (
+                lock_name TEXT PRIMARY KEY,
+                owner TEXT NOT NULL DEFAULT '',
+                acquired_at INTEGER NOT NULL DEFAULT 0,
+                lease_until INTEGER NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2851,6 +2864,7 @@ class SchemaManager:
             (70, "slot_learning_once", SchemaManager._migration_070_slot_learning_once),
             (71, "episode_page_context", SchemaManager._migration_071_episode_page_context),
             (72, "resend_broadcasts", SchemaManager._migration_072_resend_broadcasts),
+            (73, "newsletter_automation_lock", SchemaManager._migration_073_newsletter_automation_lock),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

@@ -594,6 +594,31 @@ def test_versioned_assets_cache_but_private_api_does_not(monkeypatch, temp_db):
         assert "no-store" in private_api.headers["Cache-Control"]
 
 
+def test_newsletter_cron_trigger_requires_secret_and_respects_autopilot(monkeypatch, temp_db):
+    monkeypatch.delenv("MIRROR_TALK_NEWSLETTER_CRON_SECRET", raising=False)
+    with running_server(temp_db.db_path) as base_url:
+        unconfigured = requests.post(
+            f"{base_url}/api/newsletter/automation/cron", timeout=5,
+        )
+        assert unconfigured.status_code == 503
+
+        monkeypatch.setenv("MIRROR_TALK_NEWSLETTER_CRON_SECRET", "cron-secret-value")
+        missing = requests.post(f"{base_url}/api/newsletter/automation/cron", timeout=5)
+        wrong = requests.post(
+            f"{base_url}/api/newsletter/automation/cron",
+            headers={"X-Newsletter-Cron-Secret": "wrong-secret"}, timeout=5,
+        )
+        valid = requests.post(
+            f"{base_url}/api/newsletter/automation/cron",
+            headers={"X-Newsletter-Cron-Secret": "cron-secret-value"}, timeout=5,
+        )
+
+        assert missing.status_code == 401
+        assert wrong.status_code == 401
+        assert valid.status_code == 200
+        assert valid.json()["status"] == "disabled"
+
+
 def test_static_assets_and_healthz_support_head(monkeypatch, temp_db):
     with running_server(temp_db.db_path) as base_url:
         head = requests.head(f"{base_url}/static/mirror-talk-logo.png", timeout=5)
