@@ -7,7 +7,7 @@
   <link rel="icon" href="/static/mirror-talk-logo.png" type="image/png">
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261221.1">
-  <link rel="stylesheet" href="/static/newsletter.css?v=20261222.4">
+  <link rel="stylesheet" href="/static/newsletter.css?v=20261222.5">
 </head>
 <body>
 <main class="page-shell newsletter-page">
@@ -87,6 +87,11 @@
         <label>Hour UTC<input id="nl-monthly-hour" type="number" min="0" max="23" value="14"></label>
       </div>
       <p id="nl-autopilot-next" class="field-hint"></p>
+      <p id="nl-seasonal-note" class="field-hint"></p>
+      <div class="newsletter-test-row">
+        <label>Preview date for seasonal themes (optional)<input id="nl-preview-date" type="date"></label>
+        <span class="field-hint">Leave blank to preview today’s issue.</span>
+      </div>
       <div class="newsletter-form-actions">
         <button class="primary-button" type="submit">Save autopilot settings</button>
         <button id="nl-preview-weekly" class="secondary-button" type="button">Preview weekly HTML</button>
@@ -176,6 +181,6 @@
     <div id="nl-campaigns" class="newsletter-list" aria-live="polite"></div>
   </section>
 </main>
-<script src="/static/newsletter.js?v=20261222.2" defer></script>
+<script src="/static/newsletter.js?v=20261222.3" defer></script>
 </body>
 </html>

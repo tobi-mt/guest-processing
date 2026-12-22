@@ -80,6 +80,14 @@ function shortDate(value) {
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
 }
 
+function calendarDate(value) {
+  if (!value) return '';
+  const parts = String(value).split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return String(value);
+  const date = new Date(parts[0], parts[1] - 1, parts[2]);
+  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
 function formatPct(value) {
   return value == null ? '—' : `${value}%`;
 }
@@ -254,7 +262,30 @@ function renderDashboard(data) {
   ));
   renderCampaigns(data.campaigns || []);
   renderAutomation(data.automation || {});
+  renderSeasonal(data.seasonal || {});
   renderIssues(data.issues || []);
+}
+
+function renderSeasonal(seasonal) {
+  const note = $('nl-seasonal-note');
+  if (!note) return;
+  const parts = [];
+  const current = seasonal.current;
+  if (current) {
+    parts.push(`Current seasonal theme: ${current.label} (${calendarDate(current.window_start)} – ${calendarDate(current.window_end)}), applied automatically to the matching issue.`);
+  } else {
+    parts.push('No seasonal theme is active today.');
+  }
+  const upcoming = seasonal.upcoming || [];
+  if (upcoming.length) {
+    const next = upcoming[0];
+    const when = next.days_until === 0
+      ? 'starts today'
+      : `in ${next.days_until} day${next.days_until === 1 ? '' : 's'}`;
+    parts.push(`Next: ${next.label} (${calendarDate(next.window_start)} – ${calendarDate(next.window_end)}, ${when}).`);
+  }
+  parts.push('Themed months style the monthly issue and the first weekly issue in the observance window; Christmas and New Year theme every issue in their windows.');
+  note.textContent = parts.join(' ');
 }
 
 function renderAutomation(settings) {
@@ -553,7 +584,10 @@ $('nl-autopilot-form').addEventListener('submit', async (event) => {
 });
 
 function openIssuePreview(type) {
-  window.open(`/api/newsletter/automation/preview?type=${encodeURIComponent(type)}&format=html`, '_blank', 'noopener');
+  const dateInput = $('nl-preview-date');
+  const previewDate = dateInput ? dateInput.value : '';
+  const dateQuery = previewDate ? `&date=${encodeURIComponent(previewDate)}` : '';
+  window.open(`/api/newsletter/automation/preview?type=${encodeURIComponent(type)}&format=html${dateQuery}`, '_blank', 'noopener');
 }
 $('nl-preview-weekly').addEventListener('click', () => openIssuePreview('weekly'));
 $('nl-preview-monthly').addEventListener('click', () => openIssuePreview('monthly'));

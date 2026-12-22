@@ -7,6 +7,10 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, Optional
 
+from guest_database_manager.newsletter_seasons import (
+    DEFAULT_PALETTE,
+    seasonal_theme_for_issue,
+)
 from guest_database_manager.social_text import plain_line
 
 
@@ -27,6 +31,24 @@ HERO_IMAGE_URL = f"{NEWSLETTER_ASSET_BASE_URL}/newsletter-hero.gif"
 LOGO_IMAGE_URL = f"{NEWSLETTER_ASSET_BASE_URL}/mirror-talk-logo.png"
 FALLBACK_IMAGE_URL = LOGO_IMAGE_URL
 BOILERPLATE_RE = re.compile(r"become a paid subscriber:\s*https?://\S+", re.I)
+
+
+def _apply_palette(document: str, palette: Optional[Dict[str, str]]) -> str:
+    """Recolour the email template using the active theme palette."""
+    if not palette:
+        return document
+    replacements = {
+        default_hex: str(palette.get(key) or default_hex)
+        for key, default_hex in DEFAULT_PALETTE.items()
+        if str(palette.get(key) or default_hex) != default_hex
+    }
+    if not replacements:
+        return document
+    return re.sub(
+        r"#[0-9a-fA-F]{6}",
+        lambda match: replacements.get(match.group(0).lower(), match.group(0)),
+        document,
+    )
 
 
 def _parse_release(value: Any) -> Optional[datetime]:
@@ -200,6 +222,22 @@ def build_issue_plan(
     fresh_cutoff = now - timedelta(days=FRESH_WINDOW_DAYS[issue_type])
     used_ids: set[int] = set()
     used_categories: set[str] = set()
+    preliminary_theme = seasonal_theme_for_issue(now.date(), issue_type)
+    theme_keywords = tuple(
+        str(keyword).casefold()
+        for keyword in ((preliminary_theme or {}).get("keywords") or ())
+    )
+
+    def theme_match_rank(episode: Dict[str, Any]) -> int:
+        if not theme_keywords:
+            return 0
+        haystack = " ".join([
+            str(episode.get("title") or ""),
+            str(episode.get("excerpt") or ""),
+            str(episode.get("category") or ""),
+            str(episode.get("guest_name") or ""),
+        ]).casefold()
+        return 1 if any(keyword in haystack for keyword in theme_keywords) else 0
 
     eligible_fresh = [
         episode for episode in episodes.values()
@@ -212,7 +250,13 @@ def build_issue_plan(
     )
 
     others = [episode for episode in episodes.values() if int(episode["id"]) not in used_ids]
-    others.sort(key=lambda item: (_score(item, metrics), item["released_at"], int(item["id"])), reverse=True)
+    others.sort(
+        key=lambda item: (
+            theme_match_rank(item), _score(item, metrics),
+            item["released_at"], int(item["id"]),
+        ),
+        reverse=True,
+    )
     unfeatured = [episode for episode in others if int(episode["id"]) not in recent_ids]
     recommended = _pick_diverse(
         unfeatured if len(unfeatured) >= RECOMMENDED_LIMIT[issue_type] + LOVED_LIMIT[issue_type] else others,
@@ -231,13 +275,21 @@ def build_issue_plan(
     # Extremely small catalogues still get useful sections.
     if len(recommended) < RECOMMENDED_LIMIT[issue_type]:
         recommended.extend(_pick_diverse(
-            sorted(others, key=lambda item: _score(item, metrics), reverse=True),
+            sorted(
+                others,
+                key=lambda item: (theme_match_rank(item), _score(item, metrics)),
+                reverse=True,
+            ),
             count=RECOMMENDED_LIMIT[issue_type] - len(recommended),
             excluded_ids=used_ids, used_categories=used_categories,
         ))
     if len(loved) < LOVED_LIMIT[issue_type]:
         loved.extend(_pick_diverse(
-            sorted(others, key=lambda item: _score(item, metrics), reverse=True),
+            sorted(
+                others,
+                key=lambda item: (theme_match_rank(item), _score(item, metrics)),
+                reverse=True,
+            ),
             count=LOVED_LIMIT[issue_type] - len(loved),
             excluded_ids=used_ids, used_categories=used_categories,
         ))
@@ -247,7 +299,19 @@ def build_issue_plan(
     loved_cards = [_card(item, base_url=base_url, style="loved") for item in loved]
     all_cards = fresh_cards + recommended_cards + loved_cards
     month_name = now.strftime("%B")
-    date_label = f"{now.strftime('%B')} {now.day}, {now.year}"
+    date_label = f"{month_name} {now.day}, {now.year}"
+    if issue_type == "weekly":
+        if fresh_cards:
+            subject_title = fresh_cards[0]["short_title"]
+        elif recommended_cards:
+            subject_title = recommended_cards[0]["short_title"]
+        elif loved_cards:
+            subject_title = loved_cards[0]["short_title"]
+        else:
+            subject_title = ""
+    else:
+        subject_title = f"What we’re loving in {month_name}"
+    theme = seasonal_theme_for_issue(now.date(), issue_type, title=subject_title)
     if issue_type == "weekly":
         if fresh_cards:
             subject = f"This week at Mirror Talk: {fresh_cards[0]['short_title']}"
@@ -274,6 +338,24 @@ def build_issue_plan(
             f"A slower look back at {month_name} on Mirror Talk: the conversations that opened "
             "new perspectives, the voices worth sitting with, and the ideas we want to carry forward."
         )
+    palette = dict(DEFAULT_PALETTE)
+    recommended_overline = "Recommended listens"
+    recommended_heading = "Worth your next walk, commute, or quiet moment"
+    seasonal_theme_meta = None
+    if theme:
+        subject = theme["subject"]
+        eyebrow = theme["eyebrow"]
+        headline = theme["headline"]
+        intro = theme["intro"]
+        recommended_overline = theme["recommended_overline"]
+        recommended_heading = theme["recommended_heading"]
+        palette = dict(theme["palette"])
+        seasonal_theme_meta = {
+            "slug": theme["slug"],
+            "label": theme["label"],
+            "window_start": theme["window_start"],
+            "window_end": theme["window_end"],
+        }
     # Avoid awkward subjects.
     if len(subject) > 118:
         subject = subject[:117].rsplit(" ", 1)[0] + "…"
@@ -288,6 +370,10 @@ def build_issue_plan(
         "eyebrow": eyebrow,
         "headline": headline,
         "intro": intro,
+        "recommended_overline": recommended_overline,
+        "recommended_heading": recommended_heading,
+        "palette": palette,
+        "seasonal_theme": seasonal_theme_meta,
         "fresh": fresh_cards,
         "recommended": recommended_cards,
         "loved": loved_cards,
@@ -319,7 +405,10 @@ def render_issue_text(plan: Dict[str, Any]) -> str:
             sections.append(_render_text_section(card))
             sections.append("")
     if plan["recommended"]:
-        sections.extend(["RECOMMENDED FOR YOUR NEXT WALK", ""])
+        recommended_overline = str(
+            plan.get("recommended_overline") or "Recommended listens"
+        ).upper()
+        sections.extend([recommended_overline, ""])
         for card in plan["recommended"]:
             sections.append(_render_text_section(card))
             sections.append("")
@@ -399,14 +488,18 @@ def render_issue_html(plan: Dict[str, Any], *, base_url: str) -> str:
     fresh_section = _section_html(
         "Fresh from the studio", "New conversations to step into", plan["fresh"]
     )
+    recommended_overline = str(plan.get("recommended_overline") or "Recommended listens")
+    recommended_heading = str(
+        plan.get("recommended_heading") or "Worth your next walk, commute, or quiet moment"
+    )
     recommended_section = _section_html(
-        "Recommended listens", "Worth your next walk, commute, or quiet moment", plan["recommended"]
+        recommended_overline, recommended_heading, plan["recommended"]
     )
     loved_overline = "What we love this month" if plan["issue_type"] == "monthly" else "What we love this week"
     loved_section = _section_html(
         loved_overline, "The lines we keep thinking about", plan["loved"], quote=True
     )
-    return f"""<!doctype html>
+    document = f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -478,3 +571,4 @@ def render_issue_html(plan: Dict[str, Any], *, base_url: str) -> str:
   </table>
 </body>
 </html>"""
+    return _apply_palette(document, plan.get("palette"))

@@ -574,3 +574,107 @@ def test_weekly_autopilot_sends_once_with_rich_html_and_respects_schedule(temp_d
     repeated = service.newsletter.run_automation(now=now)
     assert repeated["status"] == "already_processed"
     assert len(manager.sent) == 1
+
+
+def test_seasonal_christmas_and_new_year_previews_use_theme_copy_and_palette(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    _seed_editorial_episode(
+        service, temp_db, n=0, title="A Quiet Christmas Conversation",
+        release_date="2026-12-15T04:00:00Z", guest="Holiday Guest", category="Health",
+    )
+    _seed_editorial_episode(
+        service, temp_db, n=1, title="Starting the Year with Intention",
+        release_date="2026-12-20T04:00:00Z", guest="New Year Guest", category="Personal Development",
+    )
+    _seed_editorial_episode(
+        service, temp_db, n=2, title="An Evergreen Conversation About Rest",
+        release_date="2025-01-10T09:00:00Z", guest="Evergreen Guest", category="Career",
+    )
+
+    christmas = service.newsletter.preview_issue(
+        "weekly", now=datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    )
+    assert christmas["seasonal_theme"]["slug"] == "christmas"
+    assert christmas["subject"].startswith("A Mirror Talk Christmas: ")
+    assert "THE CHRISTMAS EDIT" in christmas["body_html"]
+    assert "#a6332e" in christmas["body_html"]
+    assert "#b65324" not in christmas["body_html"]
+
+    new_year = service.newsletter.preview_issue(
+        "weekly", now=datetime(2026, 12, 29, 15, 0, tzinfo=timezone.utc)
+    )
+    assert new_year["seasonal_theme"]["slug"] == "new_year"
+    assert new_year["subject"].startswith("A fresh page for the new year: ")
+    assert "THE NEW YEAR EDIT" in new_year["body_html"]
+    assert "#9a6a1f" in new_year["body_html"]
+
+    regular_december = service.newsletter.preview_issue(
+        "monthly", now=datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+    )
+    assert regular_december["seasonal_theme"] is None
+    assert regular_december["subject"].startswith("The Mirror Talk Monthly:")
+
+    new_year_monthly = service.newsletter.preview_issue(
+        "monthly", now=datetime(2027, 1, 4, 15, 0, tzinfo=timezone.utc)
+    )
+    assert new_year_monthly["seasonal_theme"]["slug"] == "new_year"
+    assert new_year_monthly["subject"] == "The Mirror Talk Monthly · A fresh page for January"
+    assert "THE MONTHLY EDIT · NEW YEAR · JANUARY 2027" in new_year_monthly["body_html"]
+
+
+def test_seasonal_themed_month_collection_prefers_matching_episodes(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    for index, release in enumerate((
+        "2026-04-28T04:00:00Z", "2026-04-21T04:00:00Z", "2026-04-14T04:00:00Z",
+    )):
+        _seed_editorial_episode(
+            service, temp_db, n=index, title=f"Spring Episode {index + 1}",
+            release_date=release, guest=f"Spring Guest {index + 1}",
+            category=["Health", "Parenting", "Career"][index],
+        )
+    keyword_episode_id = _seed_editorial_episode(
+        service, temp_db, n=20, title="Healing Anxiety and Burnout at Work",
+        release_date="2025-02-10T09:00:00Z", guest="Calm Guest", category="Business",
+    )
+    for index, category in enumerate(("Finance", "Leadership", "Communication")):
+        _seed_editorial_episode(
+            service, temp_db, n=21 + index, title=f"Evergreen Story {index + 1}",
+            release_date=f"2025-0{index + 3}-10T09:00:00Z",
+            guest=f"Evergreen Guest {index + 1}", category=category,
+        )
+
+    preview = service.newsletter.preview_issue(
+        "monthly", now=datetime(2026, 5, 4, 15, 0, tzinfo=timezone.utc)
+    )
+    assert preview["seasonal_theme"]["slug"] == "mental_health_month"
+    assert preview["subject"].startswith(
+        "The Mirror Talk Monthly · Mental Health Awareness Month"
+    )
+    assert keyword_episode_id in preview["picks"]["recommended"]
+    assert "Mental Health Awareness Month collection" in preview["body_html"]
+    assert "MENTAL HEALTH AWARENESS MONTH COLLECTION" in preview["body_text"]
+    assert "#2f6f73" in preview["body_html"]
+    assert "#b65324" not in preview["body_html"]
+
+    late_weekly = service.newsletter.preview_issue(
+        "weekly", now=datetime(2026, 5, 19, 15, 0, tzinfo=timezone.utc)
+    )
+    assert late_weekly["seasonal_theme"] is None
+    assert late_weekly["subject"].startswith(("This week at Mirror Talk", "The Weekly Edit"))
+
+
+def test_newsletter_dashboard_includes_seasonal_calendar(temp_db):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    dashboard = service.newsletter.dashboard()
+    seasonal = dashboard["seasonal"]
+    assert "current" in seasonal and "upcoming" in seasonal
+    assert any(theme["slug"] == "christmas" for theme in seasonal["themes"])
+    assert any(theme["slug"] == "mental_health_month" for theme in seasonal["themes"])

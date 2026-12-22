@@ -37,6 +37,7 @@ from guest_database_manager.resend_broadcasts import (
     ResendBroadcastsError,
     ResendBroadcastsPermissionError,
 )
+from guest_database_manager.newsletter_seasons import seasonal_calendar
 
 logger = logging.getLogger(__name__)
 
@@ -905,6 +906,7 @@ class NewsletterService:
             "imports": self.list_imports(),
             "campaigns": self.list_campaigns(),
             "automation": self.automation_settings(),
+            "seasonal": seasonal_calendar(datetime.now(timezone.utc)),
             "issues": self.list_issues(),
         }
 
@@ -1120,6 +1122,7 @@ class NewsletterService:
             "subject": plan["subject"],
             "preview_text": plan["preview_text"],
             "headline": plan["headline"],
+            "seasonal_theme": plan.get("seasonal_theme"),
             "picks": plan["picks"],
             "all_episode_ids": plan["all_episode_ids"],
             "recipient_count": recipient_count,
@@ -1188,13 +1191,17 @@ class NewsletterService:
         self, conn, *, plan: Dict[str, Any], rendered: Dict[str, str], now: datetime, actor: str,
     ) -> int:
         eligible = len(self._eligible_emails_conn(conn))
+        theme_label = str((plan.get("seasonal_theme") or {}).get("label") or "").strip()
+        campaign_name = f"{plan['issue_type'].title()} edit · {plan['issue_key']}"
+        if theme_label:
+            campaign_name = f"{campaign_name} · {theme_label}"
         cursor = conn.execute(
             """INSERT INTO newsletter_campaigns
                (name, subject, preview_text, body_text, body_html, status,
                 created_by, approved_by, approved_at, total_recipients, kind, issue_key)
                VALUES (?, ?, ?, ?, ?, 'approved', ?, ?, CURRENT_TIMESTAMP, ?, 'autonomous', ?)""",
             (
-                f"{plan['issue_type'].title()} edit · {plan['issue_key']}",
+                campaign_name[:160],
                 plan["subject"], plan["preview_text"], rendered["body_text"], rendered["body_html"],
                 actor[:120], actor[:120], eligible, plan["issue_key"],
             ),

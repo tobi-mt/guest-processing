@@ -12606,8 +12606,23 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 return
             query = self._query_params(self.path)
             issue_type = _normalize_text(query.get("type")).lower() or "weekly"
+            preview_now = None
+            preview_date = _normalize_text(query.get("date"))
+            if preview_date:
+                try:
+                    parsed_day = date.fromisoformat(preview_date)
+                except ValueError:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Preview date must use YYYY-MM-DD."},
+                    )
+                    return
+                preview_now = datetime(
+                    parsed_day.year, parsed_day.month, parsed_day.day, 12, 0,
+                    tzinfo=timezone.utc,
+                )
             try:
-                preview = self.service.newsletter.preview_issue(issue_type)
+                preview = self.service.newsletter.preview_issue(issue_type, now=preview_now)
             except (NewsletterError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
