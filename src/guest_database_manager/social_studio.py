@@ -156,7 +156,8 @@ class SocialStudio:
                           (SELECT COUNT(*) FROM social_clip_posts p
                            WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending','posted')) AS scheduled_count,
                           (SELECT MIN(p.scheduled_for) FROM social_clip_posts p
-                           WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending')) AS next_post_at
+                           WHERE p.clip_id = c.id AND p.status IN ('scheduled','sending')
+                             AND p.last_error NOT LIKE 'Holding %') AS next_post_at
                    FROM social_clips c
                    LEFT JOIN episodes e ON e.id = c.episode_id
                    ORDER BY CASE WHEN c.review_status='archive' THEN 1 ELSE 0 END,
