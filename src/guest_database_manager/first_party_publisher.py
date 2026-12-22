@@ -25,7 +25,8 @@ ANALYTICS_TOKEN_KEY_ENV = "MIRROR_TALK_ANALYTICS_TOKEN_ENCRYPTION_KEY"
 BLUESKY_BASE = "https://bsky.social/xrpc"
 SUPPORTED_PLATFORMS = (
     "bluesky", "wordpress", "youtube", "tumblr", "pinterest", "facebook", "instagram",
-    "threads", "linkedin",
+    "threads", "linkedin", "mastodon", "reddit", "telegram", "discord", "medium",
+    "substack", "flipboard",
 )
 
 

@@ -1,0 +1,260 @@
+"""Coverage for the Mastodon, Reddit, Telegram, Discord, Medium, Substack and Flipboard connectors."""
+
+from __future__ import annotations
+
+from io import BytesIO
+from unittest.mock import patch
+
+import pytest
+from PIL import Image
+
+from guest_database_manager.first_party_publisher import PublisherError
+from guest_database_manager.social_providers import (
+    DiscordPublisher,
+    FlipboardPublisher,
+    MastodonOAuth,
+    MastodonPublisher,
+    MediumPublisher,
+    RedditOAuth,
+    RedditPublisher,
+    SubstackPublisher,
+    TelegramPublisher,
+)
+
+
+def _png(width: int = 120, height: int = 80) -> bytes:
+    image = Image.new("RGB", (width, height), (240, 240, 240))
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, payload=None, *, text=None, content=None):
+        self.status_code = int(status_code)
+        self._payload = payload
+        self.ok = 200 <= self.status_code < 400
+        if text is not None:
+            self.text = text
+        elif payload is not None:
+            import json as _json
+
+            self.text = _json.dumps(payload)
+        else:
+            self.text = ""
+        self.content = content if content is not None else self.text.encode()
+
+    def json(self):
+        if self._payload is not None:
+            return self._payload
+        import json as _json
+
+        return _json.loads(self.text)
+
+
+def test_mastodon_oauth_and_media_publishing():
+    oauth = MastodonOAuth({"client_id": "cid", "client_secret": "csec"}, instance="mastodon.social")
+    url = oauth.authorize_url("https://example.test/callback", "state-1")
+    assert url.startswith("https://mastodon.social/oauth/authorize?")
+    assert "client_id=cid" in url and "write%3Astatuses" in url and "state-1" in url
+
+    token = FakeResponse(200, {"access_token": "mastodon-token", "scope": "read:accounts write:statuses write:media"})
+    with patch("guest_database_manager.social_providers.requests.post", return_value=token) as post:
+        exchanged = oauth.exchange("auth-code", "https://example.test/callback")
+    assert exchanged["access_token"] == "mastodon-token"
+    assert post.call_args.kwargs["data"]["grant_type"] == "authorization_code"
+
+    creds = {"access_token": "mastodon-token", "instance": "mastodon.social", "username": "mirrortalkTO"}
+    publisher = MastodonPublisher(creds)
+    with patch(
+        "guest_database_manager.social_providers.requests.request",
+        return_value=FakeResponse(200, {"id": "42", "username": "mirrortalkTO", "acct": "mirrortalkTO"}),
+    ) as request:
+        profile = publisher.verify()
+    assert profile["username"] == "mirrortalkTO"
+    assert request.call_args.args[1] == "https://mastodon.social/api/v1/accounts/verify_credentials"
+
+    media_response = FakeResponse(200, {"id": "media-1"})
+    status_response = FakeResponse(200, {"id": "99", "url": "https://mastodon.social/@mirrortalkTO/99"})
+    with patch("guest_database_manager.social_providers.requests.post", return_value=media_response) as post, patch(
+        "guest_database_manager.social_providers.requests.request", return_value=status_response
+    ) as request:
+        result = publisher.publish_images(
+            text="A grounded conversation.",
+            images=[_png()],
+            alt_texts=["Cover artwork"],
+        )
+    assert result["provider_post_id"] == "99"
+    assert result["provider_permalink"].endswith("/@mirrortalkTO/99")
+    media_call = post.call_args
+    status_call = request.call_args
+    assert media_call.args[0] == "https://mastodon.social/api/v2/media"
+    assert media_call.kwargs["data"]["description"] == "Cover artwork"
+    assert status_call.args[0] == "POST"
+    assert status_call.args[1] == "https://mastodon.social/api/v1/statuses"
+    assert status_call.kwargs["data"]["media_ids[]"] == ["media-1"]
+
+
+def test_reddit_oauth_refresh_and_submit():
+    oauth = RedditOAuth({"client_id": "rid", "client_secret": "rsec"})
+    url = oauth.authorize_url("https://example.test/reddit", "state-2")
+    assert url.startswith("https://www.reddit.com/api/v1/authorize?")
+    assert "scope=identity%20submit%20read" in url and "duration=permanent" in url
+
+    with patch(
+        "guest_database_manager.social_providers.requests.post",
+        return_value=FakeResponse(200, {"access_token": "at", "refresh_token": "rt", "expires_in": 3600}),
+    ) as post:
+        tokens = oauth.exchange("code", "https://example.test/reddit")
+    assert tokens["access_token"] == "at" and tokens["refresh_token"] == "rt"
+    assert post.call_args.kwargs["data"]["grant_type"] == "authorization_code"
+    assert post.call_args.kwargs["auth"] == ("rid", "rsec")
+
+    creds = {"access_token": "at", "refresh_token": "rt", "expires_at": 9999999999, "username": "Only-Podcast"}
+    publisher = RedditPublisher(creds)
+    submit = FakeResponse(200, {"json": {"errors": [], "data": {"id": "abc123", "url": "https://www.reddit.com/r/podcasts/comments/abc123/"}}})
+    with patch("guest_database_manager.social_providers.requests.request", return_value=submit) as request:
+        result = publisher.publish_images(text="Episode reflection and link.", title="Rebuilding Confidence", link_url="https://mirrortalkpodcast.com/l/1/reddit")
+    assert result["provider_post_id"] == "abc123"
+    assert result["provider_permalink"].startswith("https://www.reddit.com/r/")
+    call = request.call_args
+    assert call.args[0] == "POST" and call.args[1] == "https://oauth.reddit.com/api/submit"
+    assert call.kwargs["data"]["sr"] == "u_Only-Podcast"
+    assert call.kwargs["data"]["title"] == "Rebuilding Confidence"
+    assert call.kwargs["data"]["kind"] == "self"
+
+    error_response = FakeResponse(200, {"json": {"errors": [["SUBREDDIT_NOEXIST", "that subreddit does not exist", "sr"]]}})
+    with patch("guest_database_manager.social_providers.requests.request", return_value=error_response):
+        with pytest.raises(PublisherError, match="Reddit rejected the post"):
+            publisher.publish_images(text="Episode reflection.")
+
+
+def test_telegram_verify_and_album_publish():
+    publisher = TelegramPublisher({"bot_token": "123:abc", "chat_id": "@mirrortalk"})
+    me = FakeResponse(200, {"ok": True, "result": {"id": 1, "username": "mirror_talk_bot"}})
+    chat = FakeResponse(200, {"ok": True, "result": {"id": -1001, "username": "mirrortalk", "title": "Mirror Talk"}})
+    with patch("guest_database_manager.social_providers.requests.get", return_value=me), patch(
+        "guest_database_manager.social_providers.requests.post", return_value=chat
+    ):
+        identity = publisher.verify()
+    assert identity["bot_username"] == "mirror_talk_bot"
+    assert identity["chat_username"] == "mirrortalk"
+
+    album = FakeResponse(200, {"ok": True, "result": [{"message_id": 777}]})
+    with patch("guest_database_manager.social_providers.requests.post", return_value=album) as post:
+        result = publisher.publish_images(text="A grounded conversation.", images=[_png(), _png()])
+    assert result["provider_post_id"] == "777"
+    assert result["provider_permalink"] == "https://t.me/mirrortalk/777"
+    call = post.call_args
+    assert call.args[0].endswith("/sendMediaGroup")
+    media = __import__("json").loads(call.kwargs["data"]["media"])
+    assert len(media) == 2 and media[0]["caption"] == "A grounded conversation."
+    assert "file0" in call.kwargs["files"] and "file1" in call.kwargs["files"]
+
+
+def test_discord_webhook_publish_and_verify():
+    publisher = DiscordPublisher({"webhook_url": "https://discord.com/api/webhooks/111/token", "guild_id": "222", "channel_id": "333"})
+    with patch(
+        "guest_database_manager.social_providers.requests.get",
+        return_value=FakeResponse(200, {"id": "111", "name": "Mirror Talk Publisher", "guild_id": "222", "channel_id": "333"}),
+    ):
+        identity = publisher.verify()
+    assert identity["name"] == "Mirror Talk Publisher"
+
+    response = FakeResponse(200, {"id": "999", "channel_id": "333", "guild_id": "222"})
+    with patch("guest_database_manager.social_providers.requests.post", return_value=response) as post:
+        result = publisher.publish_images(text="A grounded conversation.", images=[_png()], alt_texts=["Cover artwork"])
+    assert result["provider_post_id"] == "999"
+    assert result["provider_permalink"] == "https://discord.com/channels/222/333/999"
+    call = post.call_args
+    assert call.kwargs["params"] == {"wait": "true"}
+    payload = __import__("json").loads(call.kwargs["data"]["payload_json"])
+    assert payload["content"] == "A grounded conversation."
+    assert payload["attachments"][0]["description"] == "Cover artwork"
+    assert call.kwargs["files"][0][0] == "files[0]"
+
+
+def test_medium_cookie_graphql_publish():
+    publisher = MediumPublisher({"session_cookie": "sid=medium-sid; xsrf=medium-xsrf"})
+    viewer = FakeResponse(200, {"data": {"viewer": {"id": "u1", "username": "mirrortalkpodcast", "name": "Mirror Talk"}}})
+    create = FakeResponse(200, {"data": {"createPost": {"id": "p1", "mediumUrl": ""}}})
+    deltas = FakeResponse(200, {"success": True, "payload": {"value": {"id": "p1"}}})
+    publish = FakeResponse(200, {"data": {"publishPost": {"id": "p1", "mediumUrl": "https://medium.com/@mirrortalkpodcast/story"}}})
+    with patch("guest_database_manager.social_providers.requests.post", side_effect=[viewer, create, deltas, publish]) as post:
+        identity = publisher.verify()
+        assert identity["username"] == "mirrortalkpodcast"
+        result = publisher.publish_images(text="Rebuilding Confidence\n\nA grounded conversation about starting again.", title="Rebuilding Confidence")
+    assert result["provider_post_id"] == "p1"
+    assert result["provider_permalink"] == "https://medium.com/@mirrortalkpodcast/story"
+    create_call, delta_call, publish_call = post.call_args_list[1:]
+    assert create_call.kwargs["headers"]["graphql-operation"] == "CreatePostMutation"
+    assert create_call.kwargs["headers"]["Cookie"] == "sid=medium-sid; xsrf=medium-xsrf"
+    assert create_call.kwargs["headers"]["x-xsrf-token"] == "medium-xsrf"
+    assert delta_call.args[0] == "https://medium.com/p/p1/deltas"
+    assert delta_call.kwargs["json"]["baseRev"] == -1
+    assert publish_call.kwargs["headers"]["graphql-operation"] == "PublishPostMutation"
+
+
+def test_substack_cookie_publish_web_only():
+    publisher = SubstackPublisher({"publication": "mirrortalk", "session_cookie": "substack.sid=ss-secret"})
+    profile = FakeResponse(200, {"id": "u1", "handle": "mirrortalk", "publicationUsers": [{"is_primary": True, "publication": {"subdomain": "mirrortalk", "name": "Mirror Talk"}}]})
+    draft = FakeResponse(200, {"id": "draft-1", "slug": "rebuilding-confidence", "canonical_url": "https://mirrortalk.substack.com/p/rebuilding-confidence"})
+    publish = FakeResponse(200, {"id": "draft-1"})
+    with patch("guest_database_manager.social_providers.requests.get", return_value=profile) as get:
+        identity = publisher.verify()
+    assert identity["publication"] == "mirrortalk"
+    assert get.call_args.kwargs["headers"]["Cookie"] == "substack.sid=ss-secret"
+    with patch("guest_database_manager.social_providers.requests.request", side_effect=[draft, publish]) as request:
+        result = publisher.publish_images(text="Rebuilding Confidence\n\nA grounded conversation.", title="Rebuilding Confidence")
+    assert result["provider_post_id"] == "draft-1"
+    assert result["provider_permalink"] == "https://mirrortalk.substack.com/p/rebuilding-confidence"
+    create_call, publish_call = request.call_args_list
+    assert create_call.args[0] == "POST" and create_call.args[1].endswith("/api/v1/drafts")
+    assert "<p>A grounded conversation.</p>" in create_call.kwargs["json"]["draft_body"]
+    assert publish_call.kwargs["json"] == {"send": False, "share_automatically": False}
+
+
+def test_flipboard_cookie_publish():
+    publisher = FlipboardPublisher({
+        "session_cookie": "sid=flip-cookie; userid=4188445866",
+        "magazine_id": "flipboard/mag-abc:m:4188445866",
+        "magazine_url": "https://flipboard.com/@tobiojekunle/mirror-talk-3n2mqedcy",
+        "username": "tobiojekunle",
+    })
+    assert publisher.userid == "4188445866"
+    info = FakeResponse(200, {"username": "tobiojekunle"})
+    with patch("guest_database_manager.social_providers.requests.get", return_value=info):
+        identity = publisher.verify()
+    assert identity["username"] == "tobiojekunle"
+    share = FakeResponse(200, {"id": "flip-item-1"})
+    with patch("guest_database_manager.social_providers.requests.post", return_value=share) as post:
+        result = publisher.publish_images(
+            text="Soulful Conversations from Mirror Talk.",
+            link_url="https://mirrortalkpodcast.com/l/12/flipboard",
+        )
+    assert result["provider_post_id"] == "flip-item-1"
+    assert result["provider_permalink"] == "https://flipboard.com/@tobiojekunle/mirror-talk-3n2mqedcy"
+    call = post.call_args
+    assert call.args[0] == "https://flipboard.com/api/v2/social/shareWithComment"
+    assert call.kwargs["params"]["userid"] == "4188445866"
+    assert call.kwargs["json"] == {
+        "url": "https://mirrortalkpodcast.com/l/12/flipboard",
+        "target": "flipboard/mag-abc:m:4188445866",
+        "text": "Soulful Conversations from Mirror Talk.",
+    }
+    assert call.kwargs["headers"]["Cookie"] == "sid=flip-cookie; userid=4188445866"
+
+
+def test_new_platform_credentials_are_saved_encrypted(temp_db):
+    from guest_database_manager.first_party_publisher import SocialAccountStore
+
+    store = SocialAccountStore(temp_db.db_path, encryption_key="test-key-for-new-platforms-123456")
+    for platform in ("mastodon", "reddit", "telegram", "discord", "medium", "substack", "flipboard"):
+        stored = store.save(
+            platform=platform,
+            account_label=f"Mirror Talk {platform}",
+            username="mirrortalk",
+            credentials={"token": f"{platform}-secret"},
+        )
+        assert stored["platform"] == platform
+    assert store.credentials(store.list()[0]["id"]) == {"token": f"{store.list()[0]['platform']}-secret"}

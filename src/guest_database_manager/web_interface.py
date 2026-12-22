@@ -121,23 +121,39 @@ from guest_database_manager.growth_loops import GrowthLoops
 from guest_database_manager.social_ingest import audience_timezone
 from guest_database_manager.social_ingest import SocialIngest, SocialIngestError
 from guest_database_manager.social_providers import (
+    DiscordPublisher,
     FacebookPublisher,
+    FlipboardPublisher,
     GoogleOAuth,
     InstagramPublisher,
     LinkedInOAuth,
     LinkedInPublisher,
+    MastodonOAuth,
+    MastodonPublisher,
+    MediumPublisher,
     MetaOAuth,
     PinterestOAuth,
     PinterestPublisher,
     ProviderAppStore,
+    RedditOAuth,
+    RedditPublisher,
+    SubstackPublisher,
+    TelegramPublisher,
     ThreadsOAuth,
     ThreadsPublisher,
     TumblrOAuth,
     TumblrPublisher,
     YouTubePublisher,
+    mastodon_instance,
     signed_state,
     verify_state,
 )
+
+DIRECT_PUBLISH_PLATFORMS = frozenset({
+    "bluesky", "facebook", "instagram", "threads", "linkedin", "wordpress",
+    "youtube", "pinterest", "tumblr", "mastodon", "reddit", "telegram",
+    "discord", "medium", "substack", "flipboard",
+})
 from guest_database_manager.social_funnel import (
     FunnelStore,
     is_bot_user_agent,
@@ -1177,10 +1193,7 @@ class GuestWebService:
             str(account.get("platform") or "")
             for account in self.social_accounts.list()
             if account.get("status") == "connected"
-            and account.get("platform") in {
-                "bluesky", "facebook", "instagram", "threads", "linkedin",
-                "wordpress", "youtube", "pinterest", "tumblr",
-            }
+            and account.get("platform") in DIRECT_PUBLISH_PLATFORMS
         })
         buffer_status = self.buffer_publish_status()
         buffer_platforms = sorted((buffer_status.get("channels") or {}).keys())
@@ -1475,6 +1488,78 @@ class GuestWebService:
                         description=body,
                         tags=["Mirror Talk", "Soulful Conversations", "Shorts"],
                     )
+                elif platform == "mastodon":
+                    result = MastodonPublisher(creds).publish_images(
+                        text=body,
+                        images=[slide["png"] for slide in slides],
+                        alt_texts=alt_texts,
+                    )
+                elif platform == "reddit":
+                    title = plain_line(
+                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+                    ) or "Mirror Talk"
+                    account_id = target.get("id")
+
+                    def save_reddit(updated: Dict[str, Any], account_id=account_id) -> None:
+                        if account_id is not None:
+                            self.social_accounts.update_credentials(int(account_id), updated)
+
+                    result = RedditPublisher(
+                        creds,
+                        app=self.provider_apps.get("reddit"),
+                        save_credentials=save_reddit,
+                    ).publish_images(
+                        text=body,
+                        title=title,
+                        link_url=f"{self._public_base_url()}/l/{int(episode_id)}/reddit",
+                    )
+                elif platform == "telegram":
+                    result = TelegramPublisher(creds).publish_images(
+                        text=body,
+                        images=[slide["png"] for slide in slides],
+                        alt_texts=alt_texts,
+                    )
+                elif platform == "discord":
+                    result = DiscordPublisher(creds).publish_images(
+                        text=body,
+                        images=[slide["png"] for slide in slides],
+                        alt_texts=alt_texts,
+                    )
+                elif platform == "medium":
+                    title = plain_line(
+                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+                    ) or "Mirror Talk"
+                    result = MediumPublisher(creds).publish_images(
+                        text=body,
+                        title=title,
+                        images=[slide["png"] for slide in slides],
+                        alt_texts=alt_texts,
+                    )
+                elif platform == "substack":
+                    title = plain_line(
+                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+                    ) or "Mirror Talk"
+                    result = SubstackPublisher(creds).publish_images(
+                        text=body,
+                        title=title,
+                        images=[slide["png"] for slide in slides],
+                        alt_texts=alt_texts,
+                        link_url=f"{self._public_base_url()}/l/{int(episode_id)}/substack",
+                    )
+                elif platform == "flipboard":
+                    title = plain_line(
+                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+                    ) or "Mirror Talk"
+                    flipboard_url = str(
+                        record.get("public_episode_url")
+                        or record.get("show_notes_url")
+                        or f"{self._public_base_url()}/l/{int(episode_id)}/flipboard"
+                    ).strip()
+                    result = FlipboardPublisher(creds).publish_images(
+                        text=body,
+                        title=title,
+                        link_url=flipboard_url,
+                    )
                 else:
                     raise PublisherError("This platform has no direct image publisher.")
                 delivery = {
@@ -1523,13 +1608,10 @@ class GuestWebService:
         if not record:
             raise WebInterfaceError("Episode not found.")
         normalized = _normalize_text(platform).lower()
-        if normalized not in {
-            "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
-            "tiktok", "wordpress", "youtube", "pinterest", "tumblr",
-        }:
+        if normalized not in DIRECT_PUBLISH_PLATFORMS.union({"tiktok", "x"}):
             raise WebInterfaceError("This channel is not enabled for auto-publishing.")
         body = fit_platform_text(normalized, clean_post_text(text))
-        if not body or len(body) > 6000:
+        if not body or len(body) > 12000:
             raise WebInterfaceError("A complete draft is required before publishing.")
         title = plain_line(
             record.get("published_title")
@@ -1540,10 +1622,7 @@ class GuestWebService:
         safe_variant = re.sub(r"[^a-zA-Z0-9_-]+", "-", plain_line(variant)).strip("-")[:24]
         if safe_variant:
             reference_key = f"{reference_key}:{safe_variant}"
-        if normalized in {
-            "bluesky", "facebook", "instagram", "threads", "linkedin",
-            "wordpress", "youtube", "pinterest", "tumblr",
-        }:
+        if normalized in DIRECT_PUBLISH_PLATFORMS:
             credentials = self._first_party_account_credentials(normalized)
             if credentials:
                 try:
@@ -1756,10 +1835,7 @@ class GuestWebService:
                         str(account.get("platform") or "")
                         for account in self.social_accounts.list()
                         if account.get("status") == "connected"
-                        and account.get("platform") in {
-                            "bluesky", "facebook", "instagram", "threads", "linkedin",
-                            "wordpress", "youtube", "pinterest", "tumblr",
-                        }
+                        and account.get("platform") in DIRECT_PUBLISH_PLATFORMS
                     }
                     for connected_platform in connected_direct:
                         self.content_amplification.release_holds(connected_platform)
@@ -1813,10 +1889,7 @@ class GuestWebService:
                             platform = str(post.get("platform") or "").lower()
                             direct_credentials = (
                                 self._first_party_account_credentials(platform)
-                                if platform in {
-                                    "bluesky", "facebook", "instagram", "threads", "linkedin",
-                                    "wordpress", "youtube", "pinterest", "tumblr",
-                                }
+                                if platform in DIRECT_PUBLISH_PLATFORMS
                                 else None
                             )
                             has_buffer = bool(buffer_client and platform in buffer_platforms)
@@ -11961,7 +12034,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 supported.append("threads")
             if self.service.provider_apps.configured("linkedin"):
                 supported.append("linkedin")
-            supported.extend(("pinterest", "tumblr"))
+            supported.extend((
+                "pinterest", "tumblr", "mastodon", "reddit", "telegram", "discord",
+                "medium", "substack", "flipboard",
+            ))
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -12004,15 +12080,20 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     LinkedInOAuth(linkedin_app).authorize_url(redirect_uri, signed_state("linkedin"))
                 )
                 return
-            if platform in {"pinterest", "tumblr"}:
+            if platform in {"pinterest", "tumblr", "mastodon", "reddit"}:
                 app = self.service.provider_apps.get(platform)
                 if not app:
                     self._redirect(f"/social?connect={platform}&state=not_configured")
                     return
                 callback = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
-                oauth = (
-                    PinterestOAuth(app) if platform == "pinterest" else TumblrOAuth(app)
-                )
+                if platform == "pinterest":
+                    oauth = PinterestOAuth(app)
+                elif platform == "tumblr":
+                    oauth = TumblrOAuth(app)
+                elif platform == "mastodon":
+                    oauth = MastodonOAuth(app, instance=mastodon_instance())
+                else:
+                    oauth = RedditOAuth(app)
                 self._redirect(oauth.authorize_url(callback, signed_state(platform)))
                 return
             if platform != "youtube":
@@ -12226,6 +12307,70 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 target = "/social?connect=youtube&state=error"
             else:
                 target = "/social?connect=youtube&state=connected"
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
+            else:
+                self._redirect(target)
+            return
+
+        if request_path in {
+            "/api/social/oauth/mastodon/callback",
+            "/api/social/oauth/reddit/callback",
+        }:
+            platform = "mastodon" if "mastodon" in request_path else "reddit"
+            query = self._query_params(self.path)
+            if query.get("error"):
+                self._redirect(f"/social?connect={platform}&state=denied")
+                return
+            error_reason = ""
+            try:
+                if not verify_state(query.get("state", ""), platform):
+                    raise PublisherError("This connection link expired; start again from Social Studio.")
+                app = self.service.provider_apps.get(platform)
+                if not app:
+                    raise PublisherError(f"{platform.title()} app credentials are not configured.")
+                redirect_uri = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
+                if platform == "mastodon":
+                    instance = mastodon_instance()
+                    tokens = MastodonOAuth(app, instance=instance).exchange(query.get("code", ""), redirect_uri)
+                    credentials = {**dict(tokens), "instance": instance}
+                    profile = MastodonPublisher(credentials).verify()
+                    username = _normalize_text(profile.get("username"))[:200]
+                    credentials.update({
+                        "username": username,
+                        "acct": _normalize_text(profile.get("acct")),
+                    })
+                    self.service.social_accounts.save(
+                        platform="mastodon",
+                        account_label=f"Mastodon @{username}@{instance}"[:120],
+                        username=username,
+                        credentials=credentials,
+                        scopes=_normalize_text(credentials.get("scope")),
+                    )
+                else:
+                    tokens = RedditOAuth(app).exchange(query.get("code", ""), redirect_uri)
+                    credentials = dict(tokens)
+                    profile = RedditPublisher(credentials, app=app).verify()
+                    username = _normalize_text(profile.get("username"))[:200]
+                    credentials["username"] = username
+                    self.service.social_accounts.save(
+                        platform="reddit",
+                        account_label=f"Reddit u/{username}"[:120],
+                        username=username,
+                        credentials=credentials,
+                        scopes=_normalize_text(credentials.get("scope")),
+                    )
+                self.service.content_amplification.release_holds(platform)
+            except PublisherError as exc:
+                error_reason = str(exc)
+                logger.warning("%s connection failed: %s", platform.title(), exc)
+                target = "/social?" + urlencode({
+                    "connect": platform,
+                    "state": "error",
+                    "reason": error_reason[:240],
+                })
+            else:
+                target = f"/social?connect={platform}&state=connected"
             if not self._is_authorized_dashboard_request():
                 self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
             else:
@@ -13788,8 +13933,29 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 elif platform == "wordpress":
                     publisher = WordPressPublisher(credentials)
                     identity = publisher.verify()
+                elif platform == "telegram":
+                    publisher = TelegramPublisher(credentials)
+                    identity = publisher.verify()
+                    credentials["chat_username"] = identity.get("chat_username") or ""
+                elif platform == "discord":
+                    publisher = DiscordPublisher(credentials)
+                    identity = publisher.verify()
+                    credentials["guild_id"] = identity.get("guild_id") or ""
+                    credentials["channel_id"] = identity.get("channel_id") or ""
+                elif platform == "medium":
+                    publisher = MediumPublisher(credentials)
+                    identity = publisher.verify()
+                elif platform == "substack":
+                    publisher = SubstackPublisher(credentials)
+                    identity = publisher.verify()
+                    if identity.get("publication"):
+                        credentials["publication"] = identity["publication"]
+                elif platform == "flipboard":
+                    publisher = FlipboardPublisher(credentials)
+                    identity = publisher.verify()
+                    credentials["username"] = identity.get("username") or ""
                 else:
-                    raise PublisherError("Phase A supports Bluesky and WordPress accounts.")
+                    raise PublisherError("Connect this platform with its Connect button.")
                 account = self.service.social_accounts.save(
                     platform=platform,
                     account_label=_normalize_text(payload.get("account_label")) or identity.get("username") or platform,

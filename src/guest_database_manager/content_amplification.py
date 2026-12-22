@@ -957,7 +957,8 @@ class ContentAmplification:
             if item.strip().lower() in {
                 "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
                 "youtube", "tiktok", "reddit", "newsletter", "wordpress",
-                "pinterest", "tumblr",
+                "pinterest", "tumblr", "mastodon", "medium", "substack",
+                "flipboard", "telegram", "discord",
             }
         ]
         try:
@@ -1208,6 +1209,8 @@ class ContentAmplification:
             if platform in {
                 "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
                 "tiktok", "newsletter", "pinterest", "tumblr", "youtube", "wordpress",
+                "mastodon", "reddit", "medium", "substack", "flipboard", "telegram",
+                "discord",
             }
         ]
         if not allowed:

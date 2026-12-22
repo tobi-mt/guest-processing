@@ -13,6 +13,7 @@ import json
 import os
 import time
 from datetime import datetime, timezone
+from html import escape as html_escape
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import quote, urlencode
@@ -138,6 +139,13 @@ class ProviderAppStore:
             "tumblr": (
                 ("MIRROR_TALK_TUMBLR_CLIENT_ID", "MIRROR_TALK_TUMBLR_CLIENT_SECRET"),
                 ("TUMBLR_CONSUMER_KEY", "TUMBLR_CONSUMER_SECRET"),
+            ),
+            "mastodon": (
+                ("MIRROR_TALK_MASTODON_CLIENT_ID", "MIRROR_TALK_MASTODON_CLIENT_SECRET"),
+            ),
+            "reddit": (
+                ("MIRROR_TALK_REDDIT_CLIENT_ID", "MIRROR_TALK_REDDIT_CLIENT_SECRET"),
+                ("REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"),
             ),
         }.get(platform, ())
         for id_env, secret_env in env_pairs:
@@ -2099,4 +2107,1321 @@ class TumblrPublisher:
             "provider": "tumblr",
             "provider_post_id": post_id,
             "provider_permalink": f"{base}/post/{post_id}",
+        }
+
+
+# ---------------------------------------------------------------------------
+# Future platforms: Mastodon, Reddit, Telegram, Discord, Medium, Substack,
+# Flipboard.  Each class keeps credentials in the caller-supplied dictionary
+# so the encrypted SocialAccountStore remains the single credential boundary.
+# ---------------------------------------------------------------------------
+
+
+def _parse_cookie_values(raw: str) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    for part in _text(raw).split(";"):
+        if "=" in part:
+            name, value = part.split("=", 1)
+            if name.strip():
+                values[name.strip().lower()] = value.strip()
+    return values
+
+
+def _cookie_header(raw: str, *, single_name: str) -> str:
+    clean = _text(raw)
+    if not clean:
+        return ""
+    if "=" in clean:
+        return clean
+    return f"{single_name}={clean}"
+
+
+def _deep_find(payload: Any, names: tuple[str, ...], *, depth: int = 0) -> str:
+    """Find the first scalar value for any of ``names`` in nested JSON."""
+    if depth > 6 or payload is None:
+        return ""
+    wanted = {name.casefold() for name in names}
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if str(key).casefold() in wanted and isinstance(value, (str, int, float)):
+                text = _text(value)
+                if text:
+                    return text
+        for value in payload.values():
+            found = _deep_find(value, names, depth=depth + 1)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _deep_find(item, names, depth=depth + 1)
+            if found:
+                return found
+    return ""
+
+
+def _response_detail(response: requests.Response, keys: tuple[str, ...] = ("message", "error", "detail", "description")) -> str:
+    try:
+        payload = response.json() or {}
+    except ValueError:
+        return ""
+    if isinstance(payload, dict):
+        for key in keys:
+            value = payload.get(key)
+            if isinstance(value, (str, int, float)) and _text(value):
+                return _text(value)[:200]
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors:
+            first = errors[0]
+            if isinstance(first, dict):
+                return _text(first.get("detail") or first.get("message") or first.get("error"))[:200]
+            return _text(first)[:200]
+    return ""
+
+
+# ---- Mastodon -------------------------------------------------------------
+
+MASTODON_INSTANCE_ENV = "MIRROR_TALK_MASTODON_INSTANCE"
+MASTODON_SCOPES = "read:accounts write:statuses write:media"
+
+
+def mastodon_instance(credentials: Optional[Dict[str, Any]] = None) -> str:
+    raw = (
+        _text((credentials or {}).get("instance"))
+        or _text(os.environ.get(MASTODON_INSTANCE_ENV))
+        or "mastodon.social"
+    )
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    return raw.strip("/").lower()
+
+
+class MastodonOAuth:
+    """Mastodon OAuth 2.0 authorization-code flow for one instance."""
+
+    def __init__(self, app: Dict[str, str], *, instance: str = ""):
+        self.client_id = _text(app.get("client_id"))
+        self.client_secret = _text(app.get("client_secret"))
+        if not self.client_id or not self.client_secret:
+            raise PublisherError("Mastodon app credentials are not configured.")
+        self.instance = mastodon_instance({"instance": instance})
+        self.base_url = f"https://{self.instance}"
+
+    def authorize_url(self, redirect_uri: str, state: str) -> str:
+        query = urlencode({
+            "client_id": self.client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": MASTODON_SCOPES,
+            "state": state,
+        })
+        return f"{self.base_url}/oauth/authorize?{query}"
+
+    def exchange(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+        try:
+            response = requests.post(
+                f"{self.base_url}/oauth/token",
+                data={
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "redirect_uri": redirect_uri,
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "scope": MASTODON_SCOPES,
+                },
+                headers={"Accept": "application/json"},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Mastodon could not be reached.") from exc
+        if not response.ok:
+            detail = _response_detail(response, ("error_description", "error", "message"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Mastodon rejected the authorization (HTTP {response.status_code}){suffix}.")
+        try:
+            payload = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Mastodon returned an unreadable response.") from exc
+        token = _text(payload.get("access_token"))
+        if not token:
+            raise PublisherError("Mastodon did not return an access token.")
+        return {
+            "access_token": token,
+            "token_type": _text(payload.get("token_type")) or "Bearer",
+            "scope": _text(payload.get("scope")) or MASTODON_SCOPES,
+            "created_at": payload.get("created_at") or int(time.time()),
+            "instance": self.instance,
+        }
+
+
+class MastodonPublisher:
+    """Publish text and up to four images to a Mastodon account."""
+
+    platform = "mastodon"
+
+    def __init__(self, credentials: Dict[str, Any], *, instance: str = ""):
+        self.credentials = dict(credentials or {})
+        self.instance = mastodon_instance({**self.credentials, **({"instance": instance} if instance else {})})
+        self.base_url = f"https://{self.instance}"
+        self.access_token = _text(self.credentials.get("access_token"))
+        if not self.access_token:
+            raise PublisherError("Mastodon requires an OAuth access token.")
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.access_token}",
+            "Accept": "application/json",
+            "User-Agent": "MirrorTalkPublisher/1.0 (https://mirrortalkpodcast.com)",
+        }
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: Optional[Any] = None,
+        files: Optional[Any] = None,
+        timeout: int = 60,
+    ) -> Any:
+        try:
+            response = requests.request(
+                method,
+                f"{self.base_url}{path}",
+                headers=self._headers(),
+                data=data,
+                files=files,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Mastodon could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            raise PublisherError("Mastodon authorization expired; reconnect Mastodon in Social Studio.")
+        if not response.ok:
+            detail = _response_detail(response, ("error_description", "error", "message"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Mastodon rejected the request (HTTP {response.status_code}){suffix}.")
+        try:
+            return response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Mastodon returned an unreadable response.") from exc
+
+    def verify(self) -> Dict[str, Any]:
+        data = self._request("GET", "/api/v1/accounts/verify_credentials")
+        username = _text(data.get("username")) or _text(data.get("acct"))
+        if not username:
+            raise PublisherError("Mastodon did not return the connected account.")
+        return {
+            "id": _text(data.get("id")),
+            "username": username,
+            "acct": _text(data.get("acct")) or f"{username}@{self.instance}",
+            "display_name": _text(data.get("display_name")),
+            "url": _text(data.get("url")) or f"{self.base_url}/@{username}",
+            "instance": self.instance,
+        }
+
+    def _upload_media(self, image: bytes, alt_text: str = "") -> str:
+        try:
+            response = requests.post(
+                f"{self.base_url}/api/v2/media",
+                headers=self._headers(),
+                data={"description": plain_line(alt_text)[:1500]},
+                files={"file": ("mirror-talk.png", image, "image/png")},
+                timeout=120,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Mastodon could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            raise PublisherError("Mastodon authorization expired; reconnect Mastodon in Social Studio.")
+        if not response.ok:
+            detail = _response_detail(response, ("error_description", "error", "message"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Mastodon rejected the image (HTTP {response.status_code}){suffix}.")
+        payload = response.json() or {}
+        media_id = _text(payload.get("id"))
+        if not media_id:
+            raise PublisherError("Mastodon did not return a media id.")
+        for _ in range(5):
+            if response.status_code != 202:
+                break
+            time.sleep(1)
+            try:
+                poll = requests.get(
+                    f"{self.base_url}/api/v1/media/{media_id}",
+                    headers=self._headers(),
+                    timeout=30,
+                )
+            except requests.RequestException as exc:
+                raise PublisherError("Mastodon could not be reached.") from exc
+            if poll.ok:
+                response = poll
+                if poll.status_code == 200:
+                    break
+        return media_id
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: Optional[list[bytes]] = None,
+        alt_texts: Optional[list[str]] = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        media = [bytes(item) for item in (images or []) if item][:4]
+        body = clean_post_text(text)
+        if not body and not media:
+            raise PublisherError("A Mastodon post needs text or an image.")
+        media_ids = [
+            self._upload_media(image, alt_texts[index] if alt_texts and index < len(alt_texts) else "")
+            for index, image in enumerate(media)
+        ]
+        data: Dict[str, Any] = {"status": body[:500]}
+        if media_ids:
+            data["media_ids[]"] = media_ids
+        status = self._request("POST", "/api/v1/statuses", data=data)
+        status_id = _text(status.get("id"))
+        if not status_id:
+            raise PublisherError("Mastodon did not return a post id.")
+        permalink = _text(status.get("url")) or _text(status.get("uri"))
+        if not permalink:
+            account = status.get("account") if isinstance(status.get("account"), dict) else {}
+            username = _text(account.get("username")) or _text(self.credentials.get("username"))
+            if username:
+                permalink = f"{self.base_url}/@{username}/{status_id}"
+        return {
+            "provider": "mastodon",
+            "provider_post_id": status_id,
+            "provider_permalink": permalink,
+        }
+
+
+# ---- Reddit ---------------------------------------------------------------
+
+REDDIT_AUTH_URL = "https://www.reddit.com/api/v1/authorize"
+REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+REDDIT_SCOPES = "identity submit read"
+REDDIT_USER_AGENT = "MirrorTalkPublisher/1.0 (https://mirrortalkpodcast.com)"
+
+
+class RedditOAuth:
+    """Reddit OAuth 2.0 authorization-code flow with refresh tokens."""
+
+    def __init__(self, app: Dict[str, str]):
+        self.client_id = _text(app.get("client_id"))
+        self.client_secret = _text(app.get("client_secret"))
+        if not self.client_id or not self.client_secret:
+            raise PublisherError("Reddit app credentials are not configured.")
+
+    def authorize_url(self, redirect_uri: str, state: str) -> str:
+        query = urlencode(
+            {
+                "client_id": self.client_id,
+                "response_type": "code",
+                "state": state,
+                "redirect_uri": redirect_uri,
+                "duration": "permanent",
+                "scope": REDDIT_SCOPES,
+            },
+            quote_via=quote,
+        )
+        return f"{REDDIT_AUTH_URL}?{query}"
+
+    def _token(self, data: Dict[str, str]) -> Dict[str, Any]:
+        try:
+            response = requests.post(
+                REDDIT_TOKEN_URL,
+                auth=(self.client_id, self.client_secret),
+                data=data,
+                headers={"User-Agent": REDDIT_USER_AGENT, "Accept": "application/json"},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Reddit could not be reached.") from exc
+        if not response.ok:
+            detail = _response_detail(response, ("error_description", "error", "message"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Reddit rejected the authorization (HTTP {response.status_code}){suffix}.")
+        try:
+            payload = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Reddit returned an unreadable response.") from exc
+        token = _text(payload.get("access_token"))
+        if not token:
+            raise PublisherError("Reddit did not return an access token.")
+        expires_in = int(payload.get("expires_in") or 3600)
+        result = {
+            "access_token": token,
+            "refresh_token": _text(payload.get("refresh_token")),
+            "scope": _text(payload.get("scope")),
+            "token_type": _text(payload.get("token_type")) or "bearer",
+            "expires_at": time.time() + max(60, expires_in) - 60,
+        }
+        return result
+
+    def exchange(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+        return self._token({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+        })
+
+    def refresh(self, refresh_token: str) -> Dict[str, Any]:
+        result = self._token({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        })
+        if not result.get("refresh_token"):
+            result["refresh_token"] = refresh_token
+        return result
+
+
+class RedditPublisher:
+    """Submit text/link posts to Reddit with an OAuth access token."""
+
+    platform = "reddit"
+
+    def __init__(
+        self,
+        credentials: Dict[str, Any],
+        *,
+        app: Optional[Dict[str, str]] = None,
+        save_credentials: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
+        self.credentials = dict(credentials or {})
+        self.app = app
+        self.save_credentials = save_credentials
+        self.access_token = _text(self.credentials.get("access_token"))
+        self.refresh_token = _text(self.credentials.get("refresh_token"))
+        self.expires_at = float(self.credentials.get("expires_at") or 0)
+        if not self.access_token and not (self.refresh_token and self.app):
+            raise PublisherError("Reddit requires an OAuth access token.")
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.access_token}",
+            "Accept": "application/json",
+            "User-Agent": REDDIT_USER_AGENT,
+        }
+
+    def _apply_tokens(self, tokens: Dict[str, Any]) -> None:
+        self.access_token = _text(tokens.get("access_token")) or self.access_token
+        refresh = _text(tokens.get("refresh_token"))
+        if refresh:
+            self.refresh_token = refresh
+        if tokens.get("expires_at"):
+            self.expires_at = float(tokens["expires_at"])
+        self.credentials.update({
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "expires_at": self.expires_at,
+        })
+        if tokens.get("scope"):
+            self.credentials["scope"] = _text(tokens.get("scope"))
+        if self.save_credentials:
+            try:
+                self.save_credentials(dict(self.credentials))
+            except Exception:
+                pass
+
+    def _refresh(self) -> None:
+        if not self.app or not self.refresh_token:
+            raise PublisherError("Reddit authorization expired; reconnect Reddit in Social Studio.")
+        tokens = RedditOAuth(self.app).refresh(self.refresh_token)
+        self._apply_tokens(tokens)
+
+    def _ensure_token(self) -> None:
+        if self.access_token and (not self.expires_at or self.expires_at > time.time() + 60):
+            return
+        self._refresh()
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        data: Optional[Any] = None,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        timeout: int = 60,
+    ) -> Any:
+        response: Optional[requests.Response] = None
+        for attempt in range(2):
+            self._ensure_token()
+            try:
+                response = requests.request(
+                    method,
+                    url,
+                    headers=self._headers(),
+                    data=data,
+                    params=params,
+                    json=json_body,
+                    timeout=timeout,
+                )
+            except requests.RequestException as exc:
+                raise PublisherError("Reddit could not be reached.") from exc
+            if response.status_code == 401 and attempt == 0 and self.refresh_token and self.app:
+                self._refresh()
+                continue
+            break
+        assert response is not None
+        if response.status_code == 401:
+            raise PublisherError("Reddit authorization expired; reconnect Reddit in Social Studio.")
+        if not response.ok:
+            detail = _response_detail(response, ("message", "error", "reason"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Reddit rejected the request (HTTP {response.status_code}){suffix}.")
+        try:
+            return response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Reddit returned an unreadable response.") from exc
+
+    def verify(self) -> Dict[str, Any]:
+        data = self._request("GET", "https://oauth.reddit.com/api/v1/me")
+        username = _text(data.get("name"))
+        if not username:
+            raise PublisherError("Reddit did not return the connected account.")
+        return {
+            "id": _text(data.get("id")),
+            "username": username,
+            "link_karma": int(data.get("link_karma") or 0),
+            "comment_karma": int(data.get("comment_karma") or 0),
+        }
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: Optional[list[bytes]] = None,
+        alt_texts: Optional[list[str]] = None,
+        title: str = "",
+        link_url: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        body = clean_post_text(text)
+        if not body:
+            raise PublisherError("A Reddit caption is required.")
+        username = _text(self.credentials.get("username"))
+        if not username:
+            profile = self.verify()
+            username = _text(profile.get("username"))
+            self.credentials["username"] = username
+        subreddit = (
+            _text(self.credentials.get("subreddit"))
+            or _text(os.environ.get("MIRROR_TALK_REDDIT_SUBREDDIT"))
+            or f"u_{username}"
+        )
+        post_title = plain_line(title) or body.split("\n", 1)[0] or "Mirror Talk"
+        post_title = post_title[:300]
+        payload: Dict[str, Any] = {
+            "sr": subreddit,
+            "title": post_title,
+            "api_type": "json",
+            "resubmit": "false",
+        }
+        if body:
+            payload.update({"kind": "self", "text": body[:40000]})
+        elif link_url:
+            payload.update({"kind": "link", "url": link_url})
+        else:
+            raise PublisherError("A Reddit post needs text or a link.")
+        response = self._request(
+            "POST",
+            "https://oauth.reddit.com/api/submit",
+            data=payload,
+        )
+        result = response.get("json") if isinstance(response.get("json"), dict) else {}
+        errors = result.get("errors") or []
+        if errors:
+            detail = ""
+            if isinstance(errors, list) and errors:
+                parts = [str(item) for item in errors[0] if item is not None] if isinstance(errors[0], list) else [str(errors[0])]
+                detail = " ".join(part for part in parts if part)[:200]
+            raise PublisherError(f"Reddit rejected the post: {detail or 'unknown error'}.")
+        post = result.get("data") if isinstance(result.get("data"), dict) else {}
+        post_id = _text(post.get("id")) or _text(post.get("name"))
+        if not post_id:
+            raise PublisherError("Reddit did not return a post id.")
+        permalink = _text(post.get("url"))
+        if permalink.startswith("/"):
+            permalink = f"https://www.reddit.com{permalink}"
+        return {
+            "provider": "reddit",
+            "provider_post_id": post_id,
+            "provider_permalink": permalink,
+        }
+
+
+# ---- Telegram -------------------------------------------------------------
+
+class TelegramPublisher:
+    """Publish photo albums to a Telegram chat or channel through the Bot API."""
+
+    platform = "telegram"
+
+    def __init__(self, credentials: Dict[str, Any]):
+        self.credentials = dict(credentials or {})
+        self.bot_token = _text(self.credentials.get("bot_token"))
+        self.chat_id = _text(self.credentials.get("chat_id"))
+        if not self.bot_token:
+            raise PublisherError("A Telegram bot token is required.")
+        if not self.chat_id:
+            raise PublisherError("A Telegram chat ID or @channel username is required.")
+        self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
+
+    def _request(self, method: str, *, data: Any = None, files: Any = None, timeout: int = 60) -> Dict[str, Any]:
+        try:
+            if method == "getMe":
+                response = requests.get(f"{self.base_url}/{method}", timeout=30)
+            else:
+                response = requests.post(
+                    f"{self.base_url}/{method}",
+                    data=data,
+                    files=files,
+                    timeout=timeout,
+                )
+        except requests.RequestException as exc:
+            raise PublisherError("Telegram could not be reached.") from exc
+        try:
+            payload = response.json() or {}
+        except ValueError:
+            payload = {}
+        if not response.ok or not payload.get("ok"):
+            detail = _text(payload.get("description") or payload.get("error_code") or f"HTTP {response.status_code}")
+            raise PublisherError(f"Telegram rejected the request: {detail[:160]}.")
+        return payload
+
+    def verify(self) -> Dict[str, Any]:
+        me = self._request("getMe").get("result") or {}
+        bot_username = _text(me.get("username"))
+        chat_payload = self._request("getChat", data={"chat_id": self.chat_id})
+        chat_data = chat_payload.get("result") or {}
+        chat_username = _text(chat_data.get("username"))
+        chat_title = _text(chat_data.get("title")) or chat_username or self.chat_id
+        self.credentials["chat_username"] = chat_username
+        return {
+            "id": _text(chat_data.get("id")),
+            "username": chat_username or chat_title,
+            "chat_title": chat_title,
+            "chat_username": chat_username,
+            "bot_username": bot_username,
+        }
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: Optional[list[bytes]] = None,
+        alt_texts: Optional[list[str]] = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        body = clean_post_text(text)[:1024]
+        media = [bytes(item) for item in (images or []) if item][:10]
+        if not media:
+            response = self._request(
+                "sendMessage",
+                data={"chat_id": self.chat_id, "text": body, "disable_web_page_preview": "false"},
+            )
+            message = response.get("result") or {}
+            message_id = _text(message.get("message_id"))
+            if not message_id:
+                raise PublisherError("Telegram did not return a message id.")
+        elif len(media) == 1:
+            response = self._request(
+                "sendPhoto",
+                data={"chat_id": self.chat_id, "caption": body},
+                files={"photo": ("mirror-talk.png", media[0], "image/png")},
+            )
+            message = response.get("result") or {}
+            message_id = _text(message.get("message_id"))
+            if not message_id:
+                raise PublisherError("Telegram did not return a message id.")
+        else:
+            media_payload = []
+            for index, _image in enumerate(media):
+                item: Dict[str, Any] = {
+                    "type": "photo",
+                    "media": f"attach://file{index}",
+                }
+                if index == 0 and body:
+                    item["caption"] = body
+                media_payload.append(item)
+            files = {
+                f"file{index}": (f"mirror-talk-{index + 1}.png", image, "image/png")
+                for index, image in enumerate(media)
+            }
+            response = self._request(
+                "sendMediaGroup",
+                data={"chat_id": self.chat_id, "media": json.dumps(media_payload)},
+                files=files,
+            )
+            messages = response.get("result") or []
+            message = messages[0] if isinstance(messages, list) and messages else {}
+            message_id = _text(message.get("message_id"))
+            if not message_id:
+                raise PublisherError("Telegram did not return a message id.")
+        chat_username = _text(self.credentials.get("chat_username"))
+        if not chat_username:
+            chat = self.chat_id.lstrip("@")
+            if chat and not chat.startswith("-"):
+                chat_username = chat
+        if chat_username:
+            permalink = f"https://t.me/{chat_username}/{message_id}"
+        elif self.chat_id.startswith("-100"):
+            permalink = f"https://t.me/c/{self.chat_id[4:]}/{message_id}"
+        else:
+            permalink = ""
+        return {
+            "provider": "telegram",
+            "provider_post_id": message_id,
+            "provider_permalink": permalink,
+        }
+
+
+# ---- Discord --------------------------------------------------------------
+
+class DiscordPublisher:
+    """Publish image announcements through a Discord channel webhook."""
+
+    platform = "discord"
+
+    def __init__(self, credentials: Dict[str, Any]):
+        self.credentials = dict(credentials or {})
+        self.webhook_url = _text(self.credentials.get("webhook_url"))
+        if not self.webhook_url or "/api/webhooks/" not in self.webhook_url or not self.webhook_url.startswith("https://"):
+            raise PublisherError("A Discord channel webhook URL is required.")
+
+    def verify(self) -> Dict[str, Any]:
+        try:
+            response = requests.get(
+                self.webhook_url,
+                headers={"Accept": "application/json", "User-Agent": "MirrorTalkPublisher/1.0"},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Discord could not be reached.") from exc
+        if response.status_code in {401, 403, 404}:
+            raise PublisherError("Discord rejected the webhook; reconnect Discord in Social Studio.")
+        if not response.ok:
+            raise PublisherError(f"Discord rejected the webhook (HTTP {response.status_code}).")
+        try:
+            payload = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Discord returned an unreadable response.") from exc
+        name = _text(payload.get("name")) or f"Webhook {_text(payload.get('id'))}".strip()
+        return {
+            "id": _text(payload.get("id")),
+            "username": name,
+            "name": name,
+            "guild_id": _text(payload.get("guild_id")),
+            "channel_id": _text(payload.get("channel_id")),
+        }
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: Optional[list[bytes]] = None,
+        alt_texts: Optional[list[str]] = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        body = clean_post_text(text)[:2000]
+        media = [bytes(item) for item in (images or []) if item][:10]
+        if not body and not media:
+            raise PublisherError("A Discord post needs text or an image.")
+        payload: Dict[str, Any] = {"content": body}
+        if media:
+            payload["attachments"] = [
+                {
+                    "id": index,
+                    "description": plain_line(alt_texts[index] if alt_texts and index < len(alt_texts) else "")[:1024],
+                }
+                for index in range(len(media))
+            ]
+        files = [
+            (f"files[{index}]", (f"mirror-talk-{index + 1}.png", image, "image/png"))
+            for index, image in enumerate(media)
+        ]
+        data = {"payload_json": json.dumps(payload, ensure_ascii=False)}
+        try:
+            response = requests.post(
+                self.webhook_url,
+                params={"wait": "true"},
+                data=data,
+                files=files or None,
+                timeout=120,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Discord could not be reached.") from exc
+        if response.status_code in {401, 403, 404}:
+            raise PublisherError("Discord rejected the webhook; reconnect Discord in Social Studio.")
+        if not response.ok:
+            detail = _response_detail(response, ("message", "error", "code"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Discord rejected the request (HTTP {response.status_code}){suffix}.")
+        try:
+            result = response.json() or {}
+        except ValueError:
+            result = {}
+        message_id = _text(result.get("id"))
+        if not message_id:
+            raise PublisherError("Discord did not return a message id.")
+        guild_id = _text(result.get("guild_id")) or _text(self.credentials.get("guild_id"))
+        channel_id = _text(result.get("channel_id")) or _text(self.credentials.get("channel_id"))
+        permalink = (
+            f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+            if guild_id and channel_id else ""
+        )
+        return {
+            "provider": "discord",
+            "provider_post_id": message_id,
+            "provider_permalink": permalink,
+        }
+
+
+# ---- Medium ---------------------------------------------------------------
+
+MEDIUM_GRAPHQL_URL = "https://medium.com/_/graphql"
+
+
+class MediumPublisher:
+    """Publish a story to Medium using the authenticated web GraphQL flow."""
+
+    platform = "medium"
+
+    def __init__(self, credentials: Dict[str, Any]):
+        self.credentials = dict(credentials or {})
+        raw = _text(
+            self.credentials.get("session_cookie")
+            or self.credentials.get("cookie")
+            or self.credentials.get("sid")
+        )
+        values = _parse_cookie_values(raw)
+        self.sid = _text(self.credentials.get("sid")) or values.get("sid") or (
+            raw if raw and "=" not in raw and ";" not in raw else ""
+        )
+        self.xsrf = _text(self.credentials.get("xsrf")) or values.get("xsrf") or values.get("x-xsrf-token") or ""
+        self.cookie_header = raw if ("=" in raw and self.sid) else f"sid={self.sid}"
+        if not self.sid:
+            raise PublisherError("A Medium session cookie is required.")
+
+    def _headers(self, *, operation: str = "") -> Dict[str, str]:
+        headers = {
+            "Cookie": self.cookie_header,
+            "Accept": "application/json",
+            "Origin": "https://medium.com",
+            "Referer": "https://medium.com/",
+            "User-Agent": "Mozilla/5.0",
+        }
+        if operation:
+            headers["graphql-operation"] = operation
+        if self.xsrf:
+            headers["x-xsrf-token"] = self.xsrf
+        return headers
+
+    def _gql(self, *, operation: str, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        try:
+            response = requests.post(
+                MEDIUM_GRAPHQL_URL,
+                headers={**self._headers(operation=operation), "Content-Type": "application/json"},
+                json={"operationName": operation, "query": query, "variables": variables or {}},
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Medium could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            raise PublisherError("Medium session cookie was rejected; reconnect Medium in Social Studio.")
+        if not response.ok:
+            detail = _response_detail(response, ("message", "error"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Medium rejected the request (HTTP {response.status_code}){suffix}.")
+        try:
+            payload = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Medium returned an unreadable response.") from exc
+        errors = payload.get("errors") or []
+        if errors:
+            first = errors[0] if isinstance(errors[0], dict) else {}
+            detail = _text(first.get("message") or first.get("error"))[:200]
+            if "authentication" in detail.casefold() or "unauthorized" in detail.casefold():
+                raise PublisherError("Medium session cookie was rejected; reconnect Medium in Social Studio.")
+            raise PublisherError(f"Medium rejected the request: {detail or 'GraphQL error'}.")
+        return payload.get("data") or {}
+
+    def verify(self) -> Dict[str, Any]:
+        data = self._gql(
+            operation="Viewer",
+            query="""
+            query Viewer {
+              viewer {
+                id
+                username
+                name
+                bio
+              }
+            }
+            """,
+        )
+        viewer = data.get("viewer") or {}
+        username = _text(viewer.get("username"))
+        if not _text(viewer.get("id")) or not username:
+            raise PublisherError("Medium session cookie was rejected; reconnect Medium in Social Studio.")
+        return {
+            "id": _text(viewer.get("id")),
+            "username": username,
+            "name": _text(viewer.get("name")),
+        }
+
+    def _create_draft(self) -> str:
+        data = self._gql(
+            operation="CreatePostMutation",
+            query="""
+            mutation CreatePostMutation($input: CreatePostInput!) {
+              createPost(input: $input) {
+                id
+                mediumUrl
+                title
+              }
+            }
+            """,
+            variables={"input": {}},
+        )
+        post_id = _text((data.get("createPost") or {}).get("id"))
+        if not post_id:
+            raise PublisherError("Medium did not return a draft id.")
+        return post_id
+
+    def _update_draft(self, post_id: str, *, title: str, body: str) -> None:
+        deltas: list[Dict[str, Any]] = []
+        index = 0
+        if title:
+            deltas.append({
+                "type": 1,
+                "index": index,
+                "paragraph": {"type": 3, "text": title, "markups": []},
+            })
+            index += 1
+        lines = [line.strip() for line in body.split("\n") if line.strip()]
+        if not lines and title:
+            lines = [title]
+        for line in lines:
+            deltas.append({
+                "type": 1,
+                "index": index,
+                "paragraph": {"type": 1, "text": line, "markups": []},
+            })
+            index += 1
+        headers = {
+            **self._headers(),
+            "Content-Type": "application/json",
+            "Referer": f"https://medium.com/p/{post_id}/edit",
+        }
+        try:
+            response = requests.post(
+                f"https://medium.com/p/{post_id}/deltas",
+                headers=headers,
+                json={"baseRev": -1, "rev": 0, "deltas": deltas},
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Medium could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            raise PublisherError("Medium session cookie was rejected; reconnect Medium in Social Studio.")
+        text = response.text or ""
+        if text.startswith("])}"):
+            text = text.split("\n", 1)[-1] if "\n" in text else text[16:]
+        try:
+            payload = json.loads(text) if text else {}
+        except ValueError:
+            payload = {}
+        if not response.ok or (isinstance(payload, dict) and payload.get("success") is False):
+            detail = _response_detail(response, ("message", "error"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Medium rejected the draft (HTTP {response.status_code}){suffix}.")
+
+    def _publish_draft(self, post_id: str) -> Dict[str, Any]:
+        data = self._gql(
+            operation="PublishPostMutation",
+            query="""
+            mutation PublishPostMutation($postId: ID!) {
+              publishPost(postId: $postId) {
+                id
+                mediumUrl
+                title
+                latestPublishedAt
+              }
+            }
+            """,
+            variables={"postId": post_id},
+        )
+        return data.get("publishPost") or {}
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: Optional[list[bytes]] = None,
+        alt_texts: Optional[list[str]] = None,
+        title: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        clean = clean_post_text(text)
+        lines = clean.split("\n", 1)
+        post_title = plain_line(title) or (lines[0].strip() if lines and lines[0].strip() else "Mirror Talk")
+        body = clean
+        if lines and lines[0].strip() == post_title and len(lines) > 1:
+            body = lines[1].strip()
+        post_id = self._create_draft()
+        self._update_draft(post_id, title=post_title[:200], body=body)
+        published = self._publish_draft(post_id)
+        permalink = _text(published.get("mediumUrl")) or f"https://medium.com/p/{post_id}"
+        return {
+            "provider": "medium",
+            "provider_post_id": _text(published.get("id")) or post_id,
+            "provider_permalink": permalink,
+        }
+
+
+# ---- Substack -------------------------------------------------------------
+
+SUBSTACK_USER_AGENT = "Mozilla/5.0"
+
+
+class SubstackPublisher:
+    """Publish a web-only Substack post through the authenticated web API."""
+
+    platform = "substack"
+
+    def __init__(self, credentials: Dict[str, Any]):
+        self.credentials = dict(credentials or {})
+        raw_cookie = _text(
+            self.credentials.get("session_cookie")
+            or self.credentials.get("cookie")
+            or self.credentials.get("sid")
+        )
+        self.cookie_header = _cookie_header(raw_cookie, single_name="substack.sid")
+        if not self.cookie_header:
+            raise PublisherError("A Substack session cookie is required.")
+        publication = (
+            _text(self.credentials.get("publication"))
+            .replace("https://", "")
+            .replace("http://", "")
+            .split(".substack.com")[0]
+            .strip("/")
+            .lower()
+        )
+        self.publication = publication
+
+    def _headers(self, *, json_body: bool = False, referer: str = "") -> Dict[str, str]:
+        headers = {
+            "Cookie": self.cookie_header,
+            "User-Agent": SUBSTACK_USER_AGENT,
+            "Accept": "application/json",
+            "Origin": "https://substack.com",
+            "Referer": referer or "https://substack.com/",
+        }
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: Optional[Dict[str, Any]] = None,
+        files: Optional[Any] = None,
+        timeout: int = 60,
+    ) -> Dict[str, Any]:
+        try:
+            response = requests.request(
+                method,
+                url,
+                headers=self._headers(json_body=json_body is not None, referer=f"https://{self.publication}.substack.com/"),
+                json=json_body,
+                files=files,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Substack could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            raise PublisherError("Substack session cookie was rejected; reconnect Substack in Social Studio.")
+        if not response.ok:
+            detail = _response_detail(response, ("error", "message", "detail"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Substack rejected the request (HTTP {response.status_code}){suffix}.")
+        if response.status_code == 204 or not (response.content or b"").strip():
+            return {}
+        try:
+            return response.json() or {}
+        except ValueError:
+            return {}
+
+    def verify(self) -> Dict[str, Any]:
+        try:
+            response = requests.get(
+                "https://substack.com/api/v1/user/profile/self",
+                headers=self._headers(),
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Substack could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            raise PublisherError("Substack session cookie was rejected; reconnect Substack in Social Studio.")
+        if not response.ok:
+            raise PublisherError(f"Substack rejected the session check (HTTP {response.status_code}).")
+        try:
+            payload = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Substack returned an unreadable response.") from exc
+        publications = [
+            item for item in (payload.get("publicationUsers") or [])
+            if isinstance(item, dict) and isinstance(item.get("publication"), dict)
+        ]
+        selected = None
+        if self.publication:
+            selected = next(
+                (
+                    item for item in publications
+                    if _text((item.get("publication") or {}).get("subdomain")).lower() == self.publication
+                ),
+                None,
+            )
+            if selected is None:
+                raise PublisherError(f"Substack publication '{self.publication}' is not available for this account.")
+        else:
+            selected = next(
+                (item for item in publications if item.get("is_primary")),
+                publications[0] if publications else None,
+            )
+            if selected is not None:
+                self.publication = _text((selected.get("publication") or {}).get("subdomain")).lower()
+        username = _text(payload.get("handle")) or _text(payload.get("name")) or _text(payload.get("id"))
+        if not username:
+            raise PublisherError("Substack did not return the connected account.")
+        if not self.publication and selected:
+            self.publication = _text((selected.get("publication") or {}).get("subdomain")).lower()
+        if self.publication:
+            self.credentials["publication"] = self.publication
+        return {
+            "id": _text(payload.get("id")),
+            "username": username,
+            "publication": self.publication,
+            "publication_name": _text(((selected or {}).get("publication") or {}).get("name")),
+        }
+
+    def _image_html(self, image: bytes, alt_text: str) -> str:
+        if not self.publication:
+            return ""
+        try:
+            response = requests.post(
+                f"https://{self.publication}.substack.com/api/v1/images",
+                headers=self._headers(referer=f"https://{self.publication}.substack.com/publish/post"),
+                files={"file": ("mirror-talk.png", image, "image/png")},
+                timeout=90,
+            )
+            if not response.ok:
+                return ""
+            payload = response.json() or {}
+            url = _text(payload.get("url"))
+            if not url:
+                return ""
+            return (
+                f'<figure><img src="{html_escape(url, quote=True)}" '
+                f'alt="{html_escape(plain_line(alt_text)[:300], quote=True)}" /></figure>'
+            )
+        except (requests.RequestException, ValueError):
+            return ""
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: Optional[list[bytes]] = None,
+        alt_texts: Optional[list[str]] = None,
+        title: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        if not self.publication:
+            self.verify()
+        if not self.publication:
+            raise PublisherError("Substack publication subdomain is missing; reconnect Substack in Social Studio.")
+        clean = clean_post_text(text)
+        lines = clean.split("\n", 1)
+        post_title = plain_line(title) or (lines[0].strip() if lines and lines[0].strip() else "Mirror Talk")
+        body = clean
+        if lines and lines[0].strip() == post_title and len(lines) > 1:
+            body = lines[1].strip()
+        paragraphs = [line.strip() for line in body.split("\n") if line.strip()]
+        html_parts = [f"<p>{html_escape(line)}</p>" for line in paragraphs]
+        media = [bytes(item) for item in (images or []) if item]
+        if media:
+            image_html = self._image_html(
+                media[0],
+                alt_texts[0] if alt_texts else "",
+            )
+            if image_html:
+                html_parts.insert(0, image_html)
+        draft = self._request(
+            "POST",
+            f"https://{self.publication}.substack.com/api/v1/drafts",
+            json_body={
+                "draft_title": post_title[:200],
+                "draft_subtitle": "",
+                "draft_body": "".join(html_parts) or f"<p>{html_escape(post_title)}</p>",
+                "type": "newsletter",
+            },
+        )
+        draft_id = _text(draft.get("id"))
+        if not draft_id:
+            raise PublisherError("Substack did not return a draft id.")
+        published = self._request(
+            "PUT",
+            f"https://{self.publication}.substack.com/api/v1/drafts/{draft_id}/publish",
+            json_body={"send": False, "share_automatically": False},
+        )
+        combined = {**draft, **published}
+        permalink = _text(
+            combined.get("canonical_url")
+            or combined.get("post_url")
+            or combined.get("url")
+        )
+        if not permalink:
+            slug = _text(combined.get("slug"))
+            if slug:
+                permalink = f"https://{self.publication}.substack.com/p/{slug}"
+        if not permalink:
+            permalink = f"https://{self.publication}.substack.com/publish/post/{draft_id}"
+        return {
+            "provider": "substack",
+            "provider_post_id": draft_id,
+            "provider_permalink": permalink,
+        }
+
+
+# ---- Flipboard ------------------------------------------------------------
+
+class FlipboardPublisher:
+    """Flip an article URL into a Flipboard magazine through the web API."""
+
+    platform = "flipboard"
+
+    def __init__(self, credentials: Dict[str, Any]):
+        self.credentials = dict(credentials or {})
+        raw_cookie = _text(
+            self.credentials.get("session_cookie")
+            or self.credentials.get("cookie")
+            or self.credentials.get("sid")
+        )
+        self.cookie_header = _cookie_header(raw_cookie, single_name="sid")
+        if not self.cookie_header:
+            raise PublisherError("A Flipboard session cookie is required.")
+        self.magazine_id = _text(self.credentials.get("magazine_id"))
+        if not self.magazine_id:
+            raise PublisherError("A Flipboard magazine ID is required.")
+        uid = _text(self.credentials.get("userid"))
+        if not uid:
+            magazine_tail = self.magazine_id.rsplit(":m:", 1)
+            if len(magazine_tail) == 2 and magazine_tail[1].split("%")[0].isdigit():
+                uid = magazine_tail[1].split("%")[0]
+            else:
+                digits = "".join(character for character in (self.magazine_id.rsplit(":", 1)[-1]) if character.isdigit())
+                uid = digits
+        if not uid:
+            raise PublisherError("Flipboard magazine ID must include the owner user id.")
+        self.userid = uid
+        self.magazine_userid = _text(self.credentials.get("magazine_userid")) or uid
+        self.magazine_url = _text(self.credentials.get("magazine_url"))
+
+    def _headers(self, *, json_body: bool = False) -> Dict[str, str]:
+        headers = {
+            "Cookie": self.cookie_header,
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0",
+            "Origin": "https://flipboard.com",
+            "Referer": "https://flipboard.com/",
+        }
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    def verify(self) -> Dict[str, Any]:
+        try:
+            response = requests.get(
+                f"https://flipboard.com/api/v2/flipboard/userInfo/{self.userid}",
+                params={"states": "user", "usessid": "true", "refreshFlipboard": "true"},
+                headers=self._headers(),
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Flipboard could not be reached.") from exc
+        if response.status_code in {401, 403, 404}:
+            raise PublisherError("Flipboard session cookie was rejected; reconnect Flipboard in Social Studio.")
+        if not response.ok:
+            raise PublisherError(f"Flipboard rejected the session check (HTTP {response.status_code}).")
+        try:
+            payload = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Flipboard returned an unreadable response.") from exc
+        username = (
+            _deep_find(payload, ("username", "userName", "handle", "screenName"))
+            or _text(self.credentials.get("username"))
+        )
+        if not username:
+            raise PublisherError("Flipboard did not return the connected account.")
+        self.credentials["username"] = username
+        return {
+            "id": self.userid,
+            "username": username,
+            "magazine_id": self.magazine_id,
+            "magazine_url": self.magazine_url,
+        }
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: Optional[list[bytes]] = None,
+        alt_texts: Optional[list[str]] = None,
+        title: str = "",
+        link_url: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        target_url = _text(link_url)
+        if not target_url:
+            match = __import__("re").search(r"https?://[^\s<>]+", _text(text))
+            target_url = match.group(0) if match else ""
+        if not target_url:
+            raise PublisherError("A Flipboard post needs an article URL.")
+        body = clean_post_text(text)[:500]
+        try:
+            response = requests.post(
+                "https://flipboard.com/api/v2/social/shareWithComment",
+                params={
+                    "userid": self.userid,
+                    "magazineUserid": self.magazine_userid,
+                    "service": "flipboard",
+                },
+                headers=self._headers(json_body=True),
+                json={"url": target_url, "target": self.magazine_id, "text": body},
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Flipboard could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            raise PublisherError("Flipboard session cookie was rejected; reconnect Flipboard in Social Studio.")
+        if not response.ok:
+            detail = _response_detail(response, ("message", "error", "detail"))
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Flipboard rejected the request (HTTP {response.status_code}){suffix}.")
+        try:
+            payload = response.json() or {}
+        except ValueError:
+            payload = {}
+        item_id = _deep_find(payload, ("id", "oid", "itemId", "shortlink")) or target_url
+        permalink = self.magazine_url
+        if not permalink:
+            username = _text(self.credentials.get("username"))
+            permalink = f"https://flipboard.com/@{username}" if username else "https://flipboard.com/"
+        return {
+            "provider": "flipboard",
+            "provider_post_id": item_id[:200],
+            "provider_permalink": permalink,
         }

@@ -138,6 +138,34 @@
           <p class="field-hint">Tumblr publishes photo carousels through the Neue Post Format API. Its access tokens refresh automatically.</p>
         </article>
         <article class="setup-step">
+          <h3>Mastodon</h3>
+          <p>Click <strong>Connect</strong> on the Mastodon card and authorize Mirror Talk on mastodon.social. The publisher uploads up to four images with alt text and uses the 500-character caption.</p>
+        </article>
+        <article class="setup-step">
+          <h3>Reddit</h3>
+          <p>Click <strong>Connect</strong> on the Reddit card. Reddit publishes as the authenticated account (profile by default; set <code>MIRROR_TALK_REDDIT_SUBREDDIT</code> to target a community).</p>
+        </article>
+        <article class="setup-step">
+          <h3>Telegram</h3>
+          <ol>
+            <li>In Telegram, message <strong>@BotFather</strong>, run <code>/newbot</code>, and copy the bot token.</li>
+            <li>Add the bot to your channel or group as an admin.</li>
+            <li>Use <strong>Connect another platform → Telegram</strong> with the bot token and channel <code>@username</code> or numeric chat ID.</li>
+          </ol>
+        </article>
+        <article class="setup-step">
+          <h3>Discord</h3>
+          <ol>
+            <li>Open the channel settings in Discord → <strong>Integrations → Webhooks → New Webhook</strong>.</li>
+            <li>Name it <strong>Mirror Talk Publisher</strong> and copy the webhook URL.</li>
+            <li>Use <strong>Connect another platform → Discord</strong> with that URL.</li>
+          </ol>
+        </article>
+        <article class="setup-step">
+          <h3>Medium, Substack and Flipboard</h3>
+          <p>These networks publish through their authenticated web session rather than a public write API. Paste the session cookie from DevTools (for Medium include both <code>sid</code> and <code>xsrf</code>; for Substack include <code>substack.sid</code>; for Flipboard include the full cookie header) into <strong>Connect another platform</strong>.</p>
+        </article>
+        <article class="setup-step">
           <h3>WordPress</h3>
           <ol>
             <li>Open <a href="https://mirrortalkpodcast.com/wp-admin/profile.php" target="_blank" rel="noopener">your WordPress profile</a>.</li>
@@ -148,7 +176,7 @@
         </article>
         <article class="setup-step">
           <h3>Next in line</h3>
-          <p>YouTube, TikTok, Pinterest, LinkedIn, Tumblr and X need their own developer app approval. They appear here as connectable cards as each one is approved; nothing else is required from you until then.</p>
+          <p>YouTube, TikTok, X and Reddit need their own developer app approval. They appear here as connectable cards as each one is approved; nothing else is required from you until then.</p>
         </article>
       </div>
     </details>
@@ -241,6 +269,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
-<script src="/static/social.js?v=20261222.5"></script>
+<script src="/static/social.js?v=20261222.6"></script>
 </body>
 </html>
