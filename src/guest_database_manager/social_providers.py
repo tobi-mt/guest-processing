@@ -2975,16 +2975,48 @@ class MediumPublisher:
             headers["x-xsrf-token"] = self.xsrf
         return headers
 
+    @staticmethod
+    def _is_cloudflare_challenge(response: requests.Response) -> bool:
+        if response.status_code != 403:
+            return False
+        headers = getattr(response, "headers", None) or {}
+        mitigated = ""
+        for key, value in headers.items():
+            if str(key).lower() == "cf-mitigated":
+                mitigated = str(value)
+                break
+        if mitigated.strip().lower() == "challenge":
+            return True
+        text = (getattr(response, "text", "") or "")[:2000].lower()
+        return "just a moment" in text or "challenge-platform" in text or "cf-chl" in text
+
+    def _post(
+        self,
+        url: str,
+        *,
+        headers: Dict[str, str],
+        json_body: Dict[str, Any],
+        timeout: int = 60,
+        attempts: int = 6,
+    ) -> requests.Response:
+        response: Optional[requests.Response] = None
+        for attempt in range(max(1, attempts)):
+            try:
+                response = requests.post(url, headers=headers, json=json_body, timeout=timeout)
+            except requests.RequestException as exc:
+                raise PublisherError("Medium could not be reached.") from exc
+            if not self._is_cloudflare_challenge(response) or attempt >= attempts - 1:
+                return response
+            time.sleep(min(4.0, 0.8 * (attempt + 1)))
+        assert response is not None
+        return response
+
     def _gql(self, *, operation: str, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        try:
-            response = requests.post(
-                MEDIUM_GRAPHQL_URL,
-                headers={**self._headers(operation=operation), "Content-Type": "application/json"},
-                json={"operationName": operation, "query": query, "variables": variables or {}},
-                timeout=60,
-            )
-        except requests.RequestException as exc:
-            raise PublisherError("Medium could not be reached.") from exc
+        response = self._post(
+            MEDIUM_GRAPHQL_URL,
+            headers={**self._headers(operation=operation), "Content-Type": "application/json"},
+            json_body={"operationName": operation, "query": query, "variables": variables or {}},
+        )
         if response.status_code in {401, 403}:
             raise PublisherError("Medium session cookie was rejected; reconnect Medium in Social Studio.")
         if not response.ok:
@@ -3072,15 +3104,11 @@ class MediumPublisher:
             "Content-Type": "application/json",
             "Referer": f"https://medium.com/p/{post_id}/edit",
         }
-        try:
-            response = requests.post(
-                f"https://medium.com/p/{post_id}/deltas",
-                headers=headers,
-                json={"baseRev": -1, "rev": 0, "deltas": deltas},
-                timeout=60,
-            )
-        except requests.RequestException as exc:
-            raise PublisherError("Medium could not be reached.") from exc
+        response = self._post(
+            f"https://medium.com/p/{post_id}/deltas",
+            headers=headers,
+            json_body={"baseRev": -1, "rev": 0, "deltas": deltas},
+        )
         if response.status_code in {401, 403}:
             raise PublisherError("Medium session cookie was rejected; reconnect Medium in Social Studio.")
         text = response.text or ""

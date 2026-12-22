@@ -220,6 +220,18 @@ def test_medium_cookie_graphql_publish():
     assert publish_call.kwargs["headers"]["graphql-operation"] == "PublishPostMutation"
 
 
+def test_medium_retries_cloudflare_challenge():
+    publisher = MediumPublisher({"session_cookie": "sid=medium-sid; xsrf=medium-xsrf"})
+    challenge = FakeResponse(403, text="<html><title>Just a moment...</title></html>")
+    viewer = FakeResponse(200, {"data": {"viewer": {"id": "u1", "username": "mirrortalkpodcast"}}})
+    with patch("guest_database_manager.social_providers.requests.post", side_effect=[challenge, challenge, viewer]) as post, \
+            patch("guest_database_manager.social_providers.time.sleep") as sleep:
+        identity = publisher.verify()
+    assert identity["username"] == "mirrortalkpodcast"
+    assert post.call_count == 3
+    assert sleep.call_count == 2
+
+
 def test_substack_cookie_publish_web_only():
     publisher = SubstackPublisher({"publication": "mirrortalk", "session_cookie": "substack.sid=ss-secret"})
     profile = FakeResponse(200, {"id": "u1", "handle": "mirrortalk", "publicationUsers": [{"is_primary": True, "publication": {"subdomain": "mirrortalk", "name": "Mirror Talk"}}]})
