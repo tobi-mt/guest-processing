@@ -11,8 +11,129 @@ import requests
 
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.growth_loops import GrowthLoops
-from guest_database_manager.scheduling_intelligence import choose_best_slot
+from guest_database_manager.scheduling_intelligence import (
+    AUDIENCE_TZ_ENV,
+    audience_profile,
+    choose_best_slot,
+    rebuild_slot_model,
+)
 from guest_database_manager.social_studio import SocialStudio
+
+
+def _add_country_evidence(temp_db, *, share_us: float = 64.0, share_de: float = 18.0):
+    with connect_database(temp_db.db_path) as conn:
+        for suffix, value in (("united_states", share_us), ("germany", share_de)):
+            conn.execute(
+                """INSERT INTO growth_metric_observations
+                   (provider, metric_name, metric_value, unit, traffic_scope,
+                    period_start, period_end, source_reference, source_hash,
+                    observation_key, idempotency_key, actor)
+                   VALUES ('spotify', ?, ?, 'percent', 'all', '2026-12-21', '2026-12-21',
+                           'test-evidence', ?, ?, ?, 'tester')""",
+                (f"country_audience_share_pct_{suffix}", value, f"hash-{suffix}", f"obs-{suffix}", f"idem-{suffix}"),
+            )
+        conn.commit()
+
+
+def test_audience_timezone_is_inferred_from_latest_measured_geography(temp_db, monkeypatch):
+    monkeypatch.delenv(AUDIENCE_TZ_ENV, raising=False)
+    _add_country_evidence(temp_db)
+    with connect_database(temp_db.db_path) as conn:
+        profile = audience_profile(conn)
+    assert profile["timezone"] == "America/New_York"
+    assert profile["source"] == "audience_evidence"
+    assert profile["country_code"] == "US"
+    monkeypatch.setenv(AUDIENCE_TZ_ENV, "Europe/London")
+    with connect_database(temp_db.db_path) as conn:
+        configured = audience_profile(conn)
+    assert configured["timezone"] == "Europe/London"
+    assert configured["source"] == "environment"
+
+
+def test_amplification_clicks_feed_learned_timing_with_audience_timezone(temp_db, monkeypatch):
+    monkeypatch.delenv(AUDIENCE_TZ_ENV, raising=False)
+    _add_country_evidence(temp_db)
+    episode_ids = [
+        temp_db.upsert_episode(
+            {
+                "guest_name": f"Timing Guest {index}",
+                "episode_title": f"Timing Episode {index}",
+                "release_date": "2026-12-01",
+                "release_status": "released",
+            }
+        )[0]
+        for index in range(3)
+    ]
+    with connect_database(temp_db.db_path) as conn:
+        for index, episode_id in enumerate(episode_ids):
+            campaign = f"amplify_episode_{episode_id}"
+            conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, idempotency_key, status, sent_at)
+                   VALUES (?, 'facebook', ?, 'Caption', ?, 'sent', ?)""",
+                (episode_id, campaign, f"timing-amp-{index}", f"2026-12-{7 + index * 7:02d} 00:03:00"),
+            )
+            for click_index in range(6):
+                conn.execute(
+                    """INSERT INTO amplification_clicks
+                       (episode_id, platform, campaign, destination, clicked_at, is_bot, is_unique)
+                       VALUES (?, 'facebook', ?, 'https://example.com/listen', ?, 0, 1)""",
+                    (episode_id, campaign, f"2026-12-{7 + index * 7:02d} 01:00:00"),
+                )
+        conn.commit()
+        rebuilt = rebuild_slot_model(conn)
+        choice = choose_best_slot(conn, "facebook", date(2026, 12, 20))
+        row = conn.execute(
+            """SELECT learned, samples FROM social_time_slots
+               WHERE platform='facebook' AND weekday=6 AND hour=19"""
+        ).fetchone()
+    assert rebuilt["amplification_posts"] == 3
+    assert rebuilt["timezone"] == "America/New_York"
+    assert row[0] == 2.0
+    assert row[1] == 3
+    assert choice["hour"] == 19
+    assert choice["source"] == "weekday_learned"
+    assert choice["confidence"] == "low"
+
+
+def test_social_timing_loop_learns_from_amplification_clicks_without_growth_signals(temp_db, monkeypatch):
+    monkeypatch.delenv(AUDIENCE_TZ_ENV, raising=False)
+    _add_country_evidence(temp_db)
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    episode_ids = [
+        temp_db.upsert_episode(
+            {"guest_name": f"Click Guest {index}", "episode_title": f"Click Episode {index}",
+             "release_date": "2026-12-01", "release_status": "released"}
+        )[0]
+        for index in range(3)
+    ]
+    with connect_database(temp_db.db_path) as conn:
+        for index, episode_id in enumerate(episode_ids):
+            campaign = f"amplify_episode_{episode_id}"
+            conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, idempotency_key, status, sent_at)
+                   VALUES (?, 'facebook', ?, 'Caption', ?, 'sent', ?)""",
+                (episode_id, campaign, f"loop-amp-{index}", f"2026-12-{7 + index * 7:02d} 00:03:00"),
+            )
+            conn.execute(
+                """INSERT INTO amplification_clicks
+                   (episode_id, platform, campaign, destination, clicked_at, is_bot, is_unique)
+                   VALUES (?, 'facebook', ?, 'https://example.com/listen', '2026-12-07 01:00:00', 0, 1)""",
+                (episode_id, campaign),
+            )
+        conn.commit()
+    result = loops.run_cycle()
+    social = next(item for item in result["results"] if item["loop"] == "social_timing")
+    assert social["slots_updated"] >= 1
+    with connect_database(temp_db.db_path) as conn:
+        row = conn.execute(
+            """SELECT learned, samples FROM social_time_slots
+               WHERE platform='facebook' AND weekday=6 AND hour=19"""
+        ).fetchone()
+    assert row[1] >= 3
+    assert row[0] > 0.2
 
 
 def test_choose_best_slot_uses_prior_when_evidence_is_thin_or_noisy(temp_db):

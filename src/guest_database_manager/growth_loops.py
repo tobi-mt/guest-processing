@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.scheduling_intelligence import (
+    amplification_timing_observations,
+    audience_timezone,
+)
 
 DEFAULT_LOOPS = (
     {
@@ -255,7 +259,8 @@ class GrowthLoops:
                 f"""WITH latest AS (
                        SELECT arm, value,
                               ROW_NUMBER() OVER (
-                                PARTITION BY COALESCE(CAST(entity_id AS TEXT), 'row:' || id)
+                                PARTITION BY entity_type,
+                                  COALESCE(CAST(entity_id AS TEXT), 'row:' || id)
                                 ORDER BY created_at DESC, id DESC
                               ) AS rn
                        FROM growth_signals
@@ -265,22 +270,39 @@ class GrowthLoops:
                    SELECT arm, COUNT(*) AS samples, AVG(value) AS score
                    FROM latest WHERE rn=1 GROUP BY arm"""
             ).fetchall()
+            local_tz = audience_timezone(conn)
+            amplification_rows = amplification_timing_observations(conn, local_tz)
+        arm_totals: Dict[str, list[float]] = {}
+        for row in rows:
+            arm = str(row["arm"] or "")
+            count = int(row["samples"] or 0)
+            if not arm or count <= 0:
+                continue
+            entry = arm_totals.setdefault(arm, [0.0, 0.0])
+            entry[0] += count
+            entry[1] += float(row["score"] or 0.0) * count
+        for observation in amplification_rows:
+            arm = f"{observation['platform']}|{observation['weekday']}|{observation['hour']}"
+            entry = arm_totals.setdefault(arm, [0.0, 0.0])
+            entry[0] += 1.0
+            entry[1] += float(observation["score"])
         min_samples = int(loop["min_samples"] or 3)
         updated = 0
         decisions = 0
-        for row in rows:
-            parts = str(row["arm"]).split("|")
+        for arm, (count, total) in arm_totals.items():
+            parts = arm.split("|")
             if len(parts) != 3:
                 continue
             platform, weekday_text, hour_text = parts
-            if int(row["samples"]) < min_samples:
+            samples = int(count)
+            if samples < min_samples:
                 continue
             try:
                 weekday = int(weekday_text)
                 hour = int(hour_text)
             except ValueError:
                 continue
-            learned = round(min(2.0, max(0.0, float(row["score"]))), 4)
+            learned = round(min(2.0, max(0.0, total / samples)), 4)
             with connect_database(self.db_path) as conn:
                 previous = conn.execute(
                     "SELECT learned FROM social_time_slots WHERE platform=? AND weekday=? AND hour=?",
@@ -293,7 +315,7 @@ class GrowthLoops:
                          learned=excluded.learned,
                          samples=excluded.samples,
                          updated_at=CURRENT_TIMESTAMP""",
-                    (platform, weekday, hour, learned, int(row["samples"])),
+                    (platform, weekday, hour, learned, int(samples)),
                 )
                 conn.commit()
             updated += 1
@@ -305,8 +327,8 @@ class GrowthLoops:
                     action="slot_score_updated",
                     before={"learned": before},
                     after={"learned": learned},
-                    evidence={"samples": int(row["samples"]), "mean_score": learned},
-                    confidence=min(1.0, int(row["samples"]) / (min_samples * 3)),
+                    evidence={"samples": int(samples), "mean_score": learned},
+                    confidence=min(1.0, int(samples) / (min_samples * 3)),
                 )
                 decisions += 1
         style_summary: Dict[str, float] = {}

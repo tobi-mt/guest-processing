@@ -1,5 +1,4 @@
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from threading import Thread
 import sqlite3
 import time

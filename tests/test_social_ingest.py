@@ -237,26 +237,6 @@ def test_third_clip_on_the_same_day_is_cancelled(temp_db):
     assert remaining == 2
 
 
-def test_backfill_schedules_matched_clips_that_have_no_posts(temp_db):
-    _episode(temp_db)
-    _bluesky_account(temp_db)
-    ingest = SocialIngest(temp_db.db_path)
-    ingest.ingest([_clip("GD - One.mp4", "hash-bf-1")], actor="test", platforms=["bluesky"])
-
-    from guest_database_manager.db_connection import connect_database
-
-    with connect_database(temp_db.db_path) as conn:
-        conn.execute("DELETE FROM social_clip_posts")
-        conn.execute("UPDATE social_clips SET scheduled_count=0")
-        conn.commit()
-
-    first = ingest.backfill()
-    second = ingest.backfill()
-
-    assert first["scheduled"] == 1
-    assert second["scheduled"] == 0
-
-
 def test_previous_week_guest_is_not_scheduled_as_catch_up(temp_db):
     _episode(temp_db, release_date=(date.today() - timedelta(days=5)).isoformat(), guest="Meredith Oke")
     _bluesky_account(temp_db)

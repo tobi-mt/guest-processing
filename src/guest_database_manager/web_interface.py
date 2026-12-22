@@ -85,7 +85,6 @@ from guest_database_manager.partner_pitch_templates import list_pitch_templates
 from guest_database_manager.podcast_insights import PodcastInsights
 from guest_database_manager.content_amplification import ContentAmplification
 from guest_database_manager.publish_reliability import (
-    MAX_PUBLISH_ATTEMPTS,
     classify_publish_error,
     fit_platform_text,
     is_retryable_failure,
@@ -2398,6 +2397,8 @@ class GuestWebService:
             ThreadsPublisher(self.social_accounts.credentials(int(accounts["threads"]["id"])))
             if "threads" in accounts else None
         )
+        with connect_database(self.db_path) as tz_conn:
+            local_tz = audience_timezone(tz_conn)
         for post in self.social_studio.posts_needing_metrics(limit=10):
             platform = str(post.get("platform") or "").lower()
             provider_id = str(post.get("provider_post_id") or "")
@@ -2453,7 +2454,7 @@ class GuestWebService:
                 self.social_ingest.learn_from_post(
                     platform=str(post["platform"]), posted_at=posted_at, score=score
                 )
-                local = posted_at.astimezone(audience_timezone())
+                local = posted_at.astimezone(local_tz)
                 self.growth_loops.record_signal(
                     domain="social",
                     entity_type="social_post",
@@ -2470,6 +2471,10 @@ class GuestWebService:
                 )
                 self.social_studio.mark_slot_learned(int(post["id"]))
             measured += 1
+        if measured:
+            # Re-derive slots from independent observations so timezone evidence,
+            # amplification clicks, and refreshed metrics stay in one coherent model.
+            self.social_ingest.rebuild_slot_model_from_posts()
         return measured
 
     def _publish_first_party_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
@@ -3352,7 +3357,7 @@ class GuestWebService:
         return self.partner_intelligence.research_contact_from_public_web(prospect_id, actor=actor)
 
     def automate_partner_research(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
-        errors: List[str] = []
+        errors: list[str] = []
         operations = (
             ("free-sources", lambda: self.partner_intelligence.enrich_from_free_sources(prospect_id, actor=actor)),
             ("public-web", lambda: self.partner_intelligence.enrich_from_public_web(prospect_id, actor=actor)),

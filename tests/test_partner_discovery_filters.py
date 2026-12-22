@@ -7,11 +7,9 @@ from pathlib import Path
 from threading import Thread
 from urllib.error import URLError
 
-import pytest
 import requests
 
-from guest_database_manager.database import GuestDatabase
-from guest_database_manager.partner_intelligence import PartnerIntelligence, PartnerIntelligenceError
+from guest_database_manager.partner_intelligence import PartnerIntelligenceError
 from guest_database_manager.web_interface import GuestWebService
 
 

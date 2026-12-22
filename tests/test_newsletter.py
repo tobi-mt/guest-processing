@@ -114,12 +114,9 @@ def test_guest_opt_in_sync_only_enrolls_explicit_consent_and_respects_suppressio
 
 def test_guest_profile_sync_adds_all_active_guests_and_never_overrides_opt_outs(temp_db):
     service = NewsletterService(temp_db.db_path, send_delay_seconds=0)
-    active = temp_db.insert_guest({"full_name": "Active Guest", "email": "active@example.com"})
-    active_id = active["id"] if isinstance(active, dict) else int(active)
-    duplicate = temp_db.insert_guest({"full_name": "Duplicate Guest", "email": "ACTIVE@example.com"})
-    duplicate_id = duplicate["id"] if isinstance(duplicate, dict) else int(duplicate)
-    suppressed = temp_db.insert_guest({"full_name": "Suppressed Guest", "email": "suppressed@example.com"})
-    suppressed_id = suppressed["id"] if isinstance(suppressed, dict) else int(suppressed)
+    temp_db.insert_guest({"full_name": "Active Guest", "email": "active@example.com"})
+    temp_db.insert_guest({"full_name": "Duplicate Guest", "email": "ACTIVE@example.com"})
+    temp_db.insert_guest({"full_name": "Suppressed Guest", "email": "suppressed@example.com"})
     merged = temp_db.insert_guest({"full_name": "Merged Guest", "email": "merged@example.com"})
     merged_id = merged["id"] if isinstance(merged, dict) else int(merged)
     temp_db.insert_guest({"full_name": "Invalid Guest", "email": "not-an-email"})

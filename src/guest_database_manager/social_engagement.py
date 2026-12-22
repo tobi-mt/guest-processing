@@ -485,13 +485,13 @@ class SocialEngagementCollector:
         """Feed measured per-post engagement into the social learning loop once per day."""
         today = date.today().isoformat()
         inserted = 0
-        try:
-            from guest_database_manager.social_ingest import audience_timezone
-            tz = audience_timezone()
-        except Exception:
-            tz = timezone.utc
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
+            try:
+                from guest_database_manager.social_ingest import audience_timezone
+                tz = audience_timezone(conn)
+            except Exception:
+                tz = timezone.utc
             rows = [
                 dict(row) for row in conn.execute(
                     """SELECT s.amplification_post_id, s.episode_id, s.platform, s.source,

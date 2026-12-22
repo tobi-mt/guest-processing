@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.scheduling_intelligence import (
+    audience_profile,
     audience_timezone,
     choose_best_slot,
     release_window as shared_release_window,
@@ -367,6 +368,8 @@ class SocialStudio:
                 (int(episode["id"]), MAX_CLIP_SECONDS, len(window)),
             ).fetchall()]
             plan: list[tuple[Dict[str, Any], date, str, datetime, Dict[str, Any]]] = []
+            profile = audience_profile(conn)
+            local_tz = audience_timezone(conn)
             for clip, post_day in zip(clips, window):
                 same_day = int(conn.execute(
                     """SELECT COUNT(DISTINCT p.clip_id) FROM social_clip_posts p
@@ -379,7 +382,7 @@ class SocialStudio:
                 for index, platform in enumerate(requested):
                     slot = choose_best_slot(conn, platform, post_day)
                     hour = (int(slot["hour"]) + 6 * same_day) % 24
-                    moment = to_utc(post_day, hour, offset_minutes=index * 7)
+                    moment = to_utc(post_day, hour, offset_minutes=index * 7, tz=local_tz)
                     plan.append((clip, post_day, platform, moment, slot))
         if not clips:
             raise SocialStudioError("No unscheduled short clips are ready for this guest.")
@@ -412,6 +415,8 @@ class SocialStudio:
             "clips_scheduled": len(created),
             "created": created,
             "timing_plan": timing_plan,
+            "audience_profile": profile,
+            "audience_timezone": str(local_tz),
             "actor": actor,
         }
 
@@ -428,6 +433,8 @@ class SocialStudio:
             threshold = threshold.replace(tzinfo=timezone.utc)
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
+            profile = audience_profile(conn)
+            local_tz = audience_timezone(conn)
             rows = [dict(row) for row in conn.execute(
                 """SELECT p.id, p.clip_id, p.platform, p.scheduled_for, c.guest_name
                    FROM social_clip_posts p
@@ -438,8 +445,13 @@ class SocialStudio:
             ).fetchall()]
             groups: Dict[tuple[int, str], list[Dict[str, Any]]] = {}
             for row in rows:
-                day = str(row.get("scheduled_for") or "")[:10]
-                groups.setdefault((int(row["clip_id"]), day), []).append(row)
+                scheduled_at = str(row.get("scheduled_for") or "")
+                try:
+                    local_posted = datetime.fromisoformat(scheduled_at).astimezone(local_tz)
+                    day_key = local_posted.date().isoformat()
+                except ValueError:
+                    day_key = scheduled_at[:10]
+                groups.setdefault((int(row["clip_id"]), day_key), []).append(row)
             updated = []
             for (clip_id, day_text), group in groups.items():
                 try:
@@ -457,7 +469,9 @@ class SocialStudio:
                     if platform not in PLATFORM_LIMITS:
                         continue
                     slot = choose_best_slot(conn, platform, post_day)
-                    moment = to_utc(post_day, int(slot["hour"]), offset_minutes=index * 7)
+                    moment = to_utc(
+                        post_day, int(slot["hour"]), offset_minutes=index * 7, tz=local_tz
+                    )
                     if moment <= now + timedelta(minutes=5):
                         continue
                     current_text = str(row.get("scheduled_for") or "")
@@ -487,7 +501,8 @@ class SocialStudio:
             "checked": len(rows),
             "updated": len(updated),
             "changes": updated[:100],
-            "timezone": str(audience_timezone()),
+            "timezone": str(local_tz),
+            "audience_profile": profile,
         }
 
     # --------------------------------------------------------------- publishing
