@@ -13308,7 +13308,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(response)))
             self.send_header(
                 "Set-Cookie",
-                "dashboard_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                "dashboard_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
             )
             self.send_header(
                 "Set-Cookie",
@@ -15305,7 +15305,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         max_age = self.__class__._session_signer.ttl_seconds
         self.send_header(
             "Set-Cookie",
-            f"dashboard_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}",
+            f"dashboard_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}",
         )
         self.send_header(
             "Set-Cookie",
