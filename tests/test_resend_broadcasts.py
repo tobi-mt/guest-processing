@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from urllib.parse import unquote
 
 import pytest
@@ -10,6 +9,7 @@ import pytest
 from guest_database_manager.newsletter import NewsletterError, NewsletterService
 from guest_database_manager.resend_broadcasts import (
     ResendBroadcastsClient,
+    ResendBroadcastsError,
     ResendBroadcastsPermissionError,
 )
 
@@ -46,19 +46,26 @@ class FakeBroadcastsClient:
         self.sent = []
         self.get_calls = []
 
-    def sync_audience(self, subscribers, *, suppressed_emails=()):
+    def sync_audience(self, subscribers, *, suppressed_emails=(), segment_name=""):
         if self.permission_error:
             raise ResendBroadcastsPermissionError(
                 "Resend Broadcasts permission error: restricted key",
                 status_code=401, code="restricted_api_key", stage="segment",
             )
+        resolved_name = segment_name or "Mirror Talk Newsletter"
+        segment_id = (
+            "seg-newsletter" if resolved_name == "Mirror Talk Newsletter"
+            else "seg-" + resolved_name.lower().replace(" ", "-")
+        )
         self.sync_calls.append({
             "subscribers": list(subscribers),
             "suppressed_emails": list(suppressed_emails),
+            "segment_name": resolved_name,
+            "segment_id": segment_id,
         })
         return {
-            "segment_id": "seg-newsletter",
-            "segment_name": "Mirror Talk Newsletter",
+            "segment_id": segment_id,
+            "segment_name": resolved_name,
             "desired_subscribers": len(list(subscribers)),
             "remote_unsubscribed": self.remote_unsubscribed,
             "created": 0,
@@ -97,6 +104,56 @@ def _csv(rows):
     return "Email,Name,Email subscription\n" + "\n".join(
         f"{email},{name},{status}" for email, name, status in rows
     ) + "\n"
+
+
+def test_resend_broadcasts_ensure_segment_creates_requested_name():
+    client = ResendBroadcastsClient(
+        "re-key-custom", "news@example.com", request_interval_seconds=0,
+    )
+    calls = []
+
+    def fake_request(method, path, *, params=None, json_body=None, stage="", retry_rate_limit=3):
+        calls.append((method, path, json_body))
+        if method == "GET" and path == "/segments":
+            return {
+                "data": [{"id": "seg-general", "name": "General"}],
+                "has_more": False,
+            }
+        if method == "POST" and path == "/segments":
+            return {"id": "seg-new"}
+        return {}
+
+    client._request = fake_request
+    assert client.ensure_segment("Mirror Talk Newsletter Retry 7") == "seg-new"
+    assert calls[-1] == (
+        "POST", "/segments", {"name": "Mirror Talk Newsletter Retry 7"},
+    )
+
+
+def test_resend_broadcasts_list_recipients_paginates():
+    client = ResendBroadcastsClient(
+        "re-key-recipients", "news@example.com", request_interval_seconds=0,
+    )
+    calls = []
+
+    def fake_request(method, path, *, params=None, json_body=None, stage="", retry_rate_limit=3):
+        calls.append((method, path, params))
+        if (params or {}).get("after") == "cursor-1":
+            return {"data": [{"id": "cursor-2", "email": "b@example.com"}], "has_more": False}
+        return {"data": [{"id": "cursor-1", "email": "a@example.com"}], "has_more": True}
+
+    client._request = fake_request
+    rows = client.list_broadcast_recipients("b-1", "opened", limit=1)
+    assert [row["email"] for row in rows] == ["a@example.com", "b@example.com"]
+    assert calls[0] == (
+        "GET", "/broadcasts/b-1/recipients", {"type": "opened", "limit": 1},
+    )
+    assert calls[1] == (
+        "GET", "/broadcasts/b-1/recipients",
+        {"type": "opened", "limit": 1, "after": "cursor-1"},
+    )
+    with pytest.raises(ResendBroadcastsError):
+        client.list_broadcast_recipients("b-1", "invalid")
 
 
 def test_resend_broadcasts_sync_audience_adds_updates_removes_and_preserves_unsubscribes():
@@ -413,3 +470,167 @@ def test_broadcast_webhooks_record_open_click_and_contact_unsubscribe(temp_db, m
     assert engagement["unique_clicks"] == 1
     assert analytics["audience"]["active_subscribers"] == 0
     assert analytics["audience"]["suppression_reasons"]["resend_unsubscribed"] == 1
+
+
+def _failed_retry_campaign(temp_db, broadcast_client, monkeypatch):
+    monkeypatch.setenv("MIRROR_TALK_NEWSLETTER_SEND_MODE", "broadcasts")
+    service = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: FakeEmailManager(),
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+        broadcast_client_factory=lambda: broadcast_client,
+    )
+    service.import_wordpress_csv(
+        _csv([
+            ("alice@example.com", "Alice", "Subscribed"),
+            ("bob@example.com", "Bob", "Subscribed"),
+            ("carol@example.com", "Carol", "Subscribed"),
+        ]),
+        actor="tester",
+    )
+    campaign_id = service.create_campaign(
+        subject="Retry note",
+        body_text="Hello {{first_name}},\n\nSee you there.",
+        actor="tester",
+    )["campaign"]["id"]
+    service.approve_campaign(campaign_id, actor="tester")
+    with temp_db._connect() as conn:
+        service._materialize_recipients(conn, campaign_id)
+        conn.execute(
+            """UPDATE newsletter_campaign_recipients
+               SET status = 'sent', provider_message_id = 'transactional-1'
+               WHERE campaign_id = ? AND normalized_email = 'alice@example.com'""",
+            (campaign_id,),
+        )
+        conn.execute(
+            """UPDATE newsletter_campaign_recipients
+               SET status = 'failed', error = 'You have reached your daily email sending quota.'
+               WHERE campaign_id = ? AND normalized_email IN ('bob@example.com', 'carol@example.com')""",
+            (campaign_id,),
+        )
+        conn.execute(
+            """UPDATE newsletter_campaigns
+               SET status = 'completed_with_failures', total_recipients = 3,
+                   sent_count = 1, failed_count = 2, skipped_count = 0,
+                   last_error = 'One or more newsletter emails failed; review before retrying.'
+               WHERE id = ?""",
+            (campaign_id,),
+        )
+        conn.commit()
+    return service, campaign_id
+
+
+def test_retry_failed_campaign_uses_retry_segment_with_only_failed_recipients(temp_db, monkeypatch):
+    broadcast_client = FakeBroadcastsClient()
+    service, campaign_id = _failed_retry_campaign(temp_db, broadcast_client, monkeypatch)
+
+    with pytest.raises(NewsletterError, match="Confirm"):
+        service.retry_failed_campaign(campaign_id, actor="tester", confirm=False)
+    assert broadcast_client.sent == []
+
+    result = service.retry_failed_campaign(campaign_id, actor="tester", confirm=True)
+
+    assert result["status"] == "sent"
+    assert result["broadcast_id"] == "broadcast-123"
+    assert result["retry"] is True
+    assert len(broadcast_client.sync_calls) == 2
+    primary_sync, retry_sync = broadcast_client.sync_calls
+    assert primary_sync["segment_name"] == "Mirror Talk Newsletter"
+    assert {row["email"] for row in primary_sync["subscribers"]} == {
+        "alice@example.com", "bob@example.com", "carol@example.com",
+    }
+    assert retry_sync["segment_name"] == f"Mirror Talk Newsletter Retry {campaign_id}"
+    assert {row["email"] for row in retry_sync["subscribers"]} == {
+        "bob@example.com", "carol@example.com",
+    }
+    assert broadcast_client.created[0]["segment_id"] == (
+        f"seg-mirror-talk-newsletter-retry-{campaign_id}"
+    )
+    assert broadcast_client.created[0]["subject"] == "Retry note"
+    assert broadcast_client.sent == ["broadcast-123"]
+    with temp_db._connect() as conn:
+        recipients = {
+            row[0]: (row[1], row[2])
+            for row in conn.execute(
+                """SELECT normalized_email, status, provider_message_id
+                   FROM newsletter_campaign_recipients WHERE campaign_id = ?""",
+                (campaign_id,),
+            )
+        }
+    assert recipients["alice@example.com"] == ("sent", "transactional-1")
+    assert recipients["bob@example.com"] == ("sent", "broadcast:broadcast-123")
+    assert recipients["carol@example.com"] == ("sent", "broadcast:broadcast-123")
+    campaign = service.list_campaigns()[0]
+    assert campaign["status"] == "sent"
+    assert campaign["sent_count"] == 3
+    assert campaign["failed_count"] == 0
+    assert campaign["broadcast_id"] == "broadcast-123"
+    assert campaign["send_provider"] == "resend_broadcast"
+
+
+def test_retry_failed_campaign_skips_recipients_who_unsubscribed_since_send(temp_db, monkeypatch):
+    broadcast_client = FakeBroadcastsClient()
+    service, campaign_id = _failed_retry_campaign(temp_db, broadcast_client, monkeypatch)
+    service.suppress_email("bob@example.com", reason="manual_do_not_send", actor="tester")
+
+    result = service.retry_failed_campaign(campaign_id, actor="tester", confirm=True)
+
+    assert result["status"] == "sent"
+    assert len(broadcast_client.sync_calls) == 2
+    retry_sync = broadcast_client.sync_calls[1]
+    assert [row["email"] for row in retry_sync["subscribers"]] == ["carol@example.com"]
+    with temp_db._connect() as conn:
+        recipients = {
+            row[0]: row[1]
+            for row in conn.execute(
+                """SELECT normalized_email, status
+                   FROM newsletter_campaign_recipients WHERE campaign_id = ?""",
+                (campaign_id,),
+            )
+        }
+    assert recipients["alice@example.com"] == "sent"
+    assert recipients["bob@example.com"] == "skipped_suppressed"
+    assert recipients["carol@example.com"] == "sent"
+    campaign = service.list_campaigns()[0]
+    assert campaign["status"] == "sent"
+    assert campaign["sent_count"] == 2
+    assert campaign["failed_count"] == 0
+    assert campaign["skipped_count"] == 1
+
+
+def test_retry_failed_campaign_resumes_existing_retry_draft(temp_db, monkeypatch):
+    broadcast_client = FakeBroadcastsClient(draft_status="draft")
+    service, campaign_id = _failed_retry_campaign(temp_db, broadcast_client, monkeypatch)
+    with temp_db._connect() as conn:
+        conn.execute(
+            "UPDATE newsletter_campaigns SET broadcast_id = 'broadcast-existing' WHERE id = ?",
+            (campaign_id,),
+        )
+        conn.commit()
+
+    result = service.retry_failed_campaign(campaign_id, actor="tester", confirm=True)
+
+    assert result["status"] == "sent"
+    assert broadcast_client.get_calls == ["broadcast-existing"]
+    assert broadcast_client.sent == ["broadcast-existing"]
+    assert broadcast_client.created == []
+    assert broadcast_client.sync_calls == []
+    campaign = service.list_campaigns()[0]
+    assert campaign["status"] == "sent"
+    assert campaign["broadcast_id"] == "broadcast-existing"
+    assert campaign["failed_count"] == 0
+
+
+def test_retry_failed_campaign_requires_failed_recipients(temp_db, monkeypatch):
+    broadcast_client = FakeBroadcastsClient()
+    service, campaign_id = _failed_retry_campaign(temp_db, broadcast_client, monkeypatch)
+    with temp_db._connect() as conn:
+        conn.execute(
+            "UPDATE newsletter_campaigns SET status = 'sent' WHERE id = ?",
+            (campaign_id,),
+        )
+        conn.commit()
+
+    with pytest.raises(NewsletterError, match="failed recipients"):
+        service.retry_failed_campaign(campaign_id, actor="tester", confirm=True)

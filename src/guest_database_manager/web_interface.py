@@ -13612,7 +13612,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     )
                     self._send_json(HTTPStatus.CREATED, result)
                     return
-                campaign_match = re.fullmatch(r"/api/newsletter/campaigns/(\d+)/(approve|send|cancel|update)", request_path)
+                campaign_match = re.fullmatch(r"/api/newsletter/campaigns/(\d+)/(approve|send|cancel|update|retry-failed)", request_path)
                 if campaign_match:
                     campaign_id = int(campaign_match.group(1))
                     action = campaign_match.group(2)
@@ -13625,6 +13625,12 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                             actor=actor,
                             confirm=bool(payload.get("confirm")),
                             batch_limit=int(payload.get("batch_limit") or 25),
+                        )
+                    elif action == "retry-failed":
+                        result = self.service.newsletter.retry_failed_campaign(
+                            campaign_id,
+                            actor=actor,
+                            confirm=bool(payload.get("confirm")),
                         )
                     elif action == "cancel":
                         result = self.service.newsletter.cancel_campaign(campaign_id, actor=actor)

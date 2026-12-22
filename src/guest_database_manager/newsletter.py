@@ -1517,14 +1517,7 @@ class NewsletterService:
                 ).fetchall()
             ]
         sync = client.sync_audience(subscribers, suppressed_emails=suppressed)
-        for email in sync.get("remote_unsubscribed") or []:
-            try:
-                self.suppress_email(
-                    str(email), reason="resend_unsubscribed", actor=actor,
-                    source="resend-broadcast",
-                )
-            except NewsletterError:
-                continue
+        self._apply_remote_unsubscribes(sync, actor=actor)
         with connect_database(self.db_path) as conn:
             self._audit(
                 conn, entity_type="newsletter_audience", entity_id=0,
@@ -1541,6 +1534,16 @@ class NewsletterService:
             )
             conn.commit()
         return sync
+
+    def _apply_remote_unsubscribes(self, sync: Dict[str, Any], *, actor: str) -> None:
+        for email in sync.get("remote_unsubscribed") or []:
+            try:
+                self.suppress_email(
+                    str(email), reason="resend_unsubscribed", actor=actor,
+                    source="resend-broadcast",
+                )
+            except NewsletterError:
+                continue
 
     def sync_resend_audience(self, *, actor: str = "operator") -> Dict[str, Any]:
         """Sync active subscribers to the Resend Broadcasts segment."""
@@ -1702,6 +1705,331 @@ class NewsletterService:
         return self._finalize_broadcast_campaign(
             campaign_id, broadcast_id=broadcast_id, actor=actor,
         )
+
+    @staticmethod
+    def _retry_segment_name(campaign_id: int) -> str:
+        return f"Mirror Talk Newsletter Retry {int(campaign_id)}"
+
+    def _failed_recipient_rows(self, conn, campaign_id: int) -> list[Dict[str, Any]]:
+        conn.row_factory = __import__("sqlite3").Row
+        rows = conn.execute(
+            """SELECT r.id, r.subscriber_id, r.email, r.normalized_email, r.name,
+                      s.status AS subscriber_status,
+                      s.email AS subscriber_email,
+                      s.normalized_email AS subscriber_normalized_email,
+                      COALESCE(x.reason, '') AS suppression_reason
+               FROM newsletter_campaign_recipients r
+               LEFT JOIN newsletter_subscribers s ON s.id = r.subscriber_id
+               LEFT JOIN newsletter_suppressions x
+                    ON x.normalized_email = COALESCE(s.normalized_email, r.normalized_email)
+               WHERE r.campaign_id = ? AND r.status = 'failed'
+               ORDER BY r.id""",
+            (int(campaign_id),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _mark_failed_recipients_skipped(
+        conn, campaign_id: int, recipient_ids: list[int],
+    ) -> None:
+        if not recipient_ids:
+            return
+        placeholders = ",".join("?" for _ in recipient_ids)
+        conn.execute(
+            f"""UPDATE newsletter_campaign_recipients
+                SET status = 'skipped_suppressed',
+                    error = 'Subscriber is suppressed or unsubscribed.',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE campaign_id = ? AND status = 'failed' AND id IN ({placeholders})""",
+            (int(campaign_id), *[int(value) for value in recipient_ids]),
+        )
+
+    def _finalize_retry_campaign(
+        self, campaign_id: int, *, broadcast_id: str, actor: str,
+    ) -> Dict[str, Any]:
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            if broadcast_id:
+                conn.execute(
+                    """UPDATE newsletter_campaign_recipients
+                       SET status = 'sent', provider_message_id = ?, error = '',
+                           sent_at = COALESCE(sent_at, CURRENT_TIMESTAMP),
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE campaign_id = ? AND status = 'failed'""",
+                    (f"broadcast:{broadcast_id}"[:200], int(campaign_id)),
+                )
+            counts = self._campaign_counts(conn, int(campaign_id))
+            final_status = "sent" if counts["failed"] == 0 else "completed_with_failures"
+            last_error = (
+                "" if counts["failed"] == 0
+                else "One or more newsletter retry emails failed; review before retrying."
+            )
+            current = self._campaign_row(conn, int(campaign_id)) or {}
+            current_provider = plain_line(current.get("send_provider"))
+            provider = current_provider or ("resend_broadcast" if broadcast_id else "")
+            if broadcast_id:
+                conn.execute(
+                    """UPDATE newsletter_campaigns
+                       SET status = ?, broadcast_id = ?, send_provider = ?,
+                           total_recipients = ?, sent_count = ?, failed_count = ?,
+                           skipped_count = ?, last_error = ?, updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (
+                        final_status, broadcast_id[:200], provider, counts["total"],
+                        counts["sent"], counts["failed"], counts["skipped_suppressed"],
+                        last_error, int(campaign_id),
+                    ),
+                )
+            else:
+                conn.execute(
+                    """UPDATE newsletter_campaigns
+                       SET status = ?, total_recipients = ?, sent_count = ?, failed_count = ?,
+                           skipped_count = ?, last_error = ?, updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (
+                        final_status, counts["total"], counts["sent"], counts["failed"],
+                        counts["skipped_suppressed"], last_error, int(campaign_id),
+                    ),
+                )
+            self._audit(
+                conn, entity_type="newsletter_campaign", entity_id=int(campaign_id),
+                event_type="retry_completed" if broadcast_id else "retry_skipped",
+                actor=actor, after={
+                    **counts,
+                    "provider": provider,
+                    "broadcast_id": broadcast_id,
+                },
+            )
+            conn.commit()
+            campaign = self._campaign_row(conn, int(campaign_id))
+        return {
+            "status": final_status,
+            "campaign": campaign,
+            "provider": provider,
+            "broadcast_id": broadcast_id,
+            "retry": True,
+            "batch": {
+                "attempted": counts["total"],
+                "sent": counts["sent"],
+                "failed": counts["failed"],
+                "skipped_suppressed": counts["skipped_suppressed"],
+            },
+            "counts": counts,
+            "summary": self.summary(),
+        }
+
+    def _retry_failed_campaign_via_broadcast(
+        self, campaign_id: int, *, campaign: Dict[str, Any], actor: str,
+        manager: Any, client: Any,
+    ) -> Dict[str, Any]:
+        broadcast_id = plain_line(campaign.get("broadcast_id"))
+        if broadcast_id:
+            try:
+                info = client.get_broadcast(broadcast_id)
+            except ResendBroadcastsPermissionError:
+                raise
+            except ResendBroadcastsError as exc:
+                raise NewsletterError(
+                    f"Resend Broadcasts could not read retry broadcast {broadcast_id}: {exc}"
+                ) from exc
+            broadcast_status = plain_line(info.get("status")).lower()
+            if broadcast_status == "draft":
+                try:
+                    client.send_broadcast(broadcast_id)
+                except ResendBroadcastsPermissionError:
+                    raise
+                except ResendBroadcastsError as exc:
+                    raise NewsletterError(
+                        f"Resend Broadcasts could not send retry draft {broadcast_id}: {exc}"
+                    ) from exc
+            return self._finalize_retry_campaign(
+                campaign_id, broadcast_id=broadcast_id, actor=actor,
+            )
+
+        self.sync_guest_profiles(actor=actor, confirm=True)
+        try:
+            self._sync_broadcast_audience(client, actor=actor)
+        except ResendBroadcastsPermissionError:
+            raise
+        except ResendBroadcastsError as exc:
+            raise NewsletterError(str(exc)) from exc
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            failed_rows = self._failed_recipient_rows(conn, campaign_id)
+            skipped_ids = [
+                int(row["id"]) for row in failed_rows
+                if str(row.get("subscriber_status") or "") != "subscribed"
+                or str(row.get("suppression_reason") or "")
+            ]
+            self._mark_failed_recipients_skipped(conn, campaign_id, skipped_ids)
+            conn.commit()
+            skipped_lookup = set(skipped_ids)
+            eligible_rows = [
+                row for row in failed_rows if int(row["id"]) not in skipped_lookup
+            ]
+            suppressed = [
+                str(row[0]) for row in conn.execute(
+                    """SELECT normalized_email FROM newsletter_suppressions
+                       UNION
+                       SELECT normalized_email FROM newsletter_subscribers WHERE status != 'subscribed'"""
+                ).fetchall()
+            ]
+        if not eligible_rows:
+            return self._finalize_retry_campaign(
+                campaign_id, broadcast_id="", actor=actor,
+            )
+
+        retry_subscribers = [
+            {
+                "email": str(row.get("subscriber_email") or row.get("email") or ""),
+                "name": str(row.get("name") or ""),
+            }
+            for row in eligible_rows
+        ]
+        retry_segment_name = self._retry_segment_name(campaign_id)
+        try:
+            sync = client.sync_audience(
+                retry_subscribers, suppressed_emails=suppressed,
+                segment_name=retry_segment_name,
+            )
+        except ResendBroadcastsPermissionError:
+            raise
+        except ResendBroadcastsError as exc:
+            raise NewsletterError(
+                f"Resend Broadcasts could not prepare the retry segment: {exc}"
+            ) from exc
+        self._apply_remote_unsubscribes(sync, actor=actor)
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            failed_rows = self._failed_recipient_rows(conn, campaign_id)
+            skipped_ids = [
+                int(row["id"]) for row in failed_rows
+                if str(row.get("subscriber_status") or "") != "subscribed"
+                or str(row.get("suppression_reason") or "")
+            ]
+            self._mark_failed_recipients_skipped(conn, campaign_id, skipped_ids)
+            conn.commit()
+            skipped_lookup = set(skipped_ids)
+            eligible_rows = [
+                row for row in failed_rows if int(row["id"]) not in skipped_lookup
+            ]
+        if not eligible_rows:
+            return self._finalize_retry_campaign(
+                campaign_id, broadcast_id="", actor=actor,
+            )
+        segment_id = plain_line(sync.get("segment_id"))
+        if not segment_id:
+            raise NewsletterError("Resend Broadcasts did not return a retry segment.")
+        html_body, text_body = self._broadcast_templates(campaign, manager)
+        broadcast_name = (
+            f"Mirror Talk Newsletter retry · {campaign.get('subject') or f'campaign {campaign_id}'}"
+            f" · campaign {campaign_id}"
+        )
+        try:
+            created = client.create_broadcast(
+                segment_id=segment_id, subject=str(campaign["subject"]),
+                html=html_body, text=text_body, name=broadcast_name,
+            )
+        except ResendBroadcastsPermissionError:
+            raise
+        except ResendBroadcastsError as exc:
+            raise NewsletterError(
+                f"Resend Broadcasts could not create the retry draft: {exc}"
+            ) from exc
+        broadcast_id = plain_line(created.get("id"))
+        if not broadcast_id:
+            raise NewsletterError("Resend did not return a broadcast ID.")
+        existing_sync: Dict[str, Any] = {}
+        try:
+            parsed = json.loads(str(campaign.get("audience_sync_json") or "{}"))
+            if isinstance(parsed, dict):
+                existing_sync = parsed
+        except (TypeError, ValueError):
+            existing_sync = {}
+        existing_sync["retry"] = {
+            "segment_id": segment_id,
+            "segment_name": retry_segment_name,
+            "desired_subscribers": sync.get("desired_subscribers", 0),
+            "created": sync.get("created", 0),
+            "updated": sync.get("updated", 0),
+            "added_to_segment": sync.get("added_to_segment", 0),
+            "removed_from_segment": sync.get("removed_from_segment", 0),
+            "remote_unsubscribed": len(sync.get("remote_unsubscribed") or []),
+        }
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE newsletter_campaigns
+                   SET broadcast_id = ?, audience_sync_json = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (
+                    broadcast_id[:200], json.dumps(existing_sync, ensure_ascii=False),
+                    int(campaign_id),
+                ),
+            )
+            self._audit(
+                conn, entity_type="newsletter_campaign", entity_id=int(campaign_id),
+                event_type="retry_broadcast_created", actor=actor,
+                after={
+                    "broadcast_id": broadcast_id,
+                    "segment_id": segment_id,
+                    "recipient_count": len(eligible_rows),
+                },
+            )
+            conn.commit()
+        try:
+            client.send_broadcast(broadcast_id)
+        except ResendBroadcastsPermissionError:
+            raise
+        except ResendBroadcastsError as exc:
+            raise NewsletterError(
+                f"Resend Broadcasts could not send retry draft {broadcast_id}: {exc}"
+            ) from exc
+        return self._finalize_retry_campaign(
+            campaign_id, broadcast_id=broadcast_id, actor=actor,
+        )
+
+    def retry_failed_campaign(
+        self, campaign_id: int, *, actor: str = "operator", confirm: bool = False,
+    ) -> Dict[str, Any]:
+        """Retry only failed recipients of a completed campaign via Resend Broadcasts."""
+        if not confirm:
+            raise NewsletterError("Confirm the retry explicitly after reviewing the failed recipients.")
+        manager = self._email_manager()
+        if not manager or not manager.is_configured():
+            raise NewsletterError("Email delivery is not configured on the server.")
+        manager.cc_email = None
+        manager.bcc_email = None
+        with connect_database(self.db_path) as conn:
+            campaign = self._campaign_row(conn, int(campaign_id))
+            if not campaign:
+                raise NewsletterError("Campaign not found.")
+            if str(campaign.get("status") or "") != "completed_with_failures":
+                raise NewsletterError("Only campaigns with failed recipients can be retried.")
+            if str(campaign.get("send_provider") or "") == "resend_broadcast":
+                raise NewsletterError(
+                    "This campaign was already sent through Resend Broadcasts; "
+                    "create a new campaign for additional recipients."
+                )
+            counts = self._campaign_counts(conn, int(campaign_id))
+            if counts["failed"] <= 0:
+                raise NewsletterError("This campaign has no failed recipients to retry.")
+        client = self._broadcast_client(manager)
+        if client is None:
+            raise NewsletterError(
+                "Retrying failed recipients requires Resend Broadcasts. Configure "
+                f"{BROADCAST_API_KEY_ENV} with Contacts, Segments, and Broadcasts access."
+            )
+        try:
+            return self._retry_failed_campaign_via_broadcast(
+                int(campaign_id), campaign=campaign, actor=actor,
+                manager=manager, client=client,
+            )
+        except ResendBroadcastsPermissionError as exc:
+            raise NewsletterError(
+                "Resend Broadcasts is unavailable: the API key needs Contacts, Segments, and Broadcasts "
+                "access. Create a full-access Resend API key or a key with those permissions and set "
+                f"{BROADCAST_API_KEY_ENV}."
+            ) from exc
 
     @staticmethod
     def _tracking_secret() -> str:

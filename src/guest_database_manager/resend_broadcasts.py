@@ -149,13 +149,15 @@ class ResendBroadcastsClient:
         raise ResendBroadcastsError("Resend Broadcasts rate limit persisted.", stage=stage)
 
     # --------------------------------------------------------------- segments
-    def ensure_segment(self) -> str:
-        if self.segment_id:
+    def ensure_segment(self, segment_name: str = "") -> str:
+        requested_name = plain_line(segment_name) or self.segment_name
+        if requested_name == self.segment_name and self.segment_id:
             return self.segment_id
-        cache_key = (self.api_key, self.segment_name.casefold())
+        cache_key = (self.api_key, requested_name.casefold())
         cached = self._segment_cache.get(cache_key)
         if cached:
-            self.segment_id = cached
+            if requested_name == self.segment_name:
+                self.segment_id = cached
             return cached
         after = ""
         for _ in range(20):
@@ -167,10 +169,11 @@ class ResendBroadcastsClient:
             for segment in rows:
                 if not isinstance(segment, dict):
                     continue
-                if plain_line(segment.get("name")).casefold() == self.segment_name.casefold():
+                if plain_line(segment.get("name")).casefold() == requested_name.casefold():
                     segment_id = plain_line(segment.get("id"))
                     if segment_id:
-                        self.segment_id = segment_id
+                        if requested_name == self.segment_name:
+                            self.segment_id = segment_id
                         self._segment_cache[cache_key] = segment_id
                         return segment_id
             if not payload.get("has_more") or not rows:
@@ -179,14 +182,15 @@ class ResendBroadcastsClient:
             if not after:
                 break
         created = self._request(
-            "POST", "/segments", json_body={"name": self.segment_name}, stage="segment",
+            "POST", "/segments", json_body={"name": requested_name}, stage="segment",
         )
         segment_id = plain_line(created.get("id"))
         if not segment_id:
             raise ResendBroadcastsError(
                 "Resend did not return an ID for the newsletter segment.", stage="segment",
             )
-        self.segment_id = segment_id
+        if requested_name == self.segment_name:
+            self.segment_id = segment_id
         self._segment_cache[cache_key] = segment_id
         return segment_id
 
@@ -226,9 +230,11 @@ class ResendBroadcastsClient:
         subscribers: Iterable[Dict[str, Any]],
         *,
         suppressed_emails: Iterable[str] = (),
+        segment_name: str = "",
     ) -> Dict[str, Any]:
         """Make the Resend segment mirror the active, non-suppressed audience."""
-        segment_id = self.ensure_segment()
+        requested_segment_name = plain_line(segment_name) or self.segment_name
+        segment_id = self.ensure_segment(requested_segment_name)
         desired: Dict[str, Dict[str, Any]] = {}
         for row in subscribers or []:
             email = plain_line(row.get("email") if isinstance(row, dict) else "")
@@ -355,7 +361,7 @@ class ResendBroadcastsClient:
 
         return {
             "segment_id": segment_id,
-            "segment_name": self.segment_name,
+            "segment_name": requested_segment_name,
             "desired_subscribers": len([
                 email for email in desired
                 if email not in suppressed and email not in remote_unsubscribed_set
@@ -393,3 +399,35 @@ class ResendBroadcastsClient:
         return self._request(
             "GET", f"/broadcasts/{quote(str(broadcast_id), safe='')}", stage="broadcast",
         )
+
+    def list_broadcast_recipients(
+        self, broadcast_id: str, event_type: str, *, limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """List recipients for one Broadcast event type (opened, clicked, bounced, ...)."""
+        allowed = {
+            "sent", "delivered", "opened", "clicked", "bounced",
+            "complained", "unsubscribed", "suppressed",
+        }
+        if event_type not in allowed:
+            raise ResendBroadcastsError(
+                f"Unsupported broadcast recipient event type: {event_type}", stage="engagement",
+            )
+        rows: List[Dict[str, Any]] = []
+        after = ""
+        for _ in range(100):
+            params: Dict[str, Any] = {"type": event_type, "limit": max(1, min(100, int(limit)))}
+            if after:
+                params["after"] = after
+            payload = self._request(
+                "GET",
+                f"/broadcasts/{quote(str(broadcast_id), safe='')}/recipients",
+                params=params, stage="engagement",
+            )
+            data = payload.get("data") if isinstance(payload.get("data"), list) else []
+            rows.extend(dict(item) for item in data if isinstance(item, dict))
+            if not payload.get("has_more") or not data:
+                break
+            after = plain_line(data[-1].get("id"))
+            if not after:
+                break
+        return rows

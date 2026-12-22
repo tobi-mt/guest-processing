@@ -410,6 +410,33 @@ function renderCampaigns(campaigns) {
       });
       actions.appendChild(cancelBtn);
     }
+
+    if (campaign.status === 'completed_with_failures' && (campaign.failed_count || 0) > 0) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'primary-button';
+      retryBtn.textContent = 'Retry failed recipients';
+      retryBtn.addEventListener('click', async () => {
+        const okay = window.confirm(
+          `Retry the ${campaign.failed_count} failed recipient(s) via Resend Broadcasts? Only failed recipients who are still subscribed and not suppressed will be included.`
+        );
+        if (!okay) return;
+        try {
+          setMessage('Preparing Broadcast retry for failed recipients…');
+          const result = await api(`/api/newsletter/campaigns/${campaign.id}/retry-failed`, {
+            method: 'POST',
+            body: { confirm: true },
+          });
+          const counts = result.counts || {};
+          setMessage(
+            `Retry complete: ${result.broadcast_id ? 'Broadcast sent' : 'no eligible recipients'} · sent ${counts.sent || 0} · failed ${counts.failed || 0} · skipped ${counts.skipped_suppressed || 0}. Status: ${result.status}.`,
+            (counts.failed || 0) > 0
+          );
+          await refresh();
+        } catch (error) { setMessage(error.message, true); }
+      });
+      actions.appendChild(retryBtn);
+    }
     card.appendChild(actions);
     container.appendChild(card);
   });
