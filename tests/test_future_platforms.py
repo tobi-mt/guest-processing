@@ -269,6 +269,7 @@ def test_substack_cookie_publish_web_only():
     assert "<p>A grounded conversation.</p>" in create_call.kwargs["json"]["draft_body"]
     assert create_call.kwargs["json"]["draft_bylines"] == [{"id": 140191343, "publicationUserId": 1554035}]
     assert create_call.kwargs["json"]["audience"] == "everyone"
+    assert publish_call.args[0] == "POST"
     assert publish_call.kwargs["json"] == {"send": False, "share_automatically": False}
 
 

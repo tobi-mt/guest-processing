@@ -3249,6 +3249,16 @@ class SubstackPublisher:
         except requests.RequestException as exc:
             raise PublisherError("Substack could not be reached.") from exc
         if response.status_code in {401, 403}:
+            if response.status_code == 403:
+                try:
+                    payload = response.json() or {}
+                except ValueError:
+                    payload = {}
+                if isinstance(payload, dict) and _text(payload.get("type")) == "reauthentication_required":
+                    raise PublisherError(
+                        "Substack requires a fresh identity confirmation before publishing; "
+                        "complete the authenticator check and try again."
+                    )
             raise PublisherError("Substack session cookie was rejected; reconnect Substack in Social Studio.")
         if not response.ok:
             detail = _response_detail(response, ("error", "message", "detail"))
@@ -3402,7 +3412,7 @@ class SubstackPublisher:
         if not draft_id:
             raise PublisherError("Substack did not return a draft id.")
         published = self._request(
-            "PUT",
+            "POST",
             f"https://{self.publication}.substack.com/api/v1/drafts/{draft_id}/publish",
             json_body={"send": False, "share_automatically": False},
         )
