@@ -23,6 +23,7 @@ from urllib.parse import unquote, urlsplit
 import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+from guest_database_manager.media_packs import MEDIA_PACKS, media_pack
 from guest_database_manager.social_text import plain_line
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -38,20 +39,15 @@ ALLOWED_ART_HOSTS = (
 )
 
 PLATFORM_SIZES: Dict[str, tuple[int, int]] = {
-    "instagram": (1080, 1350),
-    "facebook": (1200, 630),
-    "threads": (1080, 1080),
-    "linkedin": (1200, 627),
-    "bluesky": (1200, 675),
-    "x": (1200, 675),
-    "tiktok": (1080, 1350),
-    "youtube": (1280, 720),
-    "pinterest": (1000, 1500),
-    "tumblr": (1080, 1350),
+    platform: tuple(profile["size"]) for platform, profile in MEDIA_PACKS.items()
 }
 
-# Carousel length per network (X and Bluesky accept four images per post).
-CAROUSEL_LENGTHS = {"x": 4, "bluesky": 4}
+# Carousel length per network is defined by the shared media-pack registry.
+CAROUSEL_LENGTHS = {
+    platform: int(profile["slide_count"])
+    for platform, profile in MEDIA_PACKS.items()
+    if int(profile["slide_count"]) != 1
+}
 DEFAULT_CAROUSEL_LENGTH = 5
 SLIDE_KINDS = ("cover", "point", "cta")
 SLIDE_LABELS = {
@@ -1007,13 +1003,30 @@ def _seed(copy: Dict[str, Any]) -> int:
 
 
 def carousel_specs(copy: Dict[str, Any], platform: str) -> list[Dict[str, str]]:
-    """Describe the cover, one-key-idea-per-slide, and call-to-action slides."""
-    total = CAROUSEL_LENGTHS.get(platform, DEFAULT_CAROUSEL_LENGTH)
-    key_count = max(1, total - 2)
-    kinds = ["cover"] + ["point"] * key_count + ["cta"]
+    """Describe one platform's tailored cover, key-idea and CTA slides."""
+    profile = media_pack(platform)
+    total = max(1, int(profile["slide_count"]) or CAROUSEL_LENGTHS.get(platform, DEFAULT_CAROUSEL_LENGTH))
     title = plain_line(copy.get("title")) or "Mirror Talk"
     guest = plain_line(copy.get("guest"))
     points = [plain_line(item) for item in (copy.get("key_points") or ())]
+    if total == 1:
+        hook = plain_line(copy.get("cover_hook")) or title
+        subtitle = plain_line(copy.get("cover_subtitle"))
+        alt = (
+            f"{profile['label']} artwork for Mirror Talk: {hook}"
+            + (f" — {subtitle}" if subtitle and subtitle.casefold() != hook.casefold() else "")
+            + (f" with {guest}" if guest else "")
+            + "."
+        )[:300]
+        return [{
+            "index": 0,
+            "total": 1,
+            "kind": "cover",
+            "label": profile["cta_label"],
+            "alt_text": alt,
+        }]
+    key_count = max(1, total - 2)
+    kinds = ["cover"] + ["point"] * key_count + ["cta"]
     slides: list[Dict[str, str]] = []
     for index, kind in enumerate(kinds):
         if kind == "cover":
@@ -1021,11 +1034,11 @@ def carousel_specs(copy: Dict[str, Any], platform: str) -> list[Dict[str, str]]:
             hook = plain_line(copy.get("cover_hook")) or title
             subtitle = plain_line(copy.get("cover_subtitle"))
             alt = (
-                f"Mirror Talk cover artwork: {hook}"
+                f"{profile['label']} artwork: {hook}"
                 + (f" — {subtitle}" if subtitle and subtitle.casefold() != hook.casefold() else "")
                 + (f" with {guest}" if guest else "")
                 + "."
-            )
+            )[:300]
         elif kind == "point":
             point_number = index
             point_text = points[point_number - 1] if point_number - 1 < len(points) else ""
@@ -1034,11 +1047,10 @@ def carousel_specs(copy: Dict[str, Any], platform: str) -> list[Dict[str, str]]:
                 f"Slide {index + 1} of {total}. Key idea {point_number} of {key_count}: {point_text}"
             )[:300]
         else:
-            label = SLIDE_LABELS["cta"]
+            label = profile["cta_label"]
             alt = (
-                f"Slide {index + 1} of {total}: Like, save, share and subscribe to Mirror Talk. "
-                "Listen wherever you get your podcasts at mirrortalkpodcast.com."
-            )
+                f"Slide {index + 1} of {total} for {profile['label']}: {profile['cta_alt']}"
+            )[:300]
         slides.append({
             "index": index,
             "total": total,

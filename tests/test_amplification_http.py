@@ -160,11 +160,11 @@ def test_amplification_carousel_endpoints_and_signed_media_links(monkeypatch, te
         )
         assert missing.status_code == 404
 
-        signed = service.social_media.signed_carousel_path(episode["id"], "linkedin", 1)
+        signed = service.social_media.signed_carousel_path(episode["id"], "mastodon", 1)
         public = requests.get(f"{base_url}{signed}", timeout=30)
         assert public.status_code == 200
         assert public.headers["Content-Type"].startswith("image/png")
-        assert Image.open(BytesIO(public.content)).size == (1200, 627)
+        assert Image.open(BytesIO(public.content)).size == (1200, 675)
 
         tampered = signed.replace("/1/", "/2/", 1)
         rejected = requests.get(f"{base_url}{tampered}", timeout=10)

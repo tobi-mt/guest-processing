@@ -26,6 +26,7 @@ from PIL import ImageDraw
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.episode_planner import build_episode_copy_assist
 from guest_database_manager.podcast_insights import PodcastInsights
+from guest_database_manager.media_packs import caption_limit, media_pack, media_pack_brief
 from guest_database_manager.publish_reliability import (
     MAX_PUBLISH_ATTEMPTS,
     classify_publish_error,
@@ -735,16 +736,21 @@ class ContentAmplification:
             raise ValueError("Episode not found.")
         normalized = self._normalize_platform(platform)
         copy = self._artwork_copy(record, experiment=experiment)
-        if normalized in {"linkedin", "pinterest"}:
+        profile = media_pack(normalized)
+        if int(profile["slide_count"]) == 1:
             png = render_card_png(copy, normalized)
             title = plain_line(copy.get("title")) or "Mirror Talk"
             guest = plain_line(copy.get("guest"))
-            alt = f"Mirror Talk cover artwork for {title}" + (f" with {guest}" if guest else "") + "."
+            alt = (
+                f"{profile['label']} artwork for {title}"
+                + (f" with {guest}" if guest else "")
+                + "."
+            )
             return [{
                 "index": 0,
                 "total": 1,
                 "kind": "cover",
-                "label": "Cover",
+                "label": profile["cta_label"],
                 "alt_text": alt,
                 "png": png,
             }]
@@ -775,6 +781,7 @@ class ContentAmplification:
         return {
             "episode_id": int(episode_id),
             "platform": normalized,
+            "media_pack": media_pack_brief(normalized),
             "slide_count": len(slides),
             "slides": slides,
         }
@@ -2080,6 +2087,13 @@ class ContentAmplification:
         link_youtube = _with_cta_arm(short_link("youtube"), normalized_cta)
         link_pinterest = _with_cta_arm(short_link("pinterest"), normalized_cta)
         link_tumblr = _with_cta_arm(short_link("tumblr"), normalized_cta)
+        link_mastodon = _with_cta_arm(short_link("mastodon"), normalized_cta)
+        link_reddit = _with_cta_arm(short_link("reddit"), normalized_cta)
+        link_medium = _with_cta_arm(short_link("medium"), normalized_cta)
+        link_substack = _with_cta_arm(short_link("substack"), normalized_cta)
+        link_flipboard = _with_cta_arm(short_link("flipboard"), normalized_cta)
+        link_telegram = _with_cta_arm(short_link("telegram"), normalized_cta)
+        link_discord = _with_cta_arm(short_link("discord"), normalized_cta)
         link_newsletter = _with_cta_arm(short_link("guest"), normalized_cta)
 
         instagram_cta = (
@@ -2193,6 +2207,52 @@ class ContentAmplification:
             f"{tumblr_cta}\n\n"
             f"{hashtags(3)}"
         ).strip()
+        mastodon_cta = (
+            f"Listen + subscribe: {link_mastodon}"
+            if subscribe_cta else f"Listen: {link_mastodon}"
+        )
+        mastodon = (
+            f"{hook}\n\n"
+            f"{series_line + ' ' if series_line else ''}{guest_line + ' ' if guest_line else ''}"
+            f"{body or summary}\n\n"
+            f"{mastodon_cta}\n\n"
+            f"{hashtags(3)}"
+        ).strip()
+        reddit = (
+            f"{title}\n\n"
+            f"{body or summary}\n\n"
+            f"{series_line + ' ' if series_line else ''}"
+            f"Listen to the full conversation: {link_reddit}"
+        ).strip()
+        medium = (
+            f"{title}\n\n"
+            f"{series_line + ' ' if series_line else ''}"
+            f"{body or summary}\n\n"
+            f"Listen to the full conversation: {link_medium}"
+        ).strip()
+        substack = (
+            f"{hook}\n\n"
+            f"{body or summary}\n\n"
+            f"{series_line + ' ' if series_line else ''}"
+            f"Listen and subscribe: {link_substack}"
+        ).strip()
+        flipboard = (
+            f"{hook}\n\n"
+            f"{(body or summary)[:180]}\n\n"
+            f"Flip and listen: {link_flipboard}\n\n"
+            f"{hashtags(2)}"
+        ).strip()
+        telegram = (
+            f"{hook}\n\n"
+            f"{body or summary}\n\n"
+            f"Listen: {link_telegram}\n\n"
+            f"{hashtags(2)}"
+        ).strip()
+        discord = (
+            f"{title}\n\n"
+            f"{body or summary}\n\n"
+            f"Join the conversation and listen: {link_discord}"
+        ).strip()
         guest_kit = (
             f"Guest co-promotion kit for {guest or guest_raw or 'our guest'}:\n\n"
             f"Short caption: {instagram.split('🎧')[0].strip()}\n\n"
@@ -2213,16 +2273,19 @@ class ContentAmplification:
             "wordpress": wordpress,
             "pinterest": pinterest,
             "tumblr": tumblr,
+            "mastodon": mastodon,
+            "reddit": reddit,
+            "medium": medium,
+            "substack": substack,
+            "flipboard": flipboard,
+            "telegram": telegram,
+            "discord": discord,
             "guest_co_promotion": guest_kit,
         }
         cleaned: Dict[str, str] = {}
         for platform, value in drafts.items():
             text = clean_post_text(value)
-            limit = {
-                "tiktok": 2200, "youtube": 5000, "threads": 500,
-                "bluesky": 300, "x": 280, "linkedin": 3000,
-                "pinterest": 500, "tumblr": 4000,
-            }.get(platform)
+            limit = caption_limit(platform)
             if limit:
                 text = text[:limit].rstrip()
             cleaned[platform] = text.strip()
@@ -2316,7 +2379,9 @@ class ContentAmplification:
                 )
                 for platform in (
                     "linkedin", "instagram", "x", "facebook", "threads", "bluesky",
-                    "newsletter", "youtube", "wordpress", "pinterest", "tumblr", "guest",
+                    "newsletter", "youtube", "wordpress", "pinterest", "tumblr",
+                    "mastodon", "reddit", "medium", "substack", "flipboard",
+                    "telegram", "discord", "guest",
                 )
             }
             click_by_platform = click_performance["by_episode"].get(episode_id, {})
@@ -2414,7 +2479,8 @@ class ContentAmplification:
             for platform in (
                 "linkedin", "instagram", "facebook", "threads", "bluesky",
                 "tiktok", "newsletter", "guest", "youtube", "wordpress",
-                "pinterest", "tumblr",
+                "pinterest", "tumblr", "mastodon", "reddit", "medium",
+                "substack", "flipboard", "telegram", "discord",
             )
         }
         drafts = self._drafts(

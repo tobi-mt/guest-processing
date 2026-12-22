@@ -31,6 +31,13 @@ PLATFORM_CAPTION_LIMITS = {
     "wordpress": 20000,
     "pinterest": 500,
     "tumblr": 4000,
+    "mastodon": 500,
+    "reddit": 4000,
+    "medium": 10000,
+    "substack": 4000,
+    "flipboard": 500,
+    "telegram": 1024,
+    "discord": 2000,
 }
 
 _QUOTA_MARKERS = (

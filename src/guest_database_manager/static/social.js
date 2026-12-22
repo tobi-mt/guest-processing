@@ -19,7 +19,9 @@
   const labels = {
     instagram: 'Instagram', tiktok: 'TikTok', youtube: 'YouTube Shorts', facebook: 'Facebook',
     threads: 'Threads', linkedin: 'LinkedIn', bluesky: 'Bluesky', x: 'X',
-    pinterest: 'Pinterest', tumblr: 'Tumblr',
+    pinterest: 'Pinterest', tumblr: 'Tumblr', mastodon: 'Mastodon',
+    reddit: 'Reddit', medium: 'Medium', substack: 'Substack',
+    flipboard: 'Flipboard', telegram: 'Telegram', discord: 'Discord',
   };
   let library = { clips: [], queue: [], guests: {}, stats: {} };
   let captions = {};
@@ -687,8 +689,8 @@
 
 
 
-const AMPLIFICATION_PLATFORMS = [["linkedin", "LinkedIn"], ["instagram", "Instagram"], ["facebook", "Facebook"], ["threads", "Threads"], ["x", "X"], ["bluesky", "Bluesky"], ["tiktok", "TikTok"], ["youtube", "YouTube"], ["pinterest", "Pinterest"], ["tumblr", "Tumblr"], ["wordpress", "Blog"], ["newsletter", "Newsletter"], ["guest_co_promotion", "Guest kit"]];
-const CAROUSEL_PLATFORMS = [["instagram", "Instagram"], ["linkedin", "LinkedIn"], ["facebook", "Facebook"], ["threads", "Threads"], ["tiktok", "TikTok"], ["x", "X"], ["bluesky", "Bluesky"], ["pinterest", "Pinterest"], ["tumblr", "Tumblr"]];
+const AMPLIFICATION_PLATFORMS = [["linkedin", "LinkedIn"], ["instagram", "Instagram"], ["facebook", "Facebook"], ["threads", "Threads"], ["x", "X"], ["bluesky", "Bluesky"], ["tiktok", "TikTok"], ["youtube", "YouTube"], ["pinterest", "Pinterest"], ["tumblr", "Tumblr"], ["mastodon", "Mastodon"], ["reddit", "Reddit"], ["medium", "Medium"], ["substack", "Substack"], ["flipboard", "Flipboard"], ["telegram", "Telegram"], ["discord", "Discord"], ["wordpress", "Blog"], ["newsletter", "Newsletter"], ["guest_co_promotion", "Guest kit"]];
+const CAROUSEL_PLATFORMS = [["instagram", "Instagram"], ["linkedin", "LinkedIn"], ["facebook", "Facebook"], ["threads", "Threads"], ["tiktok", "TikTok"], ["x", "X"], ["bluesky", "Bluesky"], ["pinterest", "Pinterest"], ["tumblr", "Tumblr"], ["mastodon", "Mastodon"], ["reddit", "Reddit"], ["medium", "Medium"], ["substack", "Substack"], ["flipboard", "Flipboard"], ["telegram", "Telegram"], ["discord", "Discord"]];
 let amplificationDrafts = {};
 
 async function loadAmpCarousel(container) {
@@ -712,7 +714,11 @@ async function loadAmpCarousel(container) {
       <figcaption><strong>${String(Number(slide.index) + 1).padStart(2, "0")}</strong> · ${escape(slide.label)}</figcaption>
       <a href="${escape(slide.image_path)}" download="mirror-talk-${escape(platform)}-${Number(episodeId)}-${Number(slide.index) + 1}.png">Download PNG</a>
     </figure>`).join("");
-    if (status) status.textContent = `${slides.length} slides · ${platformSelect?.selectedOptions?.[0]?.textContent || platform}`;
+    const pack = manifest.media_pack || {};
+    const packNote = pack.size
+      ? `${Number(pack.size[0])}×${Number(pack.size[1])} · ${String(pack.format || '').replaceAll('_', ' ')} · ${String(pack.link_strategy || '').replaceAll('_', ' ')} link`
+      : '';
+    if (status) status.textContent = `${slides.length} slide${slides.length === 1 ? '' : 's'} · ${platformSelect?.selectedOptions?.[0]?.textContent || platform}${packNote ? ` · ${packNote}` : ''}`;
   } catch (error) {
     container.dataset.loadedKey = "";
     if (status) status.textContent = error.message || "Carousel preview unavailable.";
@@ -780,8 +786,8 @@ function renderAmplification(payload, failedPayload = {}) {
       <div class="amplification-media">
         <a class="amp-cover" href="${coverSrc}" target="_blank" rel="noopener" title="Open cover artwork"><img src="${coverSrc}" alt="Artwork cover for ${escape(plainText(item.title))}" loading="lazy" width="180" height="225"></a>
         <div class="amp-media-side">
-          <p class="amp-media-title">Carousel artwork</p>
-          <p class="field-hint">Multi-slide story for connected channels. LinkedIn publishes the cover artwork; the other networks receive the full carousel.</p>
+          <p class="amp-media-title">Platform-tailored media pack</p>
+          <p class="field-hint">Each network gets its own dimensions, slide count, link treatment, caption budget, and CTA. Choose a format below to preview and download its slides.</p>
           <details class="amp-carousel" data-carousel-episode="${episodeId}">
             <summary>Preview carousel slides</summary>
             <label class="amp-inline-field">Format<select data-carousel-platform>${carouselOptions}</select></label>
