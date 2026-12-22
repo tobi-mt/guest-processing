@@ -19,6 +19,7 @@
   const labels = {
     instagram: 'Instagram', tiktok: 'TikTok', youtube: 'YouTube Shorts', facebook: 'Facebook',
     threads: 'Threads', linkedin: 'LinkedIn', bluesky: 'Bluesky', x: 'X',
+    pinterest: 'Pinterest', tumblr: 'Tumblr',
   };
   let library = { clips: [], queue: [], guests: {}, stats: {} };
   let captions = {};
@@ -81,6 +82,16 @@
       label: 'LinkedIn',
       mark: 'LI',
       oauth: 'linkedin',
+    },
+    pinterest: {
+      label: 'Pinterest',
+      mark: 'PIN',
+      oauth: 'pinterest',
+    },
+    tumblr: {
+      label: 'Tumblr',
+      mark: 'TB',
+      oauth: 'tumblr',
     },
     wordpress: {
       label: 'WordPress',
@@ -676,8 +687,8 @@
 
 
 
-const AMPLIFICATION_PLATFORMS = [["linkedin", "LinkedIn"], ["instagram", "Instagram"], ["facebook", "Facebook"], ["threads", "Threads"], ["x", "X"], ["bluesky", "Bluesky"], ["tiktok", "TikTok"], ["youtube", "YouTube"], ["wordpress", "Blog"], ["newsletter", "Newsletter"], ["guest_co_promotion", "Guest kit"]];
-const CAROUSEL_PLATFORMS = [["instagram", "Instagram"], ["linkedin", "LinkedIn"], ["facebook", "Facebook"], ["threads", "Threads"], ["tiktok", "TikTok"], ["x", "X"], ["bluesky", "Bluesky"]];
+const AMPLIFICATION_PLATFORMS = [["linkedin", "LinkedIn"], ["instagram", "Instagram"], ["facebook", "Facebook"], ["threads", "Threads"], ["x", "X"], ["bluesky", "Bluesky"], ["tiktok", "TikTok"], ["youtube", "YouTube"], ["pinterest", "Pinterest"], ["tumblr", "Tumblr"], ["wordpress", "Blog"], ["newsletter", "Newsletter"], ["guest_co_promotion", "Guest kit"]];
+const CAROUSEL_PLATFORMS = [["instagram", "Instagram"], ["linkedin", "LinkedIn"], ["facebook", "Facebook"], ["threads", "Threads"], ["tiktok", "TikTok"], ["x", "X"], ["bluesky", "Bluesky"], ["pinterest", "Pinterest"], ["tumblr", "Tumblr"]];
 let amplificationDrafts = {};
 
 async function loadAmpCarousel(container) {
@@ -779,7 +790,7 @@ function renderAmplification(payload, failedPayload = {}) {
           </details>
         </div>
       </div>
-      <div class="amplification-actions">${AMPLIFICATION_PLATFORMS.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}<a class="ghost-button" href="/api/amplification/${episodeId}/quote-card.png?platform=instagram" download="mirror-talk-${episodeId}-cover.png">Download cover</a></div>${publishingReady ? `<div class="amplification-publish"><label>Publish to connected channel<select data-publish-platform="${episodeId}">${[["linkedin","LinkedIn"],["instagram","Instagram"],["facebook","Facebook"],["threads","Threads"],["tiktok","TikTok"],["bluesky","Bluesky"],["x","X"],["youtube","YouTube Short"],["wordpress","Blog gallery"]].map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label><button type="button" class="secondary-button" data-publish-amplification="${episodeId}">Send approved draft</button><p class="field-hint">Sends the full carousel with its formatted caption.</p></div>` : ""}
+      <div class="amplification-actions">${AMPLIFICATION_PLATFORMS.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}<a class="ghost-button" href="/api/amplification/${episodeId}/quote-card.png?platform=instagram" download="mirror-talk-${episodeId}-cover.png">Download cover</a></div>${publishingReady ? `<div class="amplification-publish"><label>Publish to connected channel<select data-publish-platform="${episodeId}">${[["linkedin","LinkedIn"],["instagram","Instagram"],["facebook","Facebook"],["threads","Threads"],["tiktok","TikTok"],["bluesky","Bluesky"],["x","X"],["youtube","YouTube Short"],["pinterest","Pinterest"],["tumblr","Tumblr"],["wordpress","Blog gallery"]].map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label><button type="button" class="secondary-button" data-publish-amplification="${episodeId}">Send approved draft</button><p class="field-hint">Sends the full carousel with its formatted caption.</p></div>` : ""}
       <details class="amplification-preview"><summary>Preview the plain-text draft</summary><label class="amp-inline-field">Platform<select data-preview-platform="${episodeId}">${draftOptions}</select></label><pre data-draft-preview="${episodeId}">${escape(drafts[defaultPreview] || "")}</pre></details></article>`;
   }).join("")}</div><p class="field-hint">${escape(best ? `Best tracked channel so far: ${best.platform} (${best.clicks} click${best.clicks === 1 ? "" : "s"}). ` : "")}${escape(payload.guardrails?.requires_human_approval ? "Nothing is posted automatically unless auto-publish is enabled. Review, edit, and publish through your approved channel." : "")}</p>`;
   target.querySelectorAll(".amp-carousel").forEach((details) => {

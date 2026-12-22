@@ -46,6 +46,8 @@ PLATFORM_SIZES: Dict[str, tuple[int, int]] = {
     "x": (1200, 675),
     "tiktok": (1080, 1350),
     "youtube": (1280, 720),
+    "pinterest": (1000, 1500),
+    "tumblr": (1080, 1350),
 }
 
 # Carousel length per network (X and Bluesky accept four images per post).

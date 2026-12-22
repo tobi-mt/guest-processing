@@ -29,6 +29,8 @@ PLATFORM_CAPTION_LIMITS = {
     "tiktok": 2200,
     "youtube": 5000,
     "wordpress": 20000,
+    "pinterest": 500,
+    "tumblr": 4000,
 }
 
 _QUOTA_MARKERS = (

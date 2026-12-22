@@ -120,6 +120,24 @@
           <p class="field-hint">This is a one-time setup. Skip it if Bluesky already appears under Connected platforms.</p>
         </article>
         <article class="setup-step">
+          <h3>Pinterest</h3>
+          <ol>
+            <li>Open <a href="https://developers.pinterest.com/apps/" target="_blank" rel="noopener">Pinterest Developer Apps</a> and create an app for Mirror Talk.</li>
+            <li>Request Standard access with scopes <code>boards:read</code>, <code>boards:write</code>, <code>pins:read</code>, <code>user_accounts:read</code> and add the callback URL shown by the assistant.</li>
+            <li>Create or confirm a Pinterest board for Mirror Talk, then use <strong>Connect</strong> under Accounts.</li>
+          </ol>
+          <p class="field-hint">Pins publish one cover image with the episode link. Pinterest requires an approved developer app before its Connect button can complete.</p>
+        </article>
+        <article class="setup-step">
+          <h3>Tumblr</h3>
+          <ol>
+            <li>Open <a href="https://www.tumblr.com/oauth/apps" target="_blank" rel="noopener">Tumblr OAuth Applications</a> and create an app for Mirror Talk.</li>
+            <li>Set its callback URL to the redirect URL shown by the assistant and request scopes <code>basic write offline_access</code>.</li>
+            <li>Use <strong>Connect</strong> under Accounts and authorize the Mirror Talk blog.</li>
+          </ol>
+          <p class="field-hint">Tumblr publishes photo carousels through the Neue Post Format API. Its access tokens refresh automatically.</p>
+        </article>
+        <article class="setup-step">
           <h3>WordPress</h3>
           <ol>
             <li>Open <a href="https://mirrortalkpodcast.com/wp-admin/profile.php" target="_blank" rel="noopener">your WordPress profile</a>.</li>
@@ -223,6 +241,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
-<script src="/static/social.js?v=20261222.2"></script>
+<script src="/static/social.js?v=20261222.3"></script>
 </body>
 </html>

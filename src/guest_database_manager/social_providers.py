@@ -14,7 +14,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import quote, urlencode
 
 import requests
@@ -128,6 +128,21 @@ class ProviderAppStore:
         if platform == "youtube":
             client_id = _text(os.environ.get(GOOGLE_CLIENT_ID_ENV))
             client_secret = _text(os.environ.get(GOOGLE_CLIENT_SECRET_ENV))
+            if client_id and client_secret:
+                return {"client_id": client_id, "client_secret": client_secret}
+        env_pairs = {
+            "pinterest": (
+                ("MIRROR_TALK_PINTEREST_CLIENT_ID", "MIRROR_TALK_PINTEREST_CLIENT_SECRET"),
+                ("PINTEREST_CLIENT_ID", "PINTEREST_CLIENT_SECRET"),
+            ),
+            "tumblr": (
+                ("MIRROR_TALK_TUMBLR_CLIENT_ID", "MIRROR_TALK_TUMBLR_CLIENT_SECRET"),
+                ("TUMBLR_CONSUMER_KEY", "TUMBLR_CONSUMER_SECRET"),
+            ),
+        }.get(platform, ())
+        for id_env, secret_env in env_pairs:
+            client_id = _text(os.environ.get(id_env))
+            client_secret = _text(os.environ.get(secret_env))
             if client_id and client_secret:
                 return {"client_id": client_id, "client_secret": client_secret}
         return None
@@ -1488,3 +1503,600 @@ class LinkedInPublisher:
         if payload.get("firstDegreeSize") is None:
             raise PublisherError("LinkedIn returned no follower metric.")
         return {"followers": max(0, int(payload["firstDegreeSize"]))}
+
+
+PINTEREST_AUTH_URL = "https://www.pinterest.com/oauth/"
+PINTEREST_TOKEN_URL = "https://api.pinterest.com/v5/oauth/token"
+PINTEREST_API = "https://api.pinterest.com/v5"
+PINTEREST_SCOPES = "boards:read,boards:write,pins:read,pins:write,user_accounts:read"
+
+TUMBLR_AUTH_URL = "https://www.tumblr.com/oauth2/authorize"
+TUMBLR_TOKEN_URL = "https://api.tumblr.com/v2/oauth2/token"
+TUMBLR_API = "https://api.tumblr.com/v2"
+TUMBLR_SCOPES = "basic write offline_access"
+
+
+class PinterestOAuth:
+    """Pinterest OAuth 2.0 authorization-code flow with refresh tokens."""
+
+    def __init__(self, app: Dict[str, str]):
+        self.client_id = _text(app.get("client_id"))
+        self.client_secret = _text(app.get("client_secret"))
+        if not self.client_id or not self.client_secret:
+            raise PublisherError("Pinterest app credentials are not configured.")
+
+    def authorize_url(self, redirect_uri: str, state: str) -> str:
+        query = urlencode({
+            "client_id": self.client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": PINTEREST_SCOPES,
+            "state": state,
+        })
+        return f"{PINTEREST_AUTH_URL}?{query}"
+
+    def _token(self, data: Dict[str, str]) -> Dict[str, Any]:
+        try:
+            response = requests.post(
+                PINTEREST_TOKEN_URL,
+                auth=(self.client_id, self.client_secret),
+                data=data,
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Pinterest could not be reached.") from exc
+        if not response.ok:
+            detail = ""
+            try:
+                detail = _text((response.json() or {}).get("message"))
+            except ValueError:
+                detail = ""
+            suffix = f": {detail[:160]}" if detail else ""
+            raise PublisherError(
+                f"Pinterest rejected the authorization (HTTP {response.status_code}){suffix}."
+            )
+        payload = response.json() or {}
+        token = _text(payload.get("access_token"))
+        if not token:
+            raise PublisherError("Pinterest did not return an access token.")
+        result: Dict[str, Any] = {
+            "access_token": token,
+            "refresh_token": _text(payload.get("refresh_token")),
+            "scope": _text(payload.get("scope")),
+        }
+        try:
+            expires_in = int(payload.get("expires_in") or 0)
+        except (TypeError, ValueError):
+            expires_in = 0
+        if expires_in > 0:
+            result["expires_at"] = int(time.time()) + expires_in
+        return result
+
+    def exchange(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+        return self._token({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+        })
+
+    def refresh(self, refresh_token: str) -> Dict[str, Any]:
+        return self._token({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        })
+
+
+class PinterestPublisher:
+    """Publish image pins to a Pinterest board through the v5 API."""
+
+    platform = "pinterest"
+
+    def __init__(
+        self,
+        credentials: Dict[str, Any],
+        *,
+        app: Optional[Dict[str, str]] = None,
+        save_credentials: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
+        self.credentials = dict(credentials or {})
+        self.app = app
+        self.save_credentials = save_credentials
+        self.access_token = _text(self.credentials.get("access_token"))
+        self.refresh_token = _text(self.credentials.get("refresh_token"))
+        self.expires_at = float(self.credentials.get("expires_at") or 0)
+        self.board_id = _text(self.credentials.get("board_id"))
+        self.board_name = _text(self.credentials.get("board_name"))
+        if not self.access_token and not (self.refresh_token and self.app):
+            raise PublisherError("Pinterest requires an OAuth access token.")
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json",
+        }
+
+    def _apply_tokens(self, tokens: Dict[str, Any]) -> None:
+        self.access_token = _text(tokens.get("access_token")) or self.access_token
+        refresh = _text(tokens.get("refresh_token"))
+        if refresh:
+            self.refresh_token = refresh
+        if tokens.get("expires_at"):
+            self.expires_at = float(tokens["expires_at"])
+        self.credentials.update({
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "expires_at": self.expires_at,
+        })
+        if tokens.get("scope"):
+            self.credentials["scope"] = _text(tokens.get("scope"))
+        if self.save_credentials:
+            try:
+                self.save_credentials(dict(self.credentials))
+            except Exception:
+                pass
+
+    def _refresh(self) -> None:
+        if not self.app or not self.refresh_token:
+            raise PublisherError("Pinterest authorization expired; reconnect Pinterest in Social Studio.")
+        tokens = PinterestOAuth(self.app).refresh(self.refresh_token)
+        self._apply_tokens(tokens)
+
+    def _ensure_token(self) -> None:
+        if self.access_token and (not self.expires_at or self.expires_at > time.time() + 60):
+            return
+        self._refresh()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        timeout: int = 60,
+    ) -> Any:
+        url = f"{PINTEREST_API}{path}"
+        for attempt in range(2):
+            self._ensure_token()
+            try:
+                if method == "GET":
+                    response = requests.get(
+                        url, headers=self._headers(), params=params, timeout=timeout
+                    )
+                else:
+                    response = requests.post(
+                        url, headers=self._headers(), json=json_body, timeout=timeout
+                    )
+            except requests.RequestException as exc:
+                raise PublisherError("Pinterest could not be reached.") from exc
+            if response.status_code == 401 and attempt == 0 and self.refresh_token and self.app:
+                self._refresh()
+                continue
+            break
+        if not response.ok:
+            detail = ""
+            try:
+                payload = response.json() or {}
+                detail = _text(payload.get("message") or payload.get("error"))
+            except ValueError:
+                detail = ""
+            suffix = f": {detail[:160]}" if detail else ""
+            raise PublisherError(f"Pinterest rejected the request (HTTP {response.status_code}){suffix}.")
+        try:
+            return response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Pinterest returned an unreadable response.") from exc
+
+    def _boards(self) -> list[Dict[str, str]]:
+        payload = self._request("GET", "/boards", params={"page_size": 100})
+        items = payload.get("items") if isinstance(payload, dict) else payload
+        boards = []
+        for item in items or []:
+            if not isinstance(item, dict) or not _text(item.get("id")):
+                continue
+            boards.append({
+                "id": _text(item.get("id")),
+                "name": _text(item.get("name")),
+                "privacy": _text(item.get("privacy")),
+            })
+        return boards
+
+    def _select_board(self, boards: list[Dict[str, str]]) -> Dict[str, str]:
+        if not boards:
+            raise PublisherError(
+                "Create at least one Pinterest board before publishing a pin; then reconnect Pinterest."
+            )
+        if self.board_id:
+            match = next((item for item in boards if item["id"] == self.board_id), None)
+            if match:
+                return match
+        match = next(
+            (item for item in boards if "mirror talk" in item["name"].casefold()),
+            None,
+        )
+        return match or boards[0]
+
+    def verify(self) -> Dict[str, Any]:
+        profile = self._request("GET", "/user_account")
+        boards = self._boards()
+        board = self._select_board(boards)
+        self.board_id = board["id"]
+        self.board_name = board["name"]
+        return {
+            "id": _text(profile.get("id")) or _text(profile.get("username")),
+            "username": _text(profile.get("username")) or _text(profile.get("id")),
+            "board_id": board["id"],
+            "board_name": board["name"],
+            "boards": boards,
+        }
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: list[bytes],
+        alt_texts: Optional[list[str]] = None,
+        title: str = "",
+        link_url: str = "",
+        board_id: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        media = [bytes(item) for item in (images or []) if item]
+        if not media:
+            raise PublisherError("Pinterest pins need at least one image.")
+        description = clean_post_text(text)[:500]
+        clean_title = plain_line(title) or description.split("\n", 1)[0][:100] or "Mirror Talk"
+        clean_title = clean_title[:100]
+        target_board = _text(board_id) or self.board_id
+        if not target_board:
+            target_board = self._select_board(self._boards())["id"]
+            self.board_id = target_board
+        image = media[0]
+        content_type = "image/png"
+        try:
+            from io import BytesIO
+
+            from PIL import Image
+
+            opened = Image.open(BytesIO(image)).convert("RGB")
+            output = BytesIO()
+            opened.save(output, format="JPEG", quality=92, optimize=True)
+            image = output.getvalue()
+            content_type = "image/jpeg"
+        except Exception:
+            # Keep the original PNG bytes if Pillow cannot decode the fixture/content.
+            content_type = "image/png"
+        payload: Dict[str, Any] = {
+            "board_id": target_board,
+            "title": clean_title,
+            "description": description,
+            "alt_text": plain_line(alt_texts[0] if alt_texts else "")[:500] or clean_title,
+            "media_source": {
+                "source_type": "image_base64",
+                "content_type": content_type,
+                "data": base64.b64encode(image).decode("ascii"),
+            },
+        }
+        if _text(link_url).startswith(("https://", "http://")):
+            payload["link"] = _text(link_url)[:2000]
+        created = self._request("POST", "/pins", json_body=payload)
+        pin_id = _text(created.get("id"))
+        if not pin_id:
+            raise PublisherError("Pinterest did not return a pin id.")
+        return {
+            "provider": "pinterest",
+            "provider_post_id": pin_id,
+            "provider_permalink": f"https://www.pinterest.com/pin/{pin_id}/",
+        }
+
+
+class TumblrOAuth:
+    """Tumblr OAuth 2.0 authorization-code flow with refresh tokens."""
+
+    def __init__(self, app: Dict[str, str]):
+        self.client_id = _text(app.get("client_id"))
+        self.client_secret = _text(app.get("client_secret"))
+        if not self.client_id or not self.client_secret:
+            raise PublisherError("Tumblr app credentials are not configured.")
+
+    def authorize_url(self, redirect_uri: str, state: str) -> str:
+        query = urlencode({
+            "client_id": self.client_id,
+            "response_type": "code",
+            "scope": TUMBLR_SCOPES,
+            "state": state,
+            "redirect_uri": redirect_uri,
+        })
+        return f"{TUMBLR_AUTH_URL}?{query}"
+
+    def _token(self, data: Dict[str, str]) -> Dict[str, Any]:
+        try:
+            response = requests.post(TUMBLR_TOKEN_URL, data=data, timeout=30)
+        except requests.RequestException as exc:
+            raise PublisherError("Tumblr could not be reached.") from exc
+        if not response.ok:
+            detail = ""
+            try:
+                payload = response.json() or {}
+                detail = _text(payload.get("error_description") or payload.get("error") or payload.get("message"))
+            except ValueError:
+                detail = ""
+            suffix = f": {detail[:160]}" if detail else ""
+            raise PublisherError(
+                f"Tumblr rejected the authorization (HTTP {response.status_code}){suffix}."
+            )
+        payload = response.json() or {}
+        token = _text(payload.get("access_token"))
+        if not token:
+            raise PublisherError("Tumblr did not return an access token.")
+        result: Dict[str, Any] = {
+            "access_token": token,
+            "refresh_token": _text(payload.get("refresh_token")),
+            "scope": _text(payload.get("scope")),
+        }
+        try:
+            expires_in = int(payload.get("expires_in") or 0)
+        except (TypeError, ValueError):
+            expires_in = 0
+        if expires_in > 0:
+            result["expires_at"] = int(time.time()) + expires_in
+        return result
+
+    def exchange(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+        return self._token({
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "redirect_uri": redirect_uri,
+        })
+
+    def refresh(self, refresh_token: str) -> Dict[str, Any]:
+        return self._token({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+        })
+
+
+class TumblrPublisher:
+    """Publish Neue Post Format image posts to a Tumblr blog."""
+
+    platform = "tumblr"
+
+    def __init__(
+        self,
+        credentials: Dict[str, Any],
+        *,
+        app: Optional[Dict[str, str]] = None,
+        save_credentials: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
+        self.credentials = dict(credentials or {})
+        self.app = app
+        self.save_credentials = save_credentials
+        self.access_token = _text(self.credentials.get("access_token"))
+        self.refresh_token = _text(self.credentials.get("refresh_token"))
+        self.expires_at = float(self.credentials.get("expires_at") or 0)
+        self.blog_identifier = _text(
+            self.credentials.get("blog_identifier") or self.credentials.get("blog_name")
+        )
+        self.blog_url = _text(self.credentials.get("blog_url"))
+        if not self.access_token and not (self.refresh_token and self.app):
+            raise PublisherError("Tumblr requires an OAuth access token.")
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.access_token}",
+            "User-Agent": "MirrorTalkPublisher/1.0 (https://mirrortalkpodcast.com)",
+            "Accept": "application/json",
+        }
+
+    def _apply_tokens(self, tokens: Dict[str, Any]) -> None:
+        self.access_token = _text(tokens.get("access_token")) or self.access_token
+        refresh = _text(tokens.get("refresh_token"))
+        if refresh:
+            self.refresh_token = refresh
+        if tokens.get("expires_at"):
+            self.expires_at = float(tokens["expires_at"])
+        self.credentials.update({
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "expires_at": self.expires_at,
+        })
+        if tokens.get("scope"):
+            self.credentials["scope"] = _text(tokens.get("scope"))
+        if self.save_credentials:
+            try:
+                self.save_credentials(dict(self.credentials))
+            except Exception:
+                pass
+
+    def _refresh(self) -> None:
+        if not self.app or not self.refresh_token:
+            raise PublisherError("Tumblr authorization expired; reconnect Tumblr in Social Studio.")
+        tokens = TumblrOAuth(self.app).refresh(self.refresh_token)
+        self._apply_tokens(tokens)
+
+    def _ensure_token(self) -> None:
+        if self.access_token and (not self.expires_at or self.expires_at > time.time() + 60):
+            return
+        self._refresh()
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        files: Optional[list[Any]] = None,
+        timeout: int = 60,
+    ) -> Dict[str, Any]:
+        for attempt in range(2):
+            self._ensure_token()
+            try:
+                if method == "GET":
+                    response = requests.get(
+                        url, headers=self._headers(), params=params, timeout=timeout
+                    )
+                elif files is not None:
+                    response = requests.post(
+                        url, headers=self._headers(), files=files, timeout=timeout
+                    )
+                else:
+                    response = requests.post(
+                        url, headers=self._headers(), json=json_body or {}, timeout=timeout
+                    )
+            except requests.RequestException as exc:
+                raise PublisherError("Tumblr could not be reached.") from exc
+            if response.status_code == 401 and attempt == 0 and self.refresh_token and self.app:
+                self._refresh()
+                continue
+            break
+        if not response.ok:
+            detail = ""
+            try:
+                payload = response.json() or {}
+                errors = payload.get("errors") or []
+                detail = _text(
+                    (errors[0].get("detail") if errors and isinstance(errors[0], dict) else "")
+                    or payload.get("error")
+                    or (payload.get("meta") or {}).get("msg")
+                )
+            except (ValueError, AttributeError):
+                detail = ""
+            suffix = f": {detail[:160]}" if detail else ""
+            raise PublisherError(f"Tumblr rejected the request (HTTP {response.status_code}){suffix}.")
+        try:
+            payload = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Tumblr returned an unreadable response.") from exc
+        meta_status = int((payload.get("meta") or {}).get("status") or response.status_code)
+        if meta_status >= 400:
+            raise PublisherError(f"Tumblr rejected the request (HTTP {meta_status}).")
+        return payload.get("response") if isinstance(payload.get("response"), dict) else {}
+
+    def verify(self) -> Dict[str, Any]:
+        data = self._request("GET", f"{TUMBLR_API}/user/info")
+        user = data.get("user") if isinstance(data.get("user"), dict) else {}
+        blogs = [item for item in (user.get("blogs") or []) if isinstance(item, dict)]
+        if not blogs:
+            raise PublisherError("Tumblr returned no blog for this account.")
+        selected = None
+        if self.blog_identifier:
+            needle = self.blog_identifier.casefold()
+            selected = next(
+                (
+                    blog for blog in blogs
+                    if needle in {
+                        _text(blog.get("name")).casefold(),
+                        _text(blog.get("uuid")).casefold(),
+                        _text(blog.get("url")).casefold(),
+                    }
+                ),
+                None,
+            )
+        if selected is None:
+            selected = next((blog for blog in blogs if blog.get("primary")), blogs[0])
+        name = _text(selected.get("name")) or _text(selected.get("uuid"))
+        if not name:
+            raise PublisherError("Tumblr did not return a usable blog identifier.")
+        self.blog_identifier = name
+        self.blog_url = _text(selected.get("url")) or self.blog_url
+        return {
+            "id": _text(user.get("name")) or name,
+            "username": _text(user.get("name")) or name,
+            "blog_identifier": name,
+            "blog_title": _text(selected.get("title")),
+            "blog_url": self.blog_url or f"https://{name}.tumblr.com/",
+            "blogs": [
+                {
+                    "name": _text(blog.get("name")),
+                    "title": _text(blog.get("title")),
+                    "url": _text(blog.get("url")),
+                    "primary": bool(blog.get("primary")),
+                }
+                for blog in blogs
+            ],
+        }
+
+    def publish_images(
+        self,
+        *,
+        text: str,
+        images: list[bytes],
+        alt_texts: Optional[list[str]] = None,
+        title: str = "",
+        link_url: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        body = clean_post_text(text)
+        media = [bytes(item) for item in (images or []) if item][:10]
+        if not media:
+            raise PublisherError("Tumblr posts need at least one image.")
+        if not body:
+            raise PublisherError("A Tumblr caption is required.")
+        blog_identifier = self.blog_identifier
+        if not blog_identifier:
+            profile = self.verify()
+            blog_identifier = _text(profile.get("blog_identifier"))
+        if not blog_identifier:
+            raise PublisherError("Tumblr blog identifier is missing; reconnect Tumblr in Social Studio.")
+        try:
+            from io import BytesIO
+
+            from PIL import Image
+        except Exception as exc:  # pragma: no cover - Pillow is a runtime dependency
+            raise PublisherError("Tumblr image preparation is unavailable.") from exc
+        content: list[Dict[str, Any]] = [{"type": "text", "text": body}]
+        files: list[Any] = []
+        for index, image in enumerate(media):
+            try:
+                opened = Image.open(BytesIO(image))
+                width, height = opened.size
+                mime = "image/jpeg" if str(opened.format or "").upper() in {"JPEG", "JPG"} else "image/png"
+                if len(image) > 20 * 1024 * 1024:
+                    raise PublisherError("A Tumblr image exceeds the 20 MB per-image limit.")
+            except PublisherError:
+                raise
+            except Exception as exc:
+                raise PublisherError("A Tumblr image could not be prepared.") from exc
+            identifier = f"mirror-talk-image-{index + 1}"
+            block: Dict[str, Any] = {
+                "type": "image",
+                "media": [{
+                    "type": mime,
+                    "identifier": identifier,
+                    "width": int(width),
+                    "height": int(height),
+                }],
+            }
+            alt = plain_line(alt_texts[index] if alt_texts and index < len(alt_texts) else "")
+            if alt:
+                block["alt_text"] = alt[:500]
+            content.append(block)
+            extension = "jpg" if mime == "image/jpeg" else "png"
+            files.append((identifier, (f"mirror-talk-{index + 1}.{extension}", image, mime)))
+        payload: Dict[str, Any] = {"content": content, "state": "published"}
+        if _text(title):
+            payload["slug"] = ""
+        multipart: list[Any] = [
+            ("json", (None, json.dumps(payload, ensure_ascii=False), "application/json")),
+            *files,
+        ]
+        data = self._request(
+            "POST",
+            f"{TUMBLR_API}/blog/{quote(blog_identifier, safe='')}/posts",
+            files=multipart,
+            timeout=120,
+        )
+        post_id = _text(data.get("id")) or _text(data.get("id_string"))
+        if not post_id:
+            raise PublisherError("Tumblr did not return a post id.")
+        base = self.blog_url.rstrip("/") or f"https://{blog_identifier}.tumblr.com"
+        return {
+            "provider": "tumblr",
+            "provider_post_id": post_id,
+            "provider_permalink": f"{base}/post/{post_id}",
+        }

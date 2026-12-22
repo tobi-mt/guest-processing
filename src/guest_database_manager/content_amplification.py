@@ -735,7 +735,7 @@ class ContentAmplification:
             raise ValueError("Episode not found.")
         normalized = self._normalize_platform(platform)
         copy = self._artwork_copy(record, experiment=experiment)
-        if normalized == "linkedin":
+        if normalized in {"linkedin", "pinterest"}:
             png = render_card_png(copy, normalized)
             title = plain_line(copy.get("title")) or "Mirror Talk"
             guest = plain_line(copy.get("guest"))
@@ -942,7 +942,7 @@ class ContentAmplification:
         ).strip().lower() == "true"
         raw_platforms = os.environ.get(
             "MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS",
-            "linkedin,x,instagram,facebook,threads,bluesky",
+            "linkedin,x,instagram,facebook,threads,bluesky,pinterest,tumblr",
         )
         platforms = [
             item.strip().lower()
@@ -950,6 +950,7 @@ class ContentAmplification:
             if item.strip().lower() in {
                 "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
                 "youtube", "tiktok", "reddit", "newsletter", "wordpress",
+                "pinterest", "tumblr",
             }
         ]
         try:
@@ -1199,7 +1200,7 @@ class ContentAmplification:
             platform for platform in allowed_platforms
             if platform in {
                 "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
-                "tiktok", "newsletter",
+                "tiktok", "newsletter", "pinterest", "tumblr", "youtube", "wordpress",
             }
         ]
         if not allowed:
@@ -2077,6 +2078,8 @@ class ContentAmplification:
         link_bluesky = _with_cta_arm(short_link("bluesky"), normalized_cta)
         link_x = _with_cta_arm(short_link("x"), normalized_cta)
         link_youtube = _with_cta_arm(short_link("youtube"), normalized_cta)
+        link_pinterest = _with_cta_arm(short_link("pinterest"), normalized_cta)
+        link_tumblr = _with_cta_arm(short_link("tumblr"), normalized_cta)
         link_newsletter = _with_cta_arm(short_link("guest"), normalized_cta)
 
         instagram_cta = (
@@ -2168,6 +2171,28 @@ class ContentAmplification:
             f"{series_line + ' ' if series_line else ''}"
             f"{wordpress_cta}"
         ).strip()
+        pinterest_cta = (
+            f"Save this pin and subscribe for episode alerts. Listen: {link_pinterest}"
+            if subscribe_cta else f"Save this pin and listen to the full conversation: {link_pinterest}"
+        )
+        pinterest = (
+            f"{hook}\n\n"
+            f"{series_line + ' ' if series_line else ''}{guest_line + ' ' if guest_line else ''}"
+            f"{body or summary}\n\n"
+            f"{pinterest_cta}\n\n"
+            f"{hashtags(3)}"
+        ).strip()[:500]
+        tumblr_cta = (
+            f"Listen and subscribe for episode alerts: {link_tumblr}"
+            if subscribe_cta else f"Listen to the full conversation: {link_tumblr}"
+        )
+        tumblr = (
+            f"{hook}\n\n"
+            f"{body or summary}\n\n"
+            f"{series_line + ' ' if series_line else ''}"
+            f"{tumblr_cta}\n\n"
+            f"{hashtags(3)}"
+        ).strip()
         guest_kit = (
             f"Guest co-promotion kit for {guest or guest_raw or 'our guest'}:\n\n"
             f"Short caption: {instagram.split('🎧')[0].strip()}\n\n"
@@ -2186,6 +2211,8 @@ class ContentAmplification:
             "newsletter": newsletter,
             "youtube": youtube,
             "wordpress": wordpress,
+            "pinterest": pinterest,
+            "tumblr": tumblr,
             "guest_co_promotion": guest_kit,
         }
         cleaned: Dict[str, str] = {}
@@ -2194,6 +2221,7 @@ class ContentAmplification:
             limit = {
                 "tiktok": 2200, "youtube": 5000, "threads": 500,
                 "bluesky": 300, "x": 280, "linkedin": 3000,
+                "pinterest": 500, "tumblr": 4000,
             }.get(platform)
             if limit:
                 text = text[:limit].rstrip()
@@ -2288,7 +2316,7 @@ class ContentAmplification:
                 )
                 for platform in (
                     "linkedin", "instagram", "x", "facebook", "threads", "bluesky",
-                    "newsletter", "youtube", "wordpress", "guest",
+                    "newsletter", "youtube", "wordpress", "pinterest", "tumblr", "guest",
                 )
             }
             click_by_platform = click_performance["by_episode"].get(episode_id, {})
@@ -2386,6 +2414,7 @@ class ContentAmplification:
             for platform in (
                 "linkedin", "instagram", "facebook", "threads", "bluesky",
                 "tiktok", "newsletter", "guest", "youtube", "wordpress",
+                "pinterest", "tumblr",
             )
         }
         drafts = self._drafts(

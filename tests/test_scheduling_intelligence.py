@@ -283,7 +283,7 @@ def test_retime_pending_slots_moves_future_posts_and_keeps_past_posts(temp_db):
         actor="test",
     )
     clip_id = studio.library()["clips"][0]["id"]
-    future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(hour=3, minute=0, second=0, microsecond=0)
+    future = (datetime.now(timezone.utc) + timedelta(days=3)).replace(hour=3, minute=0, second=0, microsecond=0)
     past = datetime.now(timezone.utc) - timedelta(hours=1)
     with connect_database(temp_db.db_path) as conn:
         for index, platform in enumerate(("bluesky", "linkedin")):

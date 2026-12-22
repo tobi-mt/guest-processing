@@ -24,7 +24,7 @@ SOCIAL_TOKEN_KEY_ENV = "MIRROR_TALK_SOCIAL_TOKEN_KEY"
 ANALYTICS_TOKEN_KEY_ENV = "MIRROR_TALK_ANALYTICS_TOKEN_ENCRYPTION_KEY"
 BLUESKY_BASE = "https://bsky.social/xrpc"
 SUPPORTED_PLATFORMS = (
-    "bluesky", "wordpress", "youtube", "tumblr", "facebook", "instagram",
+    "bluesky", "wordpress", "youtube", "tumblr", "pinterest", "facebook", "instagram",
     "threads", "linkedin",
 )
 
@@ -131,6 +131,23 @@ class SocialAccountStore:
         if not isinstance(data, dict):
             raise PublisherError("Stored credentials are invalid; reconnect the account.")
         return data
+
+    def update_credentials(self, account_id: int, credentials: Dict[str, Any]) -> None:
+        """Persist refreshed OAuth tokens without changing the account label."""
+        if not isinstance(credentials, dict):
+            raise PublisherError("Stored credentials are invalid; reconnect the account.")
+        ciphertext = self._cipher().encrypt(
+            __import__("json").dumps(credentials, separators=(",", ":")).encode()
+        ).decode()
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE social_accounts
+                   SET credentials_ciphertext=?, status='connected', last_error='',
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (ciphertext, int(account_id)),
+            )
+            conn.commit()
 
     def delete(self, account_id: int) -> None:
         with connect_database(self.db_path) as conn:

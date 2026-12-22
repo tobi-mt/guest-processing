@@ -127,9 +127,13 @@ from guest_database_manager.social_providers import (
     LinkedInOAuth,
     LinkedInPublisher,
     MetaOAuth,
+    PinterestOAuth,
+    PinterestPublisher,
     ProviderAppStore,
     ThreadsOAuth,
     ThreadsPublisher,
+    TumblrOAuth,
+    TumblrPublisher,
     YouTubePublisher,
     signed_state,
     verify_state,
@@ -1175,7 +1179,7 @@ class GuestWebService:
             if account.get("status") == "connected"
             and account.get("platform") in {
                 "bluesky", "facebook", "instagram", "threads", "linkedin",
-                "wordpress", "youtube",
+                "wordpress", "youtube", "pinterest", "tumblr",
             }
         })
         buffer_status = self.buffer_publish_status()
@@ -1395,6 +1399,43 @@ class GuestWebService:
                     result = BlueskyPublisher(creds).publish_images(
                         text=body, images=[slide["png"] for slide in slides], alt_texts=alt_texts
                     )
+                elif platform == "pinterest":
+                    title = plain_line(
+                        record.get("published_title") or record.get("episode_title") or "Mirror Talk"
+                    ) or "Mirror Talk"
+                    account_id = target.get("id")
+
+                    def save_pinterest(updated: Dict[str, Any], account_id=account_id) -> None:
+                        if account_id is not None:
+                            self.social_accounts.update_credentials(int(account_id), updated)
+
+                    result = PinterestPublisher(
+                        creds,
+                        app=self.provider_apps.get("pinterest"),
+                        save_credentials=save_pinterest,
+                    ).publish_images(
+                        text=body,
+                        images=[slide["png"] for slide in slides],
+                        alt_texts=alt_texts,
+                        title=title,
+                        link_url=f"{self._public_base_url()}/l/{int(episode_id)}/pinterest",
+                    )
+                elif platform == "tumblr":
+                    account_id = target.get("id")
+
+                    def save_tumblr(updated: Dict[str, Any], account_id=account_id) -> None:
+                        if account_id is not None:
+                            self.social_accounts.update_credentials(int(account_id), updated)
+
+                    result = TumblrPublisher(
+                        creds,
+                        app=self.provider_apps.get("tumblr"),
+                        save_credentials=save_tumblr,
+                    ).publish_images(
+                        text=body,
+                        images=[slide["png"] for slide in slides],
+                        alt_texts=alt_texts,
+                    )
                 elif platform == "facebook":
                     result = FacebookPublisher(creds).publish_images(
                         images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
@@ -1484,7 +1525,7 @@ class GuestWebService:
         normalized = _normalize_text(platform).lower()
         if normalized not in {
             "linkedin", "x", "instagram", "facebook", "threads", "bluesky",
-            "tiktok", "wordpress", "youtube",
+            "tiktok", "wordpress", "youtube", "pinterest", "tumblr",
         }:
             raise WebInterfaceError("This channel is not enabled for auto-publishing.")
         body = fit_platform_text(normalized, clean_post_text(text))
@@ -1501,7 +1542,7 @@ class GuestWebService:
             reference_key = f"{reference_key}:{safe_variant}"
         if normalized in {
             "bluesky", "facebook", "instagram", "threads", "linkedin",
-            "wordpress", "youtube",
+            "wordpress", "youtube", "pinterest", "tumblr",
         }:
             credentials = self._first_party_account_credentials(normalized)
             if credentials:
@@ -1717,7 +1758,7 @@ class GuestWebService:
                         if account.get("status") == "connected"
                         and account.get("platform") in {
                             "bluesky", "facebook", "instagram", "threads", "linkedin",
-                            "wordpress", "youtube",
+                            "wordpress", "youtube", "pinterest", "tumblr",
                         }
                     }
                     for connected_platform in connected_direct:
@@ -1774,7 +1815,7 @@ class GuestWebService:
                                 self._first_party_account_credentials(platform)
                                 if platform in {
                                     "bluesky", "facebook", "instagram", "threads", "linkedin",
-                                    "wordpress", "youtube",
+                                    "wordpress", "youtube", "pinterest", "tumblr",
                                 }
                                 else None
                             )
@@ -11920,6 +11961,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 supported.append("threads")
             if self.service.provider_apps.configured("linkedin"):
                 supported.append("linkedin")
+            supported.extend(("pinterest", "tumblr"))
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -11961,6 +12003,17 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._redirect(
                     LinkedInOAuth(linkedin_app).authorize_url(redirect_uri, signed_state("linkedin"))
                 )
+                return
+            if platform in {"pinterest", "tumblr"}:
+                app = self.service.provider_apps.get(platform)
+                if not app:
+                    self._redirect(f"/social?connect={platform}&state=not_configured")
+                    return
+                callback = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
+                oauth = (
+                    PinterestOAuth(app) if platform == "pinterest" else TumblrOAuth(app)
+                )
+                self._redirect(oauth.authorize_url(callback, signed_state(platform)))
                 return
             if platform != "youtube":
                 self._redirect(f"/social?connect={platform}&state=not_implemented")
@@ -12173,6 +12226,83 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 target = "/social?connect=youtube&state=error"
             else:
                 target = "/social?connect=youtube&state=connected"
+            if not self._is_authorized_dashboard_request():
+                self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
+            else:
+                self._redirect(target)
+            return
+
+        if request_path in {
+            "/api/social/oauth/pinterest/callback",
+            "/api/social/oauth/tumblr/callback",
+        }:
+            platform = "pinterest" if "pinterest" in request_path else "tumblr"
+            query = self._query_params(self.path)
+            if query.get("error"):
+                self._redirect(f"/social?connect={platform}&state=denied")
+                return
+            error_reason = ""
+            try:
+                if not verify_state(query.get("state", ""), platform):
+                    raise PublisherError("This connection link expired; start again from Social Studio.")
+                app = self.service.provider_apps.get(platform)
+                if not app:
+                    raise PublisherError(f"{platform.title()} app credentials are not configured.")
+                redirect_uri = f"{self._current_service_origin()}/api/social/oauth/{platform}/callback"
+                tokens = (
+                    PinterestOAuth(app).exchange(query.get("code", ""), redirect_uri)
+                    if platform == "pinterest"
+                    else TumblrOAuth(app).exchange(query.get("code", ""), redirect_uri)
+                )
+                credentials = dict(tokens)
+                if platform == "pinterest":
+                    publisher = PinterestPublisher(credentials, app=app)
+                    profile = publisher.verify()
+                    username = _normalize_text(profile.get("username"))[:200]
+                    credentials.update({
+                        "username": username,
+                        "board_id": _normalize_text(profile.get("board_id")),
+                        "board_name": _normalize_text(profile.get("board_name")),
+                    })
+                    self.service.social_accounts.save(
+                        platform="pinterest",
+                        account_label=("Pinterest @" + (username or "Mirror Talk"))[:120],
+                        username=username,
+                        credentials=credentials,
+                        scopes=_normalize_text(credentials.get("scope")),
+                    )
+                else:
+                    publisher = TumblrPublisher(credentials, app=app)
+                    profile = publisher.verify()
+                    blog_identifier = _normalize_text(profile.get("blog_identifier"))[:200]
+                    blog_url = _normalize_text(profile.get("blog_url"))
+                    credentials.update({
+                        "username": _normalize_text(profile.get("username"))[:200],
+                        "blog_identifier": blog_identifier,
+                        "blog_url": blog_url,
+                    })
+                    self.service.social_accounts.save(
+                        platform="tumblr",
+                        account_label=(
+                            _normalize_text(profile.get("blog_title"))
+                            or _normalize_text(profile.get("username"))
+                            or "Mirror Talk Tumblr"
+                        )[:120],
+                        username=blog_identifier,
+                        credentials=credentials,
+                        scopes=_normalize_text(credentials.get("scope")),
+                    )
+                self.service.content_amplification.release_holds(platform)
+            except PublisherError as exc:
+                error_reason = str(exc)
+                logger.warning("%s connection failed: %s", platform.title(), exc)
+                target = "/social?" + urlencode({
+                    "connect": platform,
+                    "state": "error",
+                    "reason": error_reason[:240],
+                })
+            else:
+                target = f"/social?connect={platform}&state=connected"
             if not self._is_authorized_dashboard_request():
                 self._redirect(f"/dashboard-login?{urlencode({'next': target})}")
             else:
