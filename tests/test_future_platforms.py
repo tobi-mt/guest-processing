@@ -248,17 +248,26 @@ def test_flipboard_cookie_publish():
     })
     assert publisher.userid == "4188445866"
     info = FakeResponse(200, {"username": "tobiojekunle"})
+    homepage = FakeResponse(200, text='<html><head><meta name="csrf-token" content="flip-csrf-token"></head></html>')
     with patch("guest_database_manager.social_providers.requests.get", return_value=info):
         identity = publisher.verify()
     assert identity["username"] == "tobiojekunle"
-    share = FakeResponse(200, {"id": "flip-item-1"})
-    with patch("guest_database_manager.social_providers.requests.post", return_value=share) as post:
+    share = FakeResponse(200, {
+        "success": True,
+        "targetResponses": {
+            "flipboard/mag-abc:m:4188445866": {"success": True, "id": "flip-item-1"},
+        },
+    })
+    with patch("guest_database_manager.social_providers.requests.get", return_value=homepage) as get, \
+            patch("guest_database_manager.social_providers.requests.post", return_value=share) as post:
         result = publisher.publish_images(
             text="Soulful Conversations from Mirror Talk.",
             link_url="https://mirrortalkpodcast.com/l/12/flipboard",
         )
     assert result["provider_post_id"] == "flip-item-1"
     assert result["provider_permalink"] == "https://flipboard.com/@tobiojekunle/mirror-talk-3n2mqedcy"
+    get.assert_called_once()
+    assert get.call_args.args[0] == "https://flipboard.com/"
     call = post.call_args
     assert call.args[0] == "https://flipboard.com/api/v2/social/shareWithComment"
     assert call.kwargs["params"]["userid"] == "4188445866"
@@ -268,6 +277,31 @@ def test_flipboard_cookie_publish():
         "text": "Soulful Conversations from Mirror Talk.",
     }
     assert call.kwargs["headers"]["Cookie"] == "sid=flip-cookie; userid=4188445866"
+    assert call.kwargs["headers"]["CSRF-Token"] == "flip-csrf-token"
+
+
+def test_flipboard_rejected_target_is_an_error():
+    publisher = FlipboardPublisher({
+        "session_cookie": "sid=flip-cookie",
+        "magazine_id": "flipboard/mag-abc:m:4188445866",
+        "magazine_url": "https://flipboard.com/@tobiojekunle/mirror-talk-3n2mqedcy",
+        "userid": "4188445866",
+    })
+    homepage = FakeResponse(200, text='<meta content="flip-csrf-token" name="csrf-token">')
+    rejected = FakeResponse(200, {
+        "success": False,
+        "errormessage": "can't share to: flipboard/mag-abc:m:4188445866",
+        "targetResponses": {
+            "flipboard/mag-abc:m:4188445866": {
+                "success": False,
+                "errormessage": "can't share to: flipboard/mag-abc:m:4188445866",
+            },
+        },
+    })
+    with patch("guest_database_manager.social_providers.requests.get", return_value=homepage), \
+            patch("guest_database_manager.social_providers.requests.post", return_value=rejected):
+        with pytest.raises(PublisherError, match="can't share to"):
+            publisher.publish_images(text="Caption", link_url="https://example.com/article")
 
 
 def test_future_platforms_are_allowed_for_autopublish(monkeypatch):

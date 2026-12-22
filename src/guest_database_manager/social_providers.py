@@ -3390,8 +3390,9 @@ class FlipboardPublisher:
         self.userid = uid
         self.magazine_userid = _text(self.credentials.get("magazine_userid")) or uid
         self.magazine_url = _text(self.credentials.get("magazine_url"))
+        self._csrf = ""
 
-    def _headers(self, *, json_body: bool = False) -> Dict[str, str]:
+    def _headers(self, *, json_body: bool = False, csrf: bool = False) -> Dict[str, str]:
         headers = {
             "Cookie": self.cookie_header,
             "Accept": "application/json",
@@ -3401,7 +3402,40 @@ class FlipboardPublisher:
         }
         if json_body:
             headers["Content-Type"] = "application/json"
+        if csrf and self._csrf:
+            headers["CSRF-Token"] = self._csrf
         return headers
+
+    def _csrf_token(self) -> str:
+        try:
+            response = requests.get(
+                "https://flipboard.com/",
+                headers={
+                    "Cookie": self.cookie_header,
+                    "Accept": "text/html,application/xhtml+xml",
+                    "User-Agent": self.user_agent,
+                    "Referer": "https://flipboard.com/",
+                },
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Flipboard could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            raise PublisherError("Flipboard session cookie was rejected; reconnect Flipboard in Social Studio.")
+        if not response.ok:
+            raise PublisherError(f"Flipboard rejected the session check (HTTP {response.status_code}).")
+        match = re.search(
+            r"""<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)["']"""
+            r"""|<meta[^>]+content=["']([^"']+)["'][^>]+name=["']csrf-token["']""",
+            response.text or "",
+            flags=re.IGNORECASE,
+        )
+        token = _text((match.group(1) or match.group(2)) if match else "")
+        if not token:
+            raise PublisherError("Flipboard did not return a CSRF token; reconnect Flipboard in Social Studio.")
+        self._csrf = token
+        self.credentials["csrf_token"] = token
+        return token
 
     def verify(self) -> Dict[str, Any]:
         try:
@@ -3452,6 +3486,7 @@ class FlipboardPublisher:
         if not target_url:
             raise PublisherError("A Flipboard post needs an article URL.")
         body = clean_post_text(text)[:500]
+        self._csrf_token()
         try:
             response = requests.post(
                 "https://flipboard.com/api/v2/social/shareWithComment",
@@ -3460,7 +3495,7 @@ class FlipboardPublisher:
                     "magazineUserid": self.magazine_userid,
                     "service": "flipboard",
                 },
-                headers=self._headers(json_body=True),
+                headers=self._headers(json_body=True, csrf=True),
                 json={"url": target_url, "target": self.magazine_id, "text": body},
                 timeout=60,
             )
@@ -3476,7 +3511,28 @@ class FlipboardPublisher:
             payload = response.json() or {}
         except ValueError:
             payload = {}
-        item_id = _deep_find(payload, ("id", "oid", "itemId", "shortlink")) or target_url
+        target_responses = payload.get("targetResponses")
+        target_entry: Dict[str, Any] = {}
+        if isinstance(target_responses, dict):
+            raw_entry = target_responses.get(self.magazine_id)
+            if isinstance(raw_entry, dict):
+                target_entry = raw_entry
+            else:
+                target_entry = next(
+                    (item for item in target_responses.values() if isinstance(item, dict)),
+                    {},
+                )
+        if target_entry.get("success") is False or payload.get("success") is False:
+            detail = _text(
+                target_entry.get("errormessage")
+                or target_entry.get("message")
+                or payload.get("errormessage")
+                or payload.get("message")
+                or payload.get("error")
+            )
+            suffix = f": {detail}" if detail else ""
+            raise PublisherError(f"Flipboard rejected the flip{suffix}.")
+        item_id = _text(target_entry.get("id")) or _deep_find(payload, ("id", "oid", "itemId", "shortlink")) or target_url
         permalink = self.magazine_url
         if not permalink:
             username = _text(self.credentials.get("username"))
