@@ -386,7 +386,7 @@ class ResendBroadcastsClient:
             "text": text,
         }
         if name:
-            payload["name"] = plain_line(name)[:200]
+            payload["name"] = plain_line(name)[:70]
         return self._request("POST", "/broadcasts", json_body=payload, stage="broadcast")
 
     def send_broadcast(self, broadcast_id: str) -> Dict[str, Any]:

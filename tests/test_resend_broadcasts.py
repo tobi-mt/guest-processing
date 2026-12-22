@@ -130,6 +130,30 @@ def test_resend_broadcasts_ensure_segment_creates_requested_name():
     )
 
 
+def test_resend_broadcasts_create_broadcast_limits_name_length():
+    client = ResendBroadcastsClient(
+        "re-key-broadcast", "news@example.com", segment_id="seg-1",
+        request_interval_seconds=0,
+    )
+    captured = {}
+
+    def fake_request(method, path, *, params=None, json_body=None, stage="", retry_rate_limit=3):
+        captured.update({"method": method, "path": path, "body": json_body})
+        return {"id": "broadcast-1"}
+
+    client._request = fake_request
+    long_name = "Mirror Talk retry · campaign 1 · " + ("x" * 120)
+    result = client.create_broadcast(
+        segment_id="seg-1", subject="Subject", html="<p>Hi</p>", text="Hi",
+        name=long_name,
+    )
+    assert result == {"id": "broadcast-1"}
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/broadcasts"
+    assert len(captured["body"]["name"]) <= 70
+    assert captured["body"]["name"].startswith("Mirror Talk retry")
+
+
 def test_resend_broadcasts_list_recipients_paginates():
     client = ResendBroadcastsClient(
         "re-key-recipients", "news@example.com", request_interval_seconds=0,

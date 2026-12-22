@@ -1666,8 +1666,8 @@ class NewsletterService:
             )
             conn.commit()
         broadcast_name = (
-            f"Mirror Talk Newsletter · {campaign.get('name') or campaign.get('subject') or f'campaign {campaign_id}'}"
-            f" · campaign {campaign_id}"
+            f"Mirror Talk Newsletter · campaign {campaign_id}"
+            f" · {campaign.get('name') or campaign.get('subject') or 'newsletter'}"
         )
         try:
             created = client.create_broadcast(
@@ -1922,8 +1922,8 @@ class NewsletterService:
             raise NewsletterError("Resend Broadcasts did not return a retry segment.")
         html_body, text_body = self._broadcast_templates(campaign, manager)
         broadcast_name = (
-            f"Mirror Talk Newsletter retry · {campaign.get('subject') or f'campaign {campaign_id}'}"
-            f" · campaign {campaign_id}"
+            f"Mirror Talk retry · campaign {campaign_id}"
+            f" · {campaign.get('subject') or 'newsletter'}"
         )
         try:
             created = client.create_broadcast(
