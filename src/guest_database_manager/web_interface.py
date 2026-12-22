@@ -13954,6 +13954,12 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     publisher = FlipboardPublisher(credentials)
                     identity = publisher.verify()
                     credentials["username"] = identity.get("username") or ""
+                elif platform == "reddit":
+                    publisher = RedditPublisher(credentials, app=self.service.provider_apps.get("reddit"))
+                    identity = publisher.verify()
+                    credentials["username"] = identity.get("username") or ""
+                    if identity.get("modhash"):
+                        credentials["uh"] = identity["modhash"]
                 else:
                     raise PublisherError("Connect this platform with its Connect button.")
                 account = self.service.social_accounts.save(

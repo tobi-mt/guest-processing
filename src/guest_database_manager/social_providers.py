@@ -2491,12 +2491,24 @@ class RedditPublisher:
         self.access_token = _text(self.credentials.get("access_token"))
         self.refresh_token = _text(self.credentials.get("refresh_token"))
         self.expires_at = float(self.credentials.get("expires_at") or 0)
-        if not self.access_token and not (self.refresh_token and self.app):
-            raise PublisherError("Reddit requires an OAuth access token.")
+        raw_cookie = _text(
+            self.credentials.get("session_cookie")
+            or self.credentials.get("cookie")
+        )
+        self.cookie_header = raw_cookie if "=" in raw_cookie else ""
+        self.modhash = _text(self.credentials.get("uh"))
+        if not self.access_token and not self.cookie_header and not (self.refresh_token and self.app):
+            raise PublisherError("Reddit requires an OAuth access token or a session cookie.")
 
     def _headers(self) -> Dict[str, str]:
+        if self.access_token:
+            return {
+                "Authorization": f"Bearer {self.access_token}",
+                "Accept": "application/json",
+                "User-Agent": REDDIT_USER_AGENT,
+            }
         return {
-            "Authorization": f"Bearer {self.access_token}",
+            "Cookie": self.cookie_header,
             "Accept": "application/json",
             "User-Agent": REDDIT_USER_AGENT,
         }
@@ -2544,7 +2556,8 @@ class RedditPublisher:
     ) -> Any:
         response: Optional[requests.Response] = None
         for attempt in range(2):
-            self._ensure_token()
+            if self.access_token:
+                self._ensure_token()
             try:
                 response = requests.request(
                     method,
@@ -2564,6 +2577,8 @@ class RedditPublisher:
         assert response is not None
         if response.status_code == 401:
             raise PublisherError("Reddit authorization expired; reconnect Reddit in Social Studio.")
+        if not self.access_token and response.status_code == 403:
+            raise PublisherError("Reddit session cookie was rejected; reconnect Reddit in Social Studio.")
         if not response.ok:
             detail = _response_detail(response, ("message", "error", "reason"))
             suffix = f": {detail}" if detail else ""
@@ -2574,6 +2589,36 @@ class RedditPublisher:
             raise PublisherError("Reddit returned an unreadable response.") from exc
 
     def verify(self) -> Dict[str, Any]:
+        if not self.access_token and self.cookie_header:
+            try:
+                response = requests.get(
+                    "https://old.reddit.com/prefs/apps",
+                    headers=self._headers(),
+                    timeout=30,
+                )
+            except requests.RequestException as exc:
+                raise PublisherError("Reddit could not be reached.") from exc
+            if response.status_code in {401, 403} or not response.ok:
+                raise PublisherError("Reddit session cookie was rejected; reconnect Reddit in Social Studio.")
+            html = response.text or ""
+            import re as _re
+
+            modhash_match = _re.search(r'name="uh"[^>]*value="([^"]+)"', html) or _re.search(r'value="([^"]+)"[^>]*name="uh"', html)
+            user_match = _re.search(r'<span class="user"><a href="[^"]*/user/([^/"]+)/?"', html)
+            username = _text(user_match.group(1)) if user_match else ""
+            modhash = _text(modhash_match.group(1)) if modhash_match else ""
+            if not username or not modhash:
+                raise PublisherError("Reddit session cookie was rejected; reconnect Reddit in Social Studio.")
+            self.modhash = modhash
+            self.credentials["uh"] = modhash
+            self.credentials["username"] = username
+            return {
+                "id": username,
+                "username": username,
+                "modhash": modhash,
+                "link_karma": 0,
+                "comment_karma": 0,
+            }
         data = self._request("GET", "https://oauth.reddit.com/api/v1/me")
         username = _text(data.get("name"))
         if not username:
@@ -2599,10 +2644,13 @@ class RedditPublisher:
         if not body:
             raise PublisherError("A Reddit caption is required.")
         username = _text(self.credentials.get("username"))
-        if not username:
+        cookie_mode = bool(self.cookie_header and not self.access_token)
+        if not username or (cookie_mode and not self.modhash):
             profile = self.verify()
             username = _text(profile.get("username"))
             self.credentials["username"] = username
+            if cookie_mode:
+                self.modhash = _text(profile.get("modhash")) or self.modhash
         subreddit = (
             _text(self.credentials.get("subreddit"))
             or _text(os.environ.get("MIRROR_TALK_REDDIT_SUBREDDIT"))
@@ -2622,9 +2670,13 @@ class RedditPublisher:
             payload.update({"kind": "link", "url": link_url})
         else:
             raise PublisherError("A Reddit post needs text or a link.")
+        if cookie_mode:
+            if not self.modhash:
+                raise PublisherError("Reddit session cookie was rejected; reconnect Reddit in Social Studio.")
+            payload["uh"] = self.modhash
         response = self._request(
             "POST",
-            "https://oauth.reddit.com/api/submit",
+            "https://old.reddit.com/api/submit" if cookie_mode else "https://oauth.reddit.com/api/submit",
             data=payload,
         )
         result = response.get("json") if isinstance(response.get("json"), dict) else {}

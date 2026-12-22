@@ -103,7 +103,10 @@
     reddit: {
       label: 'Reddit',
       mark: 'RD',
-      oauth: 'reddit',
+      fields: [
+        ['session_cookie', 'Reddit session cookie', 'Cookie header from old.reddit.com'],
+        ['subreddit', 'Subreddit or profile (optional)', 'u_Only-Podcast'],
+      ],
     },
     telegram: {
       label: 'Telegram',

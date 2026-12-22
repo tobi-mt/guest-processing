@@ -129,6 +129,31 @@ def test_reddit_oauth_refresh_and_submit():
             publisher.publish_images(text="Episode reflection.")
 
 
+def test_reddit_session_cookie_fallback():
+    html = (
+        '<span class="user"><a href="https://old.reddit.com/user/Only-Podcast/">Only-Podcast</a></span>'
+        '<form><input type="hidden" name="uh" value="modhash-value"></form>'
+    )
+    publisher = RedditPublisher({"session_cookie": "reddit_session=cookie-value", "subreddit": "u_Only-Podcast"})
+    with patch(
+        "guest_database_manager.social_providers.requests.get",
+        return_value=FakeResponse(200, text=html),
+    ):
+        identity = publisher.verify()
+    assert identity["username"] == "Only-Podcast"
+    assert identity["modhash"] == "modhash-value"
+
+    submit = FakeResponse(200, {"json": {"errors": [], "data": {"id": "r1", "url": "https://www.reddit.com/r/u_Only-Podcast/comments/r1/"}}})
+    with patch("guest_database_manager.social_providers.requests.request", return_value=submit) as request:
+        result = publisher.publish_images(text="Episode reflection.", title="Rebuilding Confidence")
+    assert result["provider_post_id"] == "r1"
+    call = request.call_args
+    assert call.args[1] == "https://old.reddit.com/api/submit"
+    assert call.kwargs["data"]["uh"] == "modhash-value"
+    assert call.kwargs["data"]["sr"] == "u_Only-Podcast"
+    assert call.kwargs["headers"]["Cookie"] == "reddit_session=cookie-value"
+
+
 def test_telegram_verify_and_album_publish():
     publisher = TelegramPublisher({"bot_token": "123:abc", "chat_id": "@mirrortalk"})
     me = FakeResponse(200, {"ok": True, "result": {"id": 1, "username": "mirror_talk_bot"}})

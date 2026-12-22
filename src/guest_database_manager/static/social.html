@@ -143,7 +143,7 @@
         </article>
         <article class="setup-step">
           <h3>Reddit</h3>
-          <p>Click <strong>Connect</strong> on the Reddit card. Reddit publishes as the authenticated account (profile by default; set <code>MIRROR_TALK_REDDIT_SUBREDDIT</code> to target a community).</p>
+          <p>Reddit’s app registration is currently capped for new clients, so Mirror Talk uses the authenticated account session. In DevTools on old.reddit.com copy the <strong>Cookie</strong> request header and paste it under <strong>Connect another platform → Reddit</strong>. Posts go to the account profile by default; set a subreddit to override.</p>
         </article>
         <article class="setup-step">
           <h3>Telegram</h3>
@@ -269,6 +269,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
-<script src="/static/social.js?v=20261222.6"></script>
+<script src="/static/social.js?v=20261222.7"></script>
 </body>
 </html>
