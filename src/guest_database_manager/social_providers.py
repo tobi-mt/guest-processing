@@ -21,6 +21,7 @@ from urllib.parse import quote, urlencode
 
 import requests
 from cryptography.fernet import Fernet
+from curl_cffi import requests as curl_requests
 
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.first_party_publisher import (
@@ -2498,6 +2499,7 @@ class RedditPublisher:
         )
         self.cookie_header = raw_cookie if "=" in raw_cookie else ""
         self.modhash = _text(self.credentials.get("uh"))
+        self.user_agent = _text(self.credentials.get("user_agent")) or REDDIT_USER_AGENT
         if not self.access_token and not self.cookie_header and not (self.refresh_token and self.app):
             raise PublisherError("Reddit requires an OAuth access token or a session cookie.")
 
@@ -2511,7 +2513,9 @@ class RedditPublisher:
         return {
             "Cookie": self.cookie_header,
             "Accept": "application/json",
-            "User-Agent": REDDIT_USER_AGENT,
+            "User-Agent": self.user_agent,
+            "Origin": "https://old.reddit.com",
+            "Referer": "https://old.reddit.com/",
         }
 
     def _apply_tokens(self, tokens: Dict[str, Any]) -> None:
@@ -2555,21 +2559,33 @@ class RedditPublisher:
         json_body: Optional[Dict[str, Any]] = None,
         timeout: int = 60,
     ) -> Any:
-        response: Optional[requests.Response] = None
+        response: Optional[Any] = None
         for attempt in range(2):
             if self.access_token:
                 self._ensure_token()
             try:
-                response = requests.request(
-                    method,
-                    url,
-                    headers=self._headers(),
-                    data=data,
-                    params=params,
-                    json=json_body,
-                    timeout=timeout,
-                )
-            except requests.RequestException as exc:
+                if self.access_token:
+                    response = requests.request(
+                        method,
+                        url,
+                        headers=self._headers(),
+                        data=data,
+                        params=params,
+                        json=json_body,
+                        timeout=timeout,
+                    )
+                else:
+                    response = curl_requests.request(
+                        method,
+                        url,
+                        headers=self._headers(),
+                        data=data,
+                        params=params,
+                        json=json_body,
+                        timeout=timeout,
+                        impersonate="chrome",
+                    )
+            except (requests.RequestException, curl_requests.RequestsError) as exc:
                 raise PublisherError("Reddit could not be reached.") from exc
             if response.status_code == 401 and attempt == 0 and self.refresh_token and self.app:
                 self._refresh()
@@ -2592,12 +2608,13 @@ class RedditPublisher:
     def verify(self) -> Dict[str, Any]:
         if not self.access_token and self.cookie_header:
             try:
-                response = requests.get(
+                response = curl_requests.get(
                     "https://old.reddit.com/prefs/apps",
                     headers=self._headers(),
                     timeout=30,
+                    impersonate="chrome",
                 )
-            except requests.RequestException as exc:
+            except curl_requests.RequestsError as exc:
                 raise PublisherError("Reddit could not be reached.") from exc
             if response.status_code in {401, 403} or not response.ok:
                 raise PublisherError("Reddit session cookie was rejected; reconnect Reddit in Social Studio.")

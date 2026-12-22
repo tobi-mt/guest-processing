@@ -134,17 +134,26 @@ def test_reddit_session_cookie_fallback():
         '<span class="user"><a href="https://old.reddit.com/user/Only-Podcast/">Only-Podcast</a></span>'
         '<form><input type="hidden" name="uh" value="modhash-value"></form>'
     )
-    publisher = RedditPublisher({"session_cookie": "reddit_session=cookie-value", "subreddit": "u_Only-Podcast"})
+    publisher = RedditPublisher({
+        "session_cookie": "reddit_session=cookie-value",
+        "subreddit": "u_Only-Podcast",
+        "user_agent": "Browser UA",
+    })
     with patch(
-        "guest_database_manager.social_providers.requests.get",
+        "guest_database_manager.social_providers.curl_requests.get",
         return_value=FakeResponse(200, text=html),
-    ):
+    ) as get:
         identity = publisher.verify()
     assert identity["username"] == "Only-Podcast"
     assert identity["modhash"] == "modhash-value"
+    assert get.call_args.kwargs["impersonate"] == "chrome"
+    assert get.call_args.kwargs["headers"]["User-Agent"] == "Browser UA"
 
     submit = FakeResponse(200, {"json": {"errors": [], "data": {"id": "r1", "url": "https://www.reddit.com/r/u_Only-Podcast/comments/r1/"}}})
-    with patch("guest_database_manager.social_providers.requests.request", return_value=submit) as request:
+    with patch(
+        "guest_database_manager.social_providers.curl_requests.request",
+        return_value=submit,
+    ) as request:
         result = publisher.publish_images(text="Episode reflection.", title="Rebuilding Confidence")
     assert result["provider_post_id"] == "r1"
     call = request.call_args
@@ -152,6 +161,7 @@ def test_reddit_session_cookie_fallback():
     assert call.kwargs["data"]["uh"] == "modhash-value"
     assert call.kwargs["data"]["sr"] == "u_Only-Podcast"
     assert call.kwargs["headers"]["Cookie"] == "reddit_session=cookie-value"
+    assert call.kwargs["impersonate"] == "chrome"
 
 
 def test_telegram_verify_and_album_publish():
