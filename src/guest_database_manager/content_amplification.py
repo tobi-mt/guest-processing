@@ -2738,6 +2738,8 @@ class ContentAmplification:
                         or key.startswith(hook_key)
                         or hook_key.startswith(key)
                         or key in fixed.casefold()
+                        or key.startswith("in this episode")
+                        or _BOILERPLATE_SENTENCE_RE.search(sentence)
                     ):
                         continue
                     fitted = _fit_sentence_to_limit(sentence, available)
