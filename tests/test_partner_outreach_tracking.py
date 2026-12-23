@@ -125,7 +125,11 @@ def test_partner_email_tracking_records_opens_and_clicks_without_personal_data(t
     assert "/api/partner-outreach/track/click" in html
     assert ">Mirror Talk</a>" in html
     assert "Listen to " in html
-    assert "background:#f4efe9" not in html
+    assert 'name="color-scheme" content="light dark"' in html
+    assert "background:" not in html
+    assert "color:#" not in html
+    assert "font-family" not in html
+    assert "max-width:640px" not in html
     assert "Thoughtful conversations, shared with care" not in html
 
     engine = service.partner_intelligence

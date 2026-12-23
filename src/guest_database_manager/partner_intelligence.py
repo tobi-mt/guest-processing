@@ -2564,11 +2564,7 @@ class PartnerIntelligence:
 
         def render_link_anchor(href: str, label: str) -> str:
             tracked = self.tracking_url("click", draft_id, int(outbox_id), target=href)
-            return (
-                f'<a href="{html_escape(tracked, quote=True)}" '
-                'style="color:#1a5fb4;text-decoration:underline;">'
-                f'{html_escape(label)}</a>'
-            )
+            return f'<a href="{html_escape(tracked, quote=True)}">{html_escape(label)}</a>'
 
         def render_line(line: str) -> str:
             stripped = line.strip()
@@ -2605,11 +2601,14 @@ class PartnerIntelligence:
             f'<img src="{html_escape(self.tracking_url("open", draft_id, int(outbox_id)), quote=True)}" '
             'width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;" />'
         )
+        # Deliberately minimal, unstyled message HTML: no forced background, text color, font,
+        # card, or footer, so the email client's own compose typography and light/dark theme apply
+        # just as they would to a normally typed message.
         return (
-            '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
-            '<body style="margin:0;padding:0;background:#ffffff;">'
-            '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.6;'
-            'color:#222222;max-width:640px;">'
+            '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="color-scheme" content="light dark">'
+            '<meta name="supported-color-schemes" content="light dark">'
+            '</head><body style="margin:0;padding:0;"><div>'
             + "".join(rendered_paragraphs)
             + pixel
             + "</div></body></html>"
