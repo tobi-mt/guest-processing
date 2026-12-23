@@ -151,7 +151,10 @@
         visible += 1;
         filteredIds.add(String(item.id));
       }
-      if (revealStage && show && filters.stage !== 'all') card.querySelector('.partner-workflow').open = true;
+      if (revealStage && show && filters.stage !== 'all') {
+        const workflow = card.querySelector('.partner-workflow');
+        if (workflow) workflow.open = true;
+      }
     });
     cards.forEach((card) => {
       if (!filteredIds.has(String(card.dataset.prospectId))) card.hidden = true;
