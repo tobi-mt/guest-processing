@@ -787,11 +787,17 @@ def test_noisy_automated_signals_do_not_inflate_fit_or_flagship(intelligence: Pa
     for source_url, provider, fact in (
         ("https://crossref.org/item/1", "crossref", "Crossref indexes “Emotional Intelligence and Academic Resilience Among Students” from Editorial Propulsion."),
         ("https://openalex.org/W1", "openalex", "OpenAlex identifies Institute of Propulsion as a facility with 508 indexed works."),
-        ("https://propulsion.example/contact", "first_party", "document.documentElement.classList.add('wf-loading') @keyframes fonts-loading { 0%, 99% { color: transparent; } }"),
     ):
         intelligence.add_evidence(
             prospect["id"],
             {"source_url": source_url, "source_title": "Signal", "fact_text": fact, "provider": provider},
+            actor="tester",
+        )
+    with pytest.raises(PartnerIntelligenceError, match="clean, human-readable"):
+        intelligence.add_evidence(
+            prospect["id"],
+            {"source_url": "https://propulsion.example/contact", "source_title": "Signal", "provider": "first_party",
+             "fact_text": "document.documentElement.classList.add('wf-loading') @keyframes fonts-loading { 0%, 99% { color: transparent; } }"},
             actor="tester",
         )
     loaded = intelligence.get_prospect(prospect["id"])

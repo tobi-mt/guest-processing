@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import unescape as html_unescape
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
@@ -21,6 +21,13 @@ from guest_database_manager.guest_research import research_guest_from_google_sea
 from guest_database_manager.apollo_client import ApolloClientError
 from guest_database_manager.apollo_import import parse_apollo_contacts_csv
 from guest_database_manager.partner_pitch_templates import get_pitch_template
+from guest_database_manager.partner_discovery import (
+    PartnerDiscoveryError,
+    classify_discovery_item,
+    default_discovery_queries,
+    discovery_feed_url,
+    fetch_discovery_feed,
+)
 from guest_database_manager.partner_sources import (
     PartnerSourceError,
     PublicSourceClient,
@@ -85,8 +92,16 @@ FLAGSHIP_CORE_TERMS = (
     "former president", "prime minister", "netflix", "hbo", "bbc", "cnn", "forbes",
     "fortune", "harvard", "oxford", "cambridge",
 )
-PRIMARY_REACH_PROVIDERS = {"", "manual", "public_web", "first_party", "first_party_jsonld", "media_feeds"}
-FIT_EVIDENCE_PROVIDERS = {"", "manual", "public_web", "first_party", "first_party_jsonld", "media_feeds"}
+PRIMARY_REACH_PROVIDERS = {"", "manual", "public_web", "first_party", "first_party_jsonld", "media_feeds", "discovery_feed"}
+FIT_EVIDENCE_PROVIDERS = {"", "manual", "public_web", "first_party", "first_party_jsonld", "media_feeds", "discovery_feed"}
+AUTOMATED_EVIDENCE_PROVIDERS = {
+    "public_web", "first_party", "first_party_jsonld", "media_feeds", "discovery_feed",
+    "crossref", "openalex", "orcid", "wikidata", "gdelt",
+}
+AUTOMATED_FUZZY_PROVIDERS = {"crossref", "openalex", "orcid", "wikidata", "gdelt", "public_web"}
+AUTOMATED_EVIDENCE_MAX_AGE_DAYS = 180
+AUTOMATED_PUBLICATION_MAX_AGE_DAYS = 730
+TIMELY_PUBLICATION_MAX_AGE_DAYS = 365
 PARTNER_RECIPIENT_ROLES: dict[str, tuple[str, ...]] = {
     "author_publisher": ("Partnerships Director", "Marketing Director", "Publicity Manager", "Brand Partnerships Lead"),
     "public_figure": ("Talent Manager", "Publicist", "Literary Agent", "Brand Partnerships Manager", "Speaker Bureau Lead"),
@@ -265,13 +280,69 @@ def _is_clean_evidence_fact(value: Any) -> bool:
     return letters >= 12 and (letters / max(1, len(fact))) >= 0.45
 
 
-def _fit_evidence(evidence: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Keep only primary, human-readable evidence for fit scoring and readiness."""
+def _evidence_is_verified(item: Dict[str, Any]) -> bool:
+    status = _text(item.get("verification_status")).lower()
+    return status in {"", "verified"}
+
+
+def _evidence_is_stale(item: Dict[str, Any], *, now: Optional[datetime] = None) -> bool:
+    """Automated evidence must be fresh; manual operator evidence never expires silently."""
+    provider = _text(item.get("provider")).lower() or "manual"
+    if provider not in AUTOMATED_EVIDENCE_PROVIDERS:
+        return False
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    expires_at = _parse_date(item.get("expires_at"))
+    if expires_at and expires_at.astimezone(timezone.utc) < current.astimezone(timezone.utc):
+        return True
+    published = _parse_date(item.get("published_at"))
+    if published:
+        max_pub_days = (
+            TIMELY_PUBLICATION_MAX_AGE_DAYS
+            if provider in {"media_feeds", "discovery_feed", "gdelt"}
+            else AUTOMATED_PUBLICATION_MAX_AGE_DAYS
+        )
+        if (current.astimezone(timezone.utc) - published.astimezone(timezone.utc)).days > max_pub_days:
+            return True
+    collected = _parse_date(item.get("collected_at"))
+    if collected and (current.astimezone(timezone.utc) - collected.astimezone(timezone.utc)).days > AUTOMATED_EVIDENCE_MAX_AGE_DAYS:
+        return True
+    return False
+
+
+def _evidence_quality(item: Dict[str, Any]) -> Dict[str, Any]:
+    issues: List[str] = []
+    provider = _text(item.get("provider")).lower() or "manual"
+    url = _text(item.get("source_url"))
+    if not url.startswith(("http://", "https://")):
+        issues.append("invalid_source_url")
+    if not _is_clean_evidence_fact(item.get("fact_text")):
+        issues.append("script_or_thin_text")
+    if not _evidence_is_verified(item):
+        issues.append("needs_human_verification")
+    if _evidence_is_stale(item):
+        issues.append("stale")
+    if provider not in FIT_EVIDENCE_PROVIDERS:
+        issues.append("signal_only_provider")
+    fit_ready = not issues
+    return {
+        "fit_ready": fit_ready,
+        "status": "verified" if fit_ready else "review_required",
+        "issues": issues,
+        "fresh": not _evidence_is_stale(item),
+    }
+
+
+def _fit_evidence(evidence: List[Dict[str, Any]], *, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """Keep only verified, fresh, primary, human-readable evidence for fit and readiness."""
     return [
         item for item in (evidence or [])
         if isinstance(item, dict)
         and _text(item.get("provider")).lower() in FIT_EVIDENCE_PROVIDERS
+        and _evidence_is_verified(item)
         and _is_clean_evidence_fact(item.get("fact_text"))
+        and not _evidence_is_stale(item, now=now)
     ]
 
 
@@ -606,12 +677,24 @@ class PartnerIntelligence:
                 """SELECT provider, status, result_count, error_code, completed_at
                    FROM partner_enrichment_runs WHERE prospect_id = ? ORDER BY id DESC""", (prospect_id,)
             ).fetchall()]
+            prospect["quality_reviews"] = [dict(item) for item in conn.execute(
+                "SELECT * FROM partner_quality_reviews WHERE prospect_id = ? ORDER BY id DESC", (prospect_id,)
+            ).fetchall()]
+            for evidence_item in prospect["evidence"]:
+                evidence_item["quality"] = _evidence_quality(evidence_item)
             fit_evidence = _fit_evidence(prospect["evidence"])
             domains = {
                 urlparse(item["source_url"]).netloc.casefold()
                 for item in fit_evidence
             }
             domains.discard("")
+            prospect["evidence_health"] = {
+                "total": len(prospect["evidence"]),
+                "fit_ready": len(fit_evidence),
+                "review_required": sum(1 for item in prospect["evidence"] if not item["quality"]["fit_ready"]),
+                "stale": sum(1 for item in prospect["evidence"] if not item["quality"]["fresh"]),
+                "verified_fit_domains": len(domains),
+            }
             for candidate in prospect["contact_candidates"]:
                 candidate["recipient_kind"] = (
                     "named_person"
@@ -909,7 +992,15 @@ class PartnerIntelligence:
             try:
                 result = operation()
                 orcid_ids.extend(result.discovered_orcid_ids)
+                website_host = (urlparse(website).hostname or "").casefold().removeprefix("www.")
                 for item in result.evidence:
+                    provider_name = _text(item.provider).lower()
+                    item_host = (urlparse(_text(item.source_url)).hostname or "").casefold().removeprefix("www.")
+                    if provider_name in {"first_party", "first_party_jsonld", "media_feeds"} and website_host:
+                        if not (item_host == website_host or item_host.endswith(f".{website_host}") or website_host.endswith(f".{item_host}")):
+                            continue
+                    if provider_name in AUTOMATED_EVIDENCE_PROVIDERS and not _is_clean_evidence_fact(item.fact_text):
+                        continue
                     try:
                         self.add_evidence(prospect_id, {
                             "source_url": item.source_url, "source_title": item.source_title,
@@ -1410,12 +1501,13 @@ class PartnerIntelligence:
                    WHERE review_reason IS NOT NULL AND TRIM(review_reason) != ''
                    ORDER BY created_at DESC LIMIT 20"""
             ).fetchall()]
+        fit_evidence = _fit_evidence(prospect["evidence"])
         context = {
             "organisation": prospect["organisation_name"], "partner_type": prospect["partner_type"],
             "website": prospect.get("website"), "recipient": prospect.get("contact_name"),
             "evidence": [{"id": item["id"], "fact": item["fact_text"], "source": item["source_url"],
                           "provider": item.get("provider"), "confidence": item.get("confidence"),
-                          "evidence_type": item.get("evidence_type")} for item in prospect["evidence"]],
+                          "evidence_type": item.get("evidence_type")} for item in fit_evidence],
             "recipient_research": [{"fact": item["fact_text"], "source": item["source_url"]} for item in prospect["contact_research"]],
             "recent_mirror_talk_episodes": (episode_context or [])[:8],
             "reach_proof": self.reach_proof(),
@@ -1493,9 +1585,26 @@ class PartnerIntelligence:
         if any(term in fact.casefold() for term in BLOCKED_TERMS):
             raise PartnerIntelligenceError("Blocked-category content cannot be added as pitch evidence.")
         digest = hashlib.sha256(f"{url}|{fact}".encode()).hexdigest()
+        provider = _text(payload.get("provider")) or "manual"
+        if provider.lower() in AUTOMATED_EVIDENCE_PROVIDERS and not _is_clean_evidence_fact(fact):
+            raise PartnerIntelligenceError("Automated evidence must be clean, human-readable, and attributable.")
+        now = datetime.now(timezone.utc)
+        verification_status = _text(payload.get("verification_status")).lower()
+        if verification_status not in {"", "verified", "review_required"}:
+            raise PartnerIntelligenceError("Unsupported evidence verification status.")
+        if not verification_status:
+            verification_status = "review_required" if provider.lower() in AUTOMATED_FUZZY_PROVIDERS else "verified"
+        verification_note = _text(payload.get("verification_note"))
+        if verification_status == "review_required" and not verification_note:
+            verification_note = "Automated signal requires human verification before it can support fit or outreach."
+        verified_at = _text(payload.get("verified_at"))
+        if verification_status == "verified" and not verified_at:
+            verified_at = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        expires_at = _text(payload.get("expires_at"))
+        if not expires_at and provider.lower() in AUTOMATED_EVIDENCE_PROVIDERS and verification_status == "verified":
+            expires_at = (now + timedelta(days=AUTOMATED_EVIDENCE_MAX_AGE_DAYS)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
-            provider = _text(payload.get("provider")) or "manual"
             evidence_type = _text(payload.get("evidence_type")) or "organisation_fact"
             confidence = _text(payload.get("confidence")).lower() or "medium"
             if confidence not in {"low", "medium", "high"}:
@@ -1503,10 +1612,12 @@ class PartnerIntelligence:
             cursor = conn.execute(
                 """INSERT OR IGNORE INTO partner_evidence
                    (prospect_id, source_url, source_title, published_at, fact_text, source_hash,
-                    provider, evidence_type, confidence)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    provider, evidence_type, confidence, verification_status, verification_note,
+                    verified_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (prospect_id, url, title or url, _text(payload.get("published_at")), fact, digest,
-                 provider, evidence_type, confidence),
+                 provider, evidence_type, confidence, verification_status, verification_note,
+                 verified_at or None, expires_at or None),
             )
             if not cursor.rowcount:
                 raise PartnerIntelligenceError("This evidence has already been recorded.")
@@ -1515,7 +1626,7 @@ class PartnerIntelligence:
                          (prospect_id,))
             self.database._append_audit_event_conn(conn, entity_type="partner_prospect", entity_id=prospect_id,
                 event_type="evidence_added", actor=actor, source="partner_intelligence", before=None,
-                after={"source_url": url, "score": score})
+                after={"source_url": url, "score": score, "verification_status": verification_status})
             conn.commit()
         return self.get_prospect(prospect_id) or {}
 
@@ -1598,10 +1709,10 @@ class PartnerIntelligence:
         prospect = self.get_prospect(prospect_id)
         if not prospect:
             raise PartnerIntelligenceError("Prospect not found.")
-        evidence = prospect["evidence"]
-        evidence_domains = {urlparse(item["source_url"]).netloc.casefold() for item in evidence}
+        fit_evidence = _fit_evidence(prospect["evidence"])
+        evidence_domains = {urlparse(item["source_url"]).netloc.casefold() for item in fit_evidence}
         if len(evidence_domains) < 2:
-            raise PartnerIntelligenceError("At least two independent public sources are required before drafting a pitch.")
+            raise PartnerIntelligenceError("At least two independent public sources with fresh verification are required before drafting a pitch.")
         if prospect["fit_score"] < 50:
             raise PartnerIntelligenceError("This prospect needs a stronger, source-backed fit before drafting.")
         contact_name = _text(prospect.get("contact_name"))
@@ -1644,7 +1755,7 @@ class PartnerIntelligence:
         tone = _text(preferences.get("tone")).lower() or "warm"
         if tone not in {"warm", "conversational", "concise", "bold"}:
             raise PartnerIntelligenceError("Choose a supported pitch tone.")
-        factual_hook = _text(evidence[0]["fact_text"]).rstrip(".")
+        factual_hook = _text(fit_evidence[0]["fact_text"]).rstrip(".")
         recipient_hook = _text(contact_research[0]["fact_text"]).rstrip(".") if contact_research else ""
         themes = "faith, resilience, purpose, relationships, healing, and personal growth"
         reach = self.reach_proof()
@@ -1736,13 +1847,13 @@ class PartnerIntelligence:
                      angle_rationale, template_id, tone, objective)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (prospect_id, version + offset, variant_subject, variant_body,
-                     json.dumps([item["id"] for item in evidence]), actor, angle_title, angle_rationale,
+                     json.dumps([item["id"] for item in fit_evidence]), actor, angle_title, angle_rationale,
                      template["id"], tone, template["objective"]))
                 draft_ids.append(int(cursor.lastrowid))
             conn.execute("UPDATE partner_prospects SET status = 'draft', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?", (prospect_id,))
             self.database._append_audit_event_conn(conn, entity_type="partner_pitch", entity_id=draft_ids[0],
                 event_type="pitch_drafted", actor=actor, source="partner_intelligence", before=None,
-                after={"prospect_id": prospect_id, "draft_ids": draft_ids, "evidence_ids": [item["id"] for item in evidence], "contact_research_ids": [item["id"] for item in contact_research]})
+                after={"prospect_id": prospect_id, "draft_ids": draft_ids, "evidence_ids": [item["id"] for item in fit_evidence], "contact_research_ids": [item["id"] for item in contact_research]})
             conn.commit()
         return self.get_prospect(prospect_id) or {}
 
@@ -1881,3 +1992,393 @@ class PartnerIntelligence:
                 event_type=f"outcome_{outcome}", actor=actor, source="partner_intelligence", after={"outcome_id": int(cursor.lastrowid)})
             conn.commit()
         return self.get_prospect(prospect_id) or {}
+
+    def record_quality_review(self, draft_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
+        """Capture human review quality scores (1-5) for a pitch draft."""
+        draft_id = int(draft_id or 0)
+        if draft_id <= 0:
+            raise PartnerIntelligenceError("Pitch draft not found.")
+        scores: Dict[str, int] = {}
+        for field in ("evidence_accuracy", "personalization", "clarity", "compliance"):
+            raw = payload.get(field)
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                raise PartnerIntelligenceError("Quality review scores must be whole numbers from 1 to 5.")
+            if not 1 <= value <= 5:
+                raise PartnerIntelligenceError("Quality review scores must be whole numbers from 1 to 5.")
+            scores[field] = value
+        overall_raw = payload.get("overall")
+        if overall_raw in (None, ""):
+            scores["overall"] = int(round(sum(scores.values()) / 4))
+        else:
+            try:
+                overall = int(overall_raw)
+            except (TypeError, ValueError):
+                raise PartnerIntelligenceError("Overall quality score must be a whole number from 1 to 5.")
+            if not 1 <= overall <= 5:
+                raise PartnerIntelligenceError("Overall quality score must be a whole number from 1 to 5.")
+            scores["overall"] = overall
+        notes = _text(payload.get("notes"))
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            draft = conn.execute("SELECT * FROM partner_pitch_drafts WHERE id = ?", (draft_id,)).fetchone()
+            if not draft:
+                raise PartnerIntelligenceError("Pitch draft not found.")
+            prospect_id = int(draft["prospect_id"])
+            cursor = conn.execute(
+                """INSERT INTO partner_quality_reviews
+                   (prospect_id, pitch_draft_id, reviewer, evidence_accuracy, personalization, clarity,
+                    compliance, overall, notes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    prospect_id, draft_id, actor, scores["evidence_accuracy"], scores["personalization"],
+                    scores["clarity"], scores["compliance"], scores["overall"], notes,
+                ),
+            )
+            self.database._append_audit_event_conn(
+                conn, entity_type="partner_pitch", entity_id=draft_id,
+                event_type="quality_reviewed", actor=actor, source="partner_intelligence",
+                before=None, after={"review_id": int(cursor.lastrowid), **scores, "notes": notes[:300]},
+            )
+            conn.commit()
+        return self.get_prospect(prospect_id) or {}
+
+    def quality_summary(self) -> Dict[str, Any]:
+        """Aggregate human review quality by pitch template and angle."""
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(row) for row in conn.execute(
+                """SELECT COALESCE(d.template_id, 'unknown') AS template_id,
+                          COALESCE(d.angle_title, 'General') AS angle_title,
+                          COUNT(*) AS review_count,
+                          ROUND(AVG(r.evidence_accuracy), 2) AS evidence_accuracy,
+                          ROUND(AVG(r.personalization), 2) AS personalization,
+                          ROUND(AVG(r.clarity), 2) AS clarity,
+                          ROUND(AVG(r.compliance), 2) AS compliance,
+                          ROUND(AVG(r.overall), 2) AS overall,
+                          MAX(r.created_at) AS latest_review_at
+                   FROM partner_quality_reviews r
+                   LEFT JOIN partner_pitch_drafts d ON d.id = r.pitch_draft_id
+                   GROUP BY d.template_id, d.angle_title
+                   ORDER BY review_count DESC, overall DESC"""
+            ).fetchall()]
+            total = int(conn.execute("SELECT COUNT(*) FROM partner_quality_reviews").fetchone()[0])
+        return {"total_reviews": total, "by_template_angle": rows}
+
+    def outcome_summary(self) -> Dict[str, Any]:
+        """Return aggregate outreach outcomes without exposing prospect details."""
+        with self.database._connect() as conn:
+            counts = {
+                _text(row[0]): int(row[1])
+                for row in conn.execute(
+                    "SELECT outcome, COUNT(*) FROM partner_outreach_outcomes GROUP BY outcome ORDER BY outcome"
+                ).fetchall()
+            }
+        return {"counts": counts, "total": sum(counts.values())}
+
+    def refresh_discovery_queries(self, *, actor: str = "partner-discovery") -> Dict[str, Any]:
+        """Ensure fresh current-year and lookalike discovery queries exist; never duplicates."""
+        candidates = list(default_discovery_queries())
+        try:
+            brief = self.lookalike_brief()
+            segments = list(brief.get("segments") or []) + list(brief.get("stretch_segments") or [])
+            for segment in segments:
+                partner_type = _text(segment.get("partner_type")).lower()
+                if partner_type not in STRETCH_PARTNER_TYPES:
+                    continue
+                for query in segment.get("search_queries") or []:
+                    candidates.append({
+                        "query_text": _text(query),
+                        "partner_type": partner_type,
+                        "source": "lookalike_query",
+                    })
+        except Exception:
+            pass
+        inserted = 0
+        seen: set[str] = set()
+        with self.database._connect() as conn:
+            for item in candidates:
+                query_text = _text(item.get("query_text"))
+                key = query_text.casefold()
+                if not query_text or key in seen:
+                    continue
+                seen.add(key)
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO partner_discovery_queries
+                       (query_text, partner_type, source, active)
+                       VALUES (?, ?, ?, 1)""",
+                    (query_text, item.get("partner_type") or "public_figure", item.get("source") or "news_rss"),
+                )
+                inserted += int(bool(cursor.rowcount))
+            active = int(conn.execute(
+                "SELECT COUNT(*) FROM partner_discovery_queries WHERE active = 1"
+            ).fetchone()[0])
+            conn.commit()
+        if inserted:
+            self.database.append_audit_event(
+                entity_type="partner_discovery", entity_id=0, event_type="queries_refreshed",
+                actor=actor, source="partner_intelligence",
+                after={"inserted": inserted, "active_queries": active},
+            )
+        return {"inserted": inserted, "active_queries": active}
+
+    def discovery_status(self) -> Dict[str, Any]:
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            queries = [dict(row) for row in conn.execute(
+                """SELECT id, query_text, partner_type, source, active, last_run_at, last_result_count
+                   FROM partner_discovery_queries ORDER BY active DESC, COALESCE(last_run_at, '') ASC, id ASC LIMIT 50"""
+            ).fetchall()]
+            runs = [dict(row) for row in conn.execute(
+                """SELECT id, provider, query_text, status, fetched_count, imported_count, skipped_count,
+                          error_code, started_at, completed_at
+                   FROM partner_discovery_runs ORDER BY id DESC LIMIT 15"""
+            ).fetchall()]
+            item_counts = {
+                _text(row[0]): int(row[1])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) FROM partner_discovery_items GROUP BY status"
+                ).fetchall()
+            }
+        return {"queries": queries, "recent_runs": runs, "item_counts": item_counts}
+
+    def run_discovery_cycle(
+        self,
+        *,
+        actor: str,
+        max_queries: int = 2,
+        max_imports: int = 5,
+        max_age_days: int = 90,
+        query_text: str = "",
+        fetcher: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
+        refresh_queries: bool = True,
+    ) -> Dict[str, Any]:
+        """Bounded, review-first high-profile discovery from approved public feeds."""
+        summary: Dict[str, Any] = {
+            "queries_run": 0,
+            "fetched": 0,
+            "imported": 0,
+            "skipped": 0,
+            "skipped_reasons": {},
+            "errors": [],
+            "imports": [],
+        }
+        refresh = self.refresh_discovery_queries(actor=actor) if refresh_queries else {"inserted": 0, "active_queries": 0}
+        summary["queries_added"] = int(refresh.get("inserted") or 0)
+        max_queries = max(1, min(10, int(max_queries or 2)))
+        max_imports = max(1, min(20, int(max_imports or 5)))
+        max_age_days = max(7, min(365, int(max_age_days or 90)))
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            if _text(query_text):
+                rows = [dict(row) for row in conn.execute(
+                    "SELECT * FROM partner_discovery_queries WHERE query_text = ? LIMIT 1", (_text(query_text),)
+                ).fetchall()]
+                if not rows:
+                    rows = [{"id": None, "query_text": _text(query_text), "partner_type": "public_figure"}]
+            else:
+                rows = [dict(row) for row in conn.execute(
+                    """SELECT * FROM partner_discovery_queries
+                       WHERE active = 1 ORDER BY COALESCE(last_run_at, '') ASC, id ASC LIMIT ?""",
+                    (max_queries,),
+                ).fetchall()]
+        fetch = fetcher or fetch_discovery_feed
+        existing_prospects = self.list_prospects()
+        existing_token_sets = [
+            (
+                _text(item.get("organisation_name")),
+                {
+                    token for token in re.sub(r"[^a-z0-9 ]+", " ", _text(item.get("organisation_name")).casefold()).split()
+                    if len(token) >= 2 and token not in {
+                        "the", "and", "for", "with", "group", "inc", "llc", "ltd", "publishing",
+                        "press", "media", "magazine", "company", "podcast", "productions", "limited",
+                    }
+                },
+            )
+            for item in existing_prospects
+        ]
+
+        for query_row in rows:
+            query_value = _text(query_row.get("query_text"))
+            partner_type_hint = _text(query_row.get("partner_type")) or "public_figure"
+            started = datetime.now(timezone.utc)
+            fetched_items: List[Dict[str, Any]] = []
+            error_code = ""
+            try:
+                fetched_items = fetch(discovery_feed_url(query_value))
+                if not isinstance(fetched_items, list):
+                    raise PartnerDiscoveryError("Feed fetch returned an invalid payload.")
+            except Exception:
+                error_code = "fetch_failed"
+                self._record_discovery_run(
+                    query_value=query_value, status="failed", fetched_count=0, imported_count=0,
+                    skipped_count=0, error_code=error_code, started=started,
+                )
+                summary["errors"].append({"query": query_value[:120], "error": error_code})
+                if query_row.get("id"):
+                    with self.database._connect() as conn:
+                        conn.execute(
+                            "UPDATE partner_discovery_queries SET last_run_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            (int(query_row["id"]),),
+                        )
+                        conn.commit()
+                continue
+            summary["queries_run"] += 1
+            fetched_count = len(fetched_items)
+            summary["fetched"] += fetched_count
+            imported_here = 0
+            skipped_here = 0
+            for item in fetched_items[:60]:
+                if summary["imported"] >= max_imports:
+                    skipped_here += 1
+                    summary["skipped_reasons"]["max_imports"] = summary["skipped_reasons"].get("max_imports", 0) + 1
+                    continue
+                candidate, reason = classify_discovery_item(
+                    item, partner_type_hint=partner_type_hint, max_age_days=max_age_days
+                )
+                if not candidate:
+                    skipped_here += 1
+                    summary["skipped_reasons"][reason] = summary["skipped_reasons"].get(reason, 0) + 1
+                    continue
+                fingerprint = hashlib.sha256(candidate["fingerprint_source"].encode("utf-8")).hexdigest()
+                with self.database._connect() as conn:
+                    already_seen = conn.execute(
+                        "SELECT 1 FROM partner_discovery_items WHERE fingerprint = ?", (fingerprint,)
+                    ).fetchone()
+                if already_seen:
+                    skipped_here += 1
+                    summary["skipped_reasons"]["duplicate"] = summary["skipped_reasons"].get("duplicate", 0) + 1
+                    continue
+                candidate_tokens = {
+                    token for token in re.sub(r"[^a-z0-9 ]+", " ", candidate["candidate_name"].casefold()).split()
+                    if len(token) >= 2
+                }
+                duplicate_name = bool(candidate_tokens) and any(
+                    candidate_tokens <= tokens for _, tokens in existing_token_sets
+                )
+                if duplicate_name:
+                    with self.database._connect() as conn:
+                        conn.execute(
+                            """INSERT OR IGNORE INTO partner_discovery_items
+                               (fingerprint, source_url, source_title, publisher, published_at,
+                                candidate_name, partner_type, prospect_id, status)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'duplicate_existing')""",
+                            (
+                                fingerprint, candidate["source_url"], candidate["source_title"],
+                                candidate["publisher"], candidate["published_at"], candidate["candidate_name"],
+                                candidate["partner_type"],
+                            ),
+                        )
+                        conn.commit()
+                    skipped_here += 1
+                    summary["skipped_reasons"]["duplicate_existing"] = summary["skipped_reasons"].get("duplicate_existing", 0) + 1
+                    continue
+                prospect_id = None
+                try:
+                    prospect = self.create_prospect(
+                        {
+                            "organisation_name": candidate["candidate_name"],
+                            "partner_type": candidate["partner_type"],
+                            "research_summary": (
+                                f"Auto-discovered public signal from {candidate['publisher'] or 'an approved public feed'}: "
+                                f"{candidate['source_title']}. A second independent source, source verification, and "
+                                "named-recipient research are required before recommendation."
+                            ),
+                        },
+                        actor=actor,
+                    )
+                    prospect_id = int(prospect["id"])
+                    self.add_evidence(
+                        prospect_id,
+                        {
+                            "source_url": candidate["source_url"],
+                            "source_title": candidate["source_title"],
+                            "published_at": candidate["published_at"],
+                            "fact_text": candidate["fact_text"],
+                            "provider": "discovery_feed",
+                            "evidence_type": "discovery_signal",
+                            "confidence": "medium",
+                            "verification_status": "verified",
+                            "verification_note": "Auto-discovered from an approved public feed; verify before outreach.",
+                        },
+                        actor=actor,
+                    )
+                    with self.database._connect() as conn:
+                        conn.execute(
+                            """INSERT OR IGNORE INTO partner_discovery_items
+                               (fingerprint, source_url, source_title, publisher, published_at,
+                                candidate_name, partner_type, prospect_id, status)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'imported')""",
+                            (
+                                fingerprint, candidate["source_url"], candidate["source_title"],
+                                candidate["publisher"], candidate["published_at"], candidate["candidate_name"],
+                                candidate["partner_type"], prospect_id,
+                            ),
+                        )
+                        conn.commit()
+                    existing_token_sets.append((candidate["candidate_name"], candidate_tokens))
+                    imported_here += 1
+                    summary["imported"] += 1
+                    summary["imports"].append({
+                        "prospect_id": prospect_id,
+                        "name": candidate["candidate_name"],
+                        "partner_type": candidate["partner_type"],
+                        "publisher": candidate["publisher"],
+                        "query": query_value,
+                    })
+                except Exception:
+                    skipped_here += 1
+                    summary["skipped_reasons"]["import_failed"] = summary["skipped_reasons"].get("import_failed", 0) + 1
+                    summary["errors"].append({"query": query_value[:120], "error": "import_failed"})
+                    if prospect_id:
+                        with self.database._connect() as conn:
+                            conn.execute(
+                                "UPDATE partner_discovery_items SET status = 'failed' WHERE fingerprint = ?",
+                                (fingerprint,),
+                            )
+                            conn.commit()
+            if skipped_here:
+                summary["skipped"] += skipped_here
+            status = "completed" if not error_code else "partial"
+            self._record_discovery_run(
+                query_value=query_value, status=status, fetched_count=fetched_count,
+                imported_count=imported_here, skipped_count=skipped_here, error_code=error_code,
+                started=started,
+            )
+            if query_row.get("id"):
+                with self.database._connect() as conn:
+                    conn.execute(
+                        """UPDATE partner_discovery_queries
+                           SET last_run_at = CURRENT_TIMESTAMP, last_result_count = ?,
+                               updated_at = CURRENT_TIMESTAMP
+                           WHERE id = ?""",
+                        (imported_here, int(query_row["id"])),
+                    )
+                    conn.commit()
+        return summary
+
+    def _record_discovery_run(
+        self,
+        *,
+        query_value: str,
+        status: str,
+        fetched_count: int,
+        imported_count: int,
+        skipped_count: int,
+        error_code: str,
+        started: datetime,
+    ) -> None:
+        completed = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        with self.database._connect() as conn:
+            conn.execute(
+                """INSERT INTO partner_discovery_runs
+                   (provider, query_text, status, fetched_count, imported_count, skipped_count,
+                    error_code, started_at, completed_at)
+                   VALUES ('news_rss', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    query_value, status, int(fetched_count), int(imported_count), int(skipped_count),
+                    error_code, started.replace(microsecond=0).isoformat().replace("+00:00", "Z"), completed,
+                ),
+            )
+            conn.commit()

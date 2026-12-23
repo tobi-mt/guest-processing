@@ -2868,6 +2868,87 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_077_partner_growth_quality(conn: sqlite3.Connection) -> None:
+        """Add partner evidence verification, discovery pipelines, and review quality capture."""
+        SchemaManager._add_column_if_missing(conn, "partner_evidence", "verification_status", "TEXT NOT NULL DEFAULT 'verified'")
+        SchemaManager._add_column_if_missing(conn, "partner_evidence", "verification_note", "TEXT NOT NULL DEFAULT ''")
+        SchemaManager._add_column_if_missing(conn, "partner_evidence", "verified_at", "TIMESTAMP")
+        SchemaManager._add_column_if_missing(conn, "partner_evidence", "expires_at", "TIMESTAMP")
+        conn.execute(
+            """UPDATE partner_evidence
+               SET verification_status = 'review_required',
+                   verification_note = 'Legacy automated provider signal requires fresh source verification before it can support fit.'
+               WHERE provider IN ('crossref', 'openalex', 'orcid', 'wikidata', 'gdelt')
+                 AND verification_status = 'verified'"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS partner_discovery_queries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                query_text TEXT NOT NULL UNIQUE,
+                partner_type TEXT NOT NULL DEFAULT 'other',
+                source TEXT NOT NULL DEFAULT 'news_rss',
+                active INTEGER NOT NULL DEFAULT 1,
+                last_run_at TIMESTAMP,
+                last_result_count INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS partner_discovery_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL DEFAULT 'news_rss',
+                query_text TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'completed'
+                    CHECK(status IN ('completed', 'partial', 'failed')),
+                fetched_count INTEGER NOT NULL DEFAULT 0,
+                imported_count INTEGER NOT NULL DEFAULT 0,
+                skipped_count INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT NOT NULL DEFAULT '',
+                started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS partner_discovery_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fingerprint TEXT NOT NULL UNIQUE,
+                source_url TEXT NOT NULL DEFAULT '',
+                source_title TEXT NOT NULL DEFAULT '',
+                publisher TEXT NOT NULL DEFAULT '',
+                published_at TEXT NOT NULL DEFAULT '',
+                candidate_name TEXT NOT NULL DEFAULT '',
+                partner_type TEXT NOT NULL DEFAULT 'other',
+                prospect_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'imported',
+                first_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (prospect_id) REFERENCES partner_prospects(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS partner_quality_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                prospect_id INTEGER NOT NULL,
+                pitch_draft_id INTEGER,
+                reviewer TEXT NOT NULL DEFAULT '',
+                evidence_accuracy INTEGER NOT NULL CHECK(evidence_accuracy BETWEEN 1 AND 5),
+                personalization INTEGER NOT NULL CHECK(personalization BETWEEN 1 AND 5),
+                clarity INTEGER NOT NULL CHECK(clarity BETWEEN 1 AND 5),
+                compliance INTEGER NOT NULL CHECK(compliance BETWEEN 1 AND 5),
+                overall INTEGER NOT NULL CHECK(overall BETWEEN 1 AND 5),
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (prospect_id) REFERENCES partner_prospects(id) ON DELETE CASCADE,
+                FOREIGN KEY (pitch_draft_id) REFERENCES partner_pitch_drafts(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_partner_discovery_queries_active ON partner_discovery_queries(active, last_run_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_partner_discovery_runs_started ON partner_discovery_runs(started_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_partner_discovery_items_prospect ON partner_discovery_items(prospect_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_partner_quality_reviews_prospect ON partner_quality_reviews(prospect_id, created_at DESC)")
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2949,6 +3030,7 @@ class SchemaManager:
             (74, "newsletter_scheduled_sends", SchemaManager._migration_074_newsletter_scheduled_sends),
             (75, "newsletter_analytics_learning", SchemaManager._migration_075_newsletter_analytics_learning),
             (76, "clip_multi_account_deliveries", SchemaManager._migration_076_clip_multi_account_deliveries),
+            (77, "partner_growth_quality", SchemaManager._migration_077_partner_growth_quality),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

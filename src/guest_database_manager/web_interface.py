@@ -3807,6 +3807,8 @@ class GuestWebService:
             ),
             "pitch_templates": list_pitch_templates(),
             "pitch_performance": self.partner_intelligence.pitch_performance(),
+            "quality_summary": self.partner_intelligence.quality_summary(),
+            "outcome_summary": self.partner_intelligence.outcome_summary(),
         }
 
     def list_partner_suggestions(self) -> Dict[str, Any]:
@@ -3870,6 +3872,52 @@ class GuestWebService:
 
     def rescore_partner_prospects(self, *, actor: str, dry_run: bool = False) -> Dict[str, Any]:
         return self.partner_intelligence.rescore_prospects(actor=actor, dry_run=dry_run)
+
+    def record_partner_quality_review(self, draft_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
+        return self.partner_intelligence.record_quality_review(draft_id, payload, actor=actor)
+
+    @staticmethod
+    def _discovery_bounded_int(payload: Dict[str, Any], key: str, env_key: str, default: int, low: int, high: int) -> int:
+        raw = payload.get(key)
+        if raw in (None, ""):
+            raw = os.environ.get(env_key, str(default))
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = default
+        return max(low, min(high, value))
+
+    def run_partner_discovery_cycle(self, *, actor: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = payload or {}
+        return self.partner_intelligence.run_discovery_cycle(
+            actor=actor,
+            max_queries=self._discovery_bounded_int(
+                payload, "max_queries", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_QUERIES", 2, 1, 10
+            ),
+            max_imports=self._discovery_bounded_int(
+                payload, "max_imports", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_IMPORTS", 5, 1, 20
+            ),
+            max_age_days=self._discovery_bounded_int(
+                payload, "max_age_days", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_AGE_DAYS", 90, 7, 365
+            ),
+            query_text=_normalize_text(payload.get("query_text")),
+        )
+
+    def partner_discovery_status(self) -> Dict[str, Any]:
+        status = self.partner_intelligence.discovery_status()
+        return {
+            **status,
+            "enabled": os.environ.get("MIRROR_TALK_PARTNER_DISCOVERY_ENABLED", "false").strip().lower() == "true",
+            "max_queries": self._discovery_bounded_int(
+                {}, "max_queries", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_QUERIES", 2, 1, 10
+            ),
+            "max_imports": self._discovery_bounded_int(
+                {}, "max_imports", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_IMPORTS", 5, 1, 20
+            ),
+            "max_age_days": self._discovery_bounded_int(
+                {}, "max_age_days", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_AGE_DAYS", 90, 7, 365
+            ),
+        }
 
     def select_partner_contact(self, prospect_id: int, candidate_id: int, *, actor: str) -> Dict[str, Any]:
         return self.partner_intelligence.select_contact_candidate(prospect_id, candidate_id, actor=actor)
@@ -3962,6 +4010,7 @@ class GuestWebService:
             "fit_analyzed": 0,
             "recommended_ready": 0,
             "drafts_created": 0,
+            "discovery": {},
             "errors": [],
         }
         auto_select = os.environ.get(
@@ -3986,6 +4035,15 @@ class GuestWebService:
                 except Exception as exc:
                     summary["errors"].append({"prospect_id": None, "error": f"Suggestion import failed: {exc}"[:240]})
 
+            if os.environ.get("MIRROR_TALK_PARTNER_DISCOVERY_ENABLED", "false").strip().lower() == "true":
+                try:
+                    discovery_summary = self.run_partner_discovery_cycle(actor=actor, payload={})
+                    summary["discovery"] = {
+                        key: discovery_summary.get(key)
+                        for key in ("queries_added", "queries_run", "fetched", "imported", "skipped", "errors")
+                    }
+                except Exception as exc:
+                    summary["errors"].append({"prospect_id": None, "error": f"Discovery failed: {exc}"[:240]})
             prospects = self.partner_intelligence.list_prospects()
 
             def needs_engine_work(item: Dict[str, Any]) -> bool:
@@ -4175,6 +4233,9 @@ class GuestWebService:
             "apollo_live_enabled": self._apollo_live_enabled(),
             "auto_select_high_confidence": os.environ.get(
                 "MIRROR_TALK_PARTNER_AUTO_SELECT_HIGH_CONFIDENCE", "false"
+            ).strip().lower() == "true",
+            "discovery_enabled": os.environ.get(
+                "MIRROR_TALK_PARTNER_DISCOVERY_ENABLED", "false"
             ).strip().lower() == "true",
             "last_run": latest,
         }
@@ -12467,6 +12528,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self.service.partner_engine_status())
             return
 
+        if request_path == "/api/partners/discovery/status":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.partner_discovery_status())
+            return
+
         if request_path == "/api/partners/suggestions":
             if not self._is_authorized_dashboard_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
@@ -14707,6 +14775,18 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, result)
             return
 
+        if self.path == "/api/partners/discovery/run":
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            try:
+                result = self.service.run_partner_discovery_cycle(
+                    actor=actor, payload=self._read_json_payload()
+                )
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
         if self.path == "/api/partners/engine/run":
             actor = str((self._session_claims() or {}).get("sub") or "operator")
             result = self.service.start_partner_engine_cycle(actor=actor)
@@ -14872,6 +14952,22 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 result = self.service.draft_partner_pitch(
                     prospect_id, actor=str((self._session_claims() or {}).get("sub") or "operator"),
                     preferences=self._read_json_payload(),
+                )
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path.startswith("/api/partner-pitches/") and self.path.endswith("/quality-review"):
+            draft_id = self._extract_record_id(self.path.removesuffix("/quality-review"), "/api/partner-pitches/")
+            if draft_id is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid pitch draft id"})
+                return
+            try:
+                result = self.service.record_partner_quality_review(
+                    draft_id, self._read_json_payload(),
+                    actor=str((self._session_claims() or {}).get("sub") or "operator"),
                 )
             except PartnerIntelligenceError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

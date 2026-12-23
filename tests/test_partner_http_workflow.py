@@ -272,3 +272,72 @@ def test_partner_rescore_route_previews_and_applies(monkeypatch, temp_db):
         assert applied.status_code == 200
         assert applied.json()["dry_run"] is False
         assert applied.json()["recommended_after"] >= 1
+
+
+def test_partner_quality_review_and_discovery_routes(monkeypatch, temp_db):
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "guest_database_manager.partner_intelligence.fetch_discovery_feed",
+        lambda url: [{
+            "title": "Bestselling author Jane Hope announces new memoir on resilience and faith",
+            "link": "https://news.example/jane-hope-memoir",
+            "published_at": "Thu, 18 Dec 2026 10:00:00 +0000",
+            "publisher": "People",
+            "summary": "The memoir explores faith, family, and resilience.",
+        }],
+    )
+    with running_server(temp_db.db_path) as base_url:
+        session, headers = authenticated_session(monkeypatch, base_url)
+        created = post(session, base_url, "/api/partners", {
+            "organisation_name": "Quality Press",
+            "website": "https://quality.example",
+            "contact_name": "Ava Stone",
+            "contact_email": "ava@quality.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A current resilience and purpose publisher.",
+        }, headers)
+        prospect_id = created.json()["id"]
+        for url, fact in (
+            ("https://quality.example/news", "Quality Press announced a new resilience, purpose and faith community book launch."),
+            ("https://publisher.example/quality", "Independent coverage confirms a current personal growth, wellbeing and faith community programme."),
+        ):
+            assert post(session, base_url, f"/api/partners/{prospect_id}/evidence", {
+                "source_url": url, "source_title": "Coverage", "fact_text": fact,
+            }, headers).status_code == 200
+        assert post(session, base_url, f"/api/partners/{prospect_id}/contact-research", {
+            "contact_name": "Ava Stone",
+            "source_url": "https://quality.example/team",
+            "source_title": "Team",
+            "fact_text": "Ava Stone leads partnerships at Quality Press.",
+        }, headers).status_code == 200
+        drafted = post(session, base_url, f"/api/partners/{prospect_id}/draft", {"template_id": "editorial_conversation", "tone": "warm"}, headers)
+        draft_id = next(item["id"] for item in drafted.json()["drafts"] if item["status"] == "draft")
+        missing_csrf = session.post(
+            f"{base_url}/api/partner-pitches/{draft_id}/quality-review",
+            json={"evidence_accuracy": 5, "personalization": 4, "clarity": 5, "compliance": 5},
+            timeout=5,
+        )
+        assert missing_csrf.status_code == 403
+        review = post(session, base_url, f"/api/partner-pitches/{draft_id}/quality-review", {
+            "evidence_accuracy": 5, "personalization": 4, "clarity": 5, "compliance": 5,
+            "notes": "Clear and grounded.",
+        }, headers)
+        assert review.status_code == 200
+        assert len(review.json()["quality_reviews"]) == 1
+        partners = session.get(f"{base_url}/api/partners", timeout=5).json()
+        assert partners["quality_summary"]["total_reviews"] == 1
+        assert "outcome_summary" in partners
+
+        status = session.get(f"{base_url}/api/partners/discovery/status", timeout=5)
+        assert status.status_code == 200
+        assert "queries" in status.json()
+        run = post(session, base_url, "/api/partners/discovery/run", {"max_queries": 1, "max_imports": 1}, headers)
+        assert run.status_code == 200
+        assert run.json()["queries_run"] == 1
+        assert run.json()["imported"] == 1
+        refreshed = session.get(f"{base_url}/api/partners/discovery/status", timeout=5).json()
+        assert refreshed["item_counts"].get("imported") == 1
