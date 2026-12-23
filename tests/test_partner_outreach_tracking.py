@@ -23,7 +23,9 @@ class _FakeAI:
                     "subject": f"Subject {index}",
                     "body": (
                         f"Hello Ava,\n\nA grounded and professional note about Hope Press and Mirror Talk {index}.\n\n"
-                        "Would a short editorial outline be useful?\n\nWarmly,\nTobi\nMirror Talk: Soulful Conversations"
+                        "Would a short editorial outline be useful?\n\n"
+                        "Would you be open to receiving a short episode outline?\n\n"
+                        "Warmly,\nTobi\nMirror Talk: Soulful Conversations"
                     ),
                 }
                 for index in range(1, 4)
@@ -91,7 +93,7 @@ def test_polish_existing_drafts_cleans_unapproved_drafts_safely(tmp_path: Path, 
     with service.database._connect() as conn:
         conn.execute(
             "UPDATE partner_pitch_drafts SET body = ? WHERE id = ?",
-            ("Hello Ava,\n\nA concise note.\n\nWould a short editorial outline be useful?\n\nWarmly,\nTobi", draft_id),
+            ("Hello Ava,\n\nA concise note.\n\nWould a short editorial outline be useful?\n\nWould you be open to reviewing a brief outline?\n\nWarmly,\nTobi", draft_id),
         )
         conn.commit()
     preview = service.polish_partner_drafts(actor="tester", dry_run=True)

@@ -2684,7 +2684,6 @@ class PartnerIntelligence:
         """Remove 'send an outline/one-pager/deck' offers from partner emails."""
         text = str(body or "").replace("\r\n", "\n").replace("\r", "\n")
         offer_terms = re.compile(r"(?i)\b(outline|one[- ]pager|one[- ]page|deck|brochure)\b")
-        offer_verbs = re.compile(r"(?i)\b(send|share|provide|email|offer|useful|helpful|happy|glad|prepare|put together|editorial|like)\b")
         more_info = re.compile(r"(?i)\b(send|share|provide|email)\b[^.\n]{0,50}\b(more details|more information)\b")
         paragraphs = text.split("\n\n")
         cleaned_paragraphs: List[str] = []
@@ -2692,7 +2691,7 @@ class PartnerIntelligence:
             sentences = re.split(r"(?<=[.!?])\s+", paragraph.strip())
             kept: List[str] = []
             for sentence in sentences:
-                if (offer_terms.search(sentence) and offer_verbs.search(sentence)) or more_info.search(sentence):
+                if offer_terms.search(sentence) or more_info.search(sentence):
                     continue
                 kept.append(sentence)
             cleaned = " ".join(kept).strip()
