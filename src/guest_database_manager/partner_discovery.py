@@ -59,7 +59,7 @@ DISCOVERY_THEME_TERMS = (
     "anxiety", "depression", "care", "belonging",
 )
 DISCOVERY_HIGH_PROFILE_TERMS = (
-    "celebrity", "bestselling", "best-selling", "new york times", "nyt", "award-winning",
+    "celebrity", "bestselling", "best-selling", "bestseller", "new york times", "nyt", "award-winning",
     "award winning", "actor", "actress", "musician", "singer", "songwriter", "athlete",
     "olympian", "public figure", "global brand", "major brand", "leading brand", "grammy",
     "emmy", "oscar", "hall of famer", "nfl", "super bowl", "broadcaster", "anchor", "author",
@@ -105,9 +105,12 @@ def default_discovery_queries() -> list[dict[str, Any]]:
 
 def discovery_feed_url(query_text: str) -> str:
     from urllib.parse import quote_plus
+    query = _clean_text(query_text)
+    if "when:" not in query.casefold():
+        query = f"{query} when:90d"
     return (
         "https://news.google.com/rss/search?q="
-        + quote_plus(_clean_text(query_text))
+        + quote_plus(query)
         + "&hl=en-US&gl=US&ceid=US:en"
     )
 
@@ -260,20 +263,24 @@ def extract_candidate_name(title: str) -> str:
         if updated == text:
             break
         text = updated
-    for pattern in (
+    action_patterns = (
         r"\s*[’']s\s+",
         r"\s+to\s+",
-        r"\s+(?:will|is|has|shares|shared|announces|announced|launches|launched|releases|released|reveals|revealed|unveils|unveiled|teams|partners|joins|brings|opens|celebrates|discusses|talks)\b",
-    ):
-        match = re.search(pattern, text, flags=re.I)
-        if match and match.start() >= 2:
-            text = text[:match.start()].strip()
-            break
+        r"\s+(?:will|is|has|shares|shared|announces|announced|launches|launched|releases|released|reveals|revealed|unveils|unveiled|teams|partners|joins|brings|opens|celebrates|discusses|talks|named|receives|received|wins|won|earns|earned|honored|awarded|chosen)\b",
+    )
+    cuts = [
+        match for match in (re.search(pattern, text, flags=re.I) for pattern in action_patterns)
+        if match and match.start() >= 2
+    ]
+    if cuts:
+        text = text[:min(cut.start() for cut in cuts)].strip()
     text = text.strip(" ,.;:—–-|\"'")
     text = re.sub(r"^(?:the|a|an)\s+", "", text, flags=re.I)
+    if text.isupper() or sum(1 for word in text.split() if word.isupper() and len(word) > 2) >= 2:
+        return ""
     if text.casefold().split() and text.casefold().split()[0] in {
-        "how", "why", "what", "when", "where", "who", "watch", "inside", "exclusive",
-        "breaking", "new", "review", "best", "top", "list", "photos", "video",
+        "how", "why", "what", "when", "where", "who", "one", "two", "three", "five", "watch",
+        "inside", "exclusive", "breaking", "new", "review", "best", "top", "list", "photos", "video",
     }:
         return ""
     if not (2 <= len(text) <= 80) or not (1 <= len(text.split()) <= 6):
