@@ -1850,7 +1850,7 @@ class PartnerIntelligence:
             "We believe there may be an audience-first conversation here that gives listeners practical clarity while allowing your work to be understood in depth.\n\n"
         ) + (f"{proof_line}\n\n" if proof_line else "") + (
             "Would you be open to exploring a 30–45 minute conversation focused on the human problem your work addresses, what is timely now, and the insight you most want people to carry forward?\n\n"
-            "Warmly,\nTobi\nMirror Talk: Soulful Conversations"
+            "Warm regards,\nTobi\nMirror Talk: Soulful Conversations"
         )
         strategy_emails = prospect.get("strategy", {}).get("emails") or []
         fallback_angles = (
@@ -1881,7 +1881,7 @@ class PartnerIntelligence:
                 + f"I have {template['name'].lower()} in mind: {template['objective']} "
                   f"The value, if the fit is genuine, would be {template['value'][0].lower() + template['value'][1:]}\n\n"
                 + (f"{proof_line}\n\n" if proof_line else "")
-                + f"{fallback_asks[index]}\n\nWarmly,\nTobi\nMirror Talk: Soulful Conversations"
+                + f"{fallback_asks[index]}\n\nWarm regards,\nTobi\nMirror Talk: Soulful Conversations"
             )
             variants.append((fallback_subjects[index], variant_body, title, rationale))
         if strategy_emails:
@@ -2608,7 +2608,7 @@ class PartnerIntelligence:
             '<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="color-scheme" content="light dark">'
             '<meta name="supported-color-schemes" content="light dark">'
-            '</head><body style="margin:0;padding:0;"><div>'
+            '</head><body><div style="padding:16px 18px 20px;">'
             + "".join(rendered_paragraphs)
             + pixel
             + "</div></body></html>"
@@ -2737,12 +2737,25 @@ class PartnerIntelligence:
         return re.sub(r"\n{3,}", "\n\n", "\n\n".join(cleaned_paragraphs)).strip()
 
     @staticmethod
+    def _normalize_pitch_signoff(body: str) -> str:
+        text = str(body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        matches = list(re.finditer(
+            r"(?im)^(Warmly|Warm regards|Best regards|Kind regards|Best|Sincerely|Regards|All the best|Thank you|Thanks|Cheers),?\s*$",
+            text,
+        ))
+        signature = "Warm regards,\nTobi\nMirror Talk: Soulful Conversations"
+        if matches:
+            before = text[:matches[-1].start()].rstrip()
+            return f"{before}\n\n{signature}" if before else signature
+        return f"{text}\n\n{signature}" if text else signature
+
+    @staticmethod
     def _insert_before_signoff(body: str, block: str) -> str:
         if not block:
             return body.strip()
         match = None
         for candidate in re.finditer(
-            r"(?im)^(Warmly|Best regards|Kind regards|Best|Sincerely|Regards|All the best|Thank you),?\s*$",
+            r"(?im)^(Warmly|Warm regards|Best regards|Kind regards|Best|Sincerely|Regards|All the best|Thank you),?\s*$",
             body,
         ):
             match = candidate
@@ -2767,6 +2780,7 @@ class PartnerIntelligence:
             if paragraph.strip():
                 paragraphs.append(paragraph.strip())
         clean = "\n\n".join(paragraphs).strip()
+        clean = self._normalize_pitch_signoff(clean)
         if prospect:
             clean = self._insert_before_signoff(clean, self._pitch_links_block(prospect))
         return re.sub(r"\n{3,}", "\n\n", clean).strip()

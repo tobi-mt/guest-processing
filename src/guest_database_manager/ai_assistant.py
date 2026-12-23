@@ -264,6 +264,10 @@ verified detail, explain the mutual audience value, make one clear low-friction 
 and avoid generic praise. Do not offer to send an outline, one-pager, deck, brochure, or
 additional information, and do not write the email as a teaser for a later document.
 Do not include URLs or links; verified Mirror Talk links are appended automatically.
+End every email with exactly this sign-off (no other closing):
+Warm regards,
+Tobi
+Mirror Talk: Soulful Conversations
 If a named recipient is unavailable, address the partnerships or communications team.
 Never imply that the message has been sent. Follow the requested template objective and
 tone in the context while keeping facts grounded.

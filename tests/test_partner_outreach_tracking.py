@@ -25,7 +25,7 @@ class _FakeAI:
                         f"Hello Ava,\n\nA grounded and professional note about Hope Press and Mirror Talk {index}.\n\n"
                         "Would a short editorial outline be useful?\n\n"
                         "Would you be open to receiving a short episode outline?\n\n"
-                        "Warmly,\nTobi\nMirror Talk: Soulful Conversations"
+                        "Warm regards,\nTobi\nMirror Talk: Soulful Conversations"
                     ),
                 }
                 for index in range(1, 4)
@@ -84,7 +84,9 @@ def test_professional_pitch_removes_outline_offer_and_adds_relevant_links(tmp_pa
         assert "/listen/" in body
         assert "How to Build a Purpose-Driven Business with Profit, Joy, and Social Impact (with Brent Freeman)" in body
         assert "Brent Fr”" not in body
-        assert body.index("get a feel for the show") < body.index("Warmly,")
+        assert body.index("get a feel for the show") < body.index("Warm regards,")
+        assert "Warmly" not in body
+        assert body.rstrip().endswith("Mirror Talk: Soulful Conversations")
 
 
 def test_polish_existing_drafts_cleans_unapproved_drafts_safely(tmp_path: Path, monkeypatch):
@@ -123,6 +125,7 @@ def test_partner_email_tracking_records_opens_and_clicks_without_personal_data(t
     html = service.partner_intelligence.outreach_html(outbox_id, body)
     assert "/api/partner-outreach/track/open" in html
     assert "/api/partner-outreach/track/click" in html
+    assert "padding:16px 18px 20px" in html
     assert ">Mirror Talk</a>" in html
     assert "Listen to " in html
     assert 'name="color-scheme" content="light dark"' in html
