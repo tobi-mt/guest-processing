@@ -166,6 +166,7 @@ DIRECT_PUBLISH_PLATFORMS = frozenset({
 })
 from guest_database_manager.social_funnel import (
     FunnelStore,
+    LISTEN_PAGE_CSP,
     is_bot_user_agent,
     normalized_visitor_hash,
     render_listen_page,
@@ -3650,6 +3651,9 @@ class GuestWebService:
         if errors and not prospect.get("evidence") and not prospect.get("contact_candidates"):
             raise PartnerIntelligenceError(" ".join(errors))
         return self.analyze_partner_fit(prospect_id, actor=actor)
+
+    def rescore_partner_prospects(self, *, actor: str, dry_run: bool = False) -> Dict[str, Any]:
+        return self.partner_intelligence.rescore_prospects(actor=actor, dry_run=dry_run)
 
     def select_partner_contact(self, prospect_id: int, candidate_id: int, *, actor: str) -> Dict[str, Any]:
         return self.partner_intelligence.select_contact_candidate(prospect_id, candidate_id, actor=actor)
@@ -11824,14 +11828,22 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             listen_cta_arm = _normalize_text(query.get("cta_arm")).lower()
             if listen_cta_arm not in {"listen_only", "subscribe_alerts"}:
                 listen_cta_arm = ""
+            try:
+                episode_url = self.service.content_amplification.canonical_episode_destination(record)
+            except Exception:
+                episode_url = self.service.content_amplification.episode_destination(record)
             html_payload = render_listen_page(
                 record,
                 platform_links=self.service.funnel.platform_links(),
                 subscribed=_normalize_text(query.get("subscribed")) == "1",
                 cta_arm=listen_cta_arm,
                 campaign=_normalize_text(query.get("utm_campaign"))[:120],
+                episode_url=episode_url,
             )
-            self._send_html(HTTPStatus.OK, html_payload, visitor_cookie=new_cookie)
+            self._send_html(
+                HTTPStatus.OK, html_payload, visitor_cookie=new_cookie,
+                content_security_policy=LISTEN_PAGE_CSP,
+            )
             return
 
         if request_path == "/go":
@@ -11860,9 +11872,12 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 )
             except Exception:
                 logger.exception("Funnel action could not be recorded")
+            if _normalize_text(query.get("respond")).lower() == "json":
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
             destination = ""
             if event == "listen_click":
-                destination = self.service.content_amplification.episode_destination(record)
+                destination = self.service.content_amplification.canonical_episode_destination(record)
             elif event == "follow_click":
                 links = self.service.funnel.platform_links()
                 key = target.removesuffix("_follow")
@@ -11946,7 +11961,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found"})
                 return
             visitor_hash, new_cookie, is_bot = self._visitor_context()
-            destination = self.service.content_amplification.episode_destination(record)
+            destination = self.service.content_amplification.canonical_episode_destination(record)
             if not destination:
                 self._redirect("/insights?amplification=missing-link")
                 return
@@ -14462,6 +14477,19 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, result)
             return
 
+        if self.path == "/api/partners/rescore":
+            payload = self._read_json_payload()
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            result = self.service.rescore_partner_prospects(
+                actor=actor, dry_run=bool(payload.get("dry_run"))
+            )
+            try:
+                self.service._invalidate_payload_cache("operations", "planning")
+            except Exception:
+                pass
+            self._send_json(HTTPStatus.OK, result)
+            return
+
         if self.path == "/api/partners/engine/run":
             actor = str((self._session_claims() or {}).get("sub") or "operator")
             result = self.service.start_partner_engine_cycle(actor=actor)
@@ -15964,9 +15992,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
 
     def _send_html(
         self, status: HTTPStatus, payload: str, *, visitor_cookie: str = "",
+        content_security_policy: str = "",
     ) -> None:
         response = payload.encode("utf-8")
-        self._custom_content_security_policy = (
+        self._custom_content_security_policy = content_security_policy or (
             "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; "
             "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         )

@@ -233,3 +233,42 @@ def test_partner_page_serves_recommendation_styles(monkeypatch, temp_db):
         styles = session.get(f"{base_url}/static/partners.css", timeout=5)
         assert styles.status_code == 200
         assert ".partner-recommended-card" in styles.text
+
+
+def test_partner_rescore_route_previews_and_applies(monkeypatch, temp_db):
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    with running_server(temp_db.db_path) as base_url:
+        session, headers = authenticated_session(monkeypatch, base_url)
+        created = post(session, base_url, "/api/partners", {
+            "organisation_name": "Rescore Press",
+            "website": "https://rescore.example",
+            "contact_name": "Ava Stone",
+            "contact_email": "ava@rescore.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A current resilience and purpose publisher.",
+        }, headers)
+        assert created.status_code == 201
+        prospect_id = created.json()["id"]
+        for url, fact in (
+            ("https://rescore.example/news", "Rescore Press announced a new resilience and purpose book launch."),
+            ("https://publisher.example/rescore", "Independent coverage confirms a current personal growth, wellbeing and faith community programme."),
+        ):
+            assert post(session, base_url, f"/api/partners/{prospect_id}/evidence", {
+                "source_url": url, "source_title": "Coverage", "fact_text": fact,
+            }, headers).status_code == 200
+        with temp_db._connect() as conn:
+            conn.execute("UPDATE partner_prospects SET fit_score = 5, score_json = '{}' WHERE id = ?", (prospect_id,))
+            conn.commit()
+        missing_csrf = session.post(f"{base_url}/api/partners/rescore", json={"dry_run": True}, timeout=5)
+        assert missing_csrf.status_code == 403
+        preview = post(session, base_url, "/api/partners/rescore", {"dry_run": True}, headers)
+        assert preview.status_code == 200
+        assert preview.json()["dry_run"] is True
+        assert preview.json()["changed"] >= 1
+        applied = post(session, base_url, "/api/partners/rescore", {"dry_run": False}, headers)
+        assert applied.status_code == 200
+        assert applied.json()["dry_run"] is False
+        assert applied.json()["recommended_after"] >= 1

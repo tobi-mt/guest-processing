@@ -28,7 +28,7 @@ def _prospect(service: PartnerIntelligence) -> dict:
 
 def _add_two_sources(service: PartnerIntelligence, prospect_id: int) -> None:
     service.add_evidence(prospect_id, {"source_url": "https://hope.example/news", "source_title": "News", "fact_text": "Hope Press announced a new resilience and purpose book launch."}, actor="tester")
-    service.add_evidence(prospect_id, {"source_url": "https://publisher.example/releases", "source_title": "Release", "fact_text": "The publisher confirmed a new programme supporting personal growth."}, actor="tester")
+    service.add_evidence(prospect_id, {"source_url": "https://publisher.example/releases", "source_title": "Release", "fact_text": "The publisher confirmed a new programme supporting personal growth, wellbeing and faith community."}, actor="tester")
 
 
 def test_pitch_requires_two_independent_sources(intelligence: PartnerIntelligence):
@@ -770,3 +770,67 @@ def test_partner_engine_drafts_ready_prospect_even_when_stage_is_pitch(tmp_path:
     assert summary["drafts_created"] == 1
     assert refreshed["drafts"]
     assert all(draft["status"] == "draft" for draft in refreshed["drafts"])
+
+
+def test_noisy_automated_signals_do_not_inflate_fit_or_flagship(intelligence: PartnerIntelligence):
+    prospect = intelligence.create_prospect(
+        {
+            "organisation_name": "Editorial Propulsion",
+            "website": "https://propulsion.example",
+            "contact_name": "Alex Founder",
+            "contact_email": "alex@propulsion.example",
+            "partner_type": "other",
+            "research_summary": "Apollo export candidate: Founder and Head of Partnerships and Content in financial services. Organisation fit still requires public-source research.",
+        },
+        actor="tester",
+    )
+    for source_url, provider, fact in (
+        ("https://crossref.org/item/1", "crossref", "Crossref indexes “Emotional Intelligence and Academic Resilience Among Students” from Editorial Propulsion."),
+        ("https://openalex.org/W1", "openalex", "OpenAlex identifies Institute of Propulsion as a facility with 508 indexed works."),
+        ("https://propulsion.example/contact", "first_party", "document.documentElement.classList.add('wf-loading') @keyframes fonts-loading { 0%, 99% { color: transparent; } }"),
+    ):
+        intelligence.add_evidence(
+            prospect["id"],
+            {"source_url": source_url, "source_title": "Signal", "fact_text": fact, "provider": provider},
+            actor="tester",
+        )
+    loaded = intelligence.get_prospect(prospect["id"])
+    assert loaded["tier"] == "growth"
+    assert loaded["score"]["mission_alignment"] == 6
+    assert loaded["score"]["evidence_quality"] == 0
+    assert loaded["fit_score"] < 70
+    assert loaded["recommendation"]["recommended"] is False
+    assert "Classify the partner type before recommending" in loaded["recommendation"]["reasons"]
+    assert "Needs clearer mission and editorial alignment" in loaded["recommendation"]["reasons"]
+
+
+def test_rescore_prospects_previews_and_updates_stale_scores(intelligence: PartnerIntelligence):
+    prospect = _prospect(intelligence)
+    _add_two_sources(intelligence, prospect["id"])
+    with intelligence.database._connect() as conn:
+        conn.execute(
+            "UPDATE partner_prospects SET fit_score = 99, confidence = 'medium', score_json = ? WHERE id = ?",
+            ('{"total": 10, "mission_alignment": 0, "editorial_connection": 0, "evidence_quality": 0}', prospect["id"]),
+        )
+        conn.commit()
+    assert intelligence.get_prospect(prospect["id"])["recommendation"]["recommended"] is False
+
+    preview = intelligence.rescore_prospects(actor="tester", dry_run=True)
+    assert preview["dry_run"] is True
+    assert preview["changed"] == 1
+    assert preview["updated"] == 0
+    assert preview["recommended_after"] is None
+    assert preview["items"][0]["old_fit_score"] == 99
+    assert preview["items"][0]["new_fit_score"] >= 70
+    assert intelligence.get_prospect(prospect["id"])["fit_score"] == 99
+
+    applied = intelligence.rescore_prospects(actor="tester", dry_run=False)
+    assert applied["dry_run"] is False
+    assert applied["updated"] == 1
+    assert applied["changed"] == 1
+    assert applied["recommended_after"] == 1
+    refreshed = intelligence.get_prospect(prospect["id"])
+    assert refreshed["fit_score"] == preview["items"][0]["new_fit_score"]
+    assert refreshed["recommendation"]["recommended"] is True
+    events = intelligence.database.list_audit_events("partner_prospect", prospect["id"])
+    assert any(event["event_type"] == "prospect_rescored" for event in events)

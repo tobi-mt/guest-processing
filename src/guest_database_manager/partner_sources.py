@@ -100,6 +100,8 @@ class _PageParser(HTMLParser):
         super().__init__()
         self.title = ""
         self._in_title = False
+        self._in_script = False
+        self._in_style = False
         self.text: List[str] = []
         self.links: List[str] = []
         self.json_ld: List[str] = []
@@ -109,19 +111,25 @@ class _PageParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: List[tuple[str, Optional[str]]]) -> None:
         values = dict(attrs)
         if tag == "title": self._in_title = True
+        if tag == "style": self._in_style = True
+        if tag == "script":
+            self._in_script = True
+            if values.get("type", "").casefold() == "application/ld+json":
+                self._json = True; self._json_parts = []
         if tag == "a" and values.get("href"): self.links.append(values["href"] or "")
-        if tag == "script" and values.get("type", "").casefold() == "application/ld+json":
-            self._json = True; self._json_parts = []
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "title": self._in_title = False
-        if tag == "script" and self._json:
-            self.json_ld.append("".join(self._json_parts)); self._json = False
+        if tag == "style": self._in_style = False
+        if tag == "script":
+            if self._json:
+                self.json_ld.append("".join(self._json_parts)); self._json = False
+            self._in_script = False
 
     def handle_data(self, data: str) -> None:
         if self._in_title: self.title += data
         if self._json: self._json_parts.append(data)
-        elif data.strip(): self.text.append(data.strip())
+        elif not self._in_script and not self._in_style and data.strip(): self.text.append(data.strip())
 
 
 class PublicSourceClient:

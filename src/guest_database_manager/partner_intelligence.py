@@ -74,13 +74,10 @@ DECISION_MAKER_ROLE_TERMS = (
 )
 FLAGSHIP_TERMS = (
     "celebrity", "public figure", "bestselling", "best-selling", "new york times", "nyt",
-    "nobel", "grammy", "emmy", "oscar", "olympian", "global", "international", "worldwide",
-    "million", "major", "leading", "iconic", "award-winning", "award winning", "netflix",
-    "hbo", "bbc", "cnn", "ted", "tedx", "forbes", "fortune", "harvard", "oxford",
-    "cambridge", "former president", "prime minister", "senator", "governor", "athlete",
-    "musician", "actress", "actor", "film director", "producer", "broadcaster",
-    "journalist", "influencer", "creator", "founder", "ceo", "chief executive",
-    "president", "chair", "chief",
+    "nobel", "grammy", "emmy", "oscar", "olympian", "award-winning", "award winning",
+    "former president", "prime minister", "senator", "governor", "netflix", "hbo", "bbc",
+    "cnn", "forbes", "fortune", "harvard", "oxford", "cambridge", "global", "international",
+    "worldwide", "million", "major", "leading", "iconic",
 )
 FLAGSHIP_CORE_TERMS = (
     "celebrity", "public figure", "bestselling", "best-selling", "new york times", "nyt",
@@ -88,6 +85,8 @@ FLAGSHIP_CORE_TERMS = (
     "former president", "prime minister", "netflix", "hbo", "bbc", "cnn", "forbes",
     "fortune", "harvard", "oxford", "cambridge",
 )
+PRIMARY_REACH_PROVIDERS = {"", "manual", "public_web", "first_party", "first_party_jsonld", "media_feeds"}
+FIT_EVIDENCE_PROVIDERS = {"", "manual", "public_web", "first_party", "first_party_jsonld", "media_feeds"}
 PARTNER_RECIPIENT_ROLES: dict[str, tuple[str, ...]] = {
     "author_publisher": ("Partnerships Director", "Marketing Director", "Publicity Manager", "Brand Partnerships Lead"),
     "public_figure": ("Talent Manager", "Publicist", "Literary Agent", "Brand Partnerships Manager", "Speaker Bureau Lead"),
@@ -178,20 +177,32 @@ LOOKALIKE_SEGMENTS: dict[str, Dict[str, Any]] = {
     },
 }
 
-MISSION_TERMS = (
-    "faith", "purpose", "healing", "relationship", "wellbeing", "well-being", "resilien",
-    "leadership", "growth", "mental health", "community", "recovery", "trauma", "caregiv",
-    "hope", "belonging", "mindfulness", "renewal", "transformation", "book", "author",
-    "speaker", "advocate", "spiritual", "grief", "loss", "restoration", "care", "family",
+MISSION_THEME_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("faith", "christian", "spiritual", "prayer", "church", "bible", "ministry", "religious", "scripture", "worship"),
+    (
+        "healing", "resilien", "mental health", "wellbeing", "well-being", "trauma", "grief",
+        "recovery", "burnout", "therapy", "therapeutic", "mindfulness", "hope", "restoration",
+        "caregiv", "caregiver", "self-care",
+    ),
+    (
+        "purpose", "leadership", "personal growth", "growth", "transformation", "renewal",
+        "calling", "vocation", "fulfilment", "fulfillment",
+    ),
+    (
+        "relationship", "community", "family", "belonging", "connection", "marriage",
+        "parenting", "friendship", "caregiving", "caregiver", "loved ones",
+    ),
 )
 EDITORIAL_TERMS = (
     "story", "stories", "conversation", "podcast", "interview", "book", "author", "reader",
     "audience", "speaker", "episode", "series", "campaign", "documentary", "film", "show",
-    "column", "newsletter", "community", "listen", "host", "launch", "announc", "release",
+    "column", "newsletter", "listen", "host", "launch", "announc", "release", "publication",
+    "publishing", "magazine", "editorial", "program", "programme", "cohort", "initiative",
+    "leadership", "workshop", "retreat", "conference", "summit",
 )
 CURRENT_TERMS = (
     "launch", "new", "announc", "campaign", "release", "publish", "program", "programme",
-    "event", "tour", "out now", "this week", "this month", "2026",
+    "event", "tour", "out now", "this week", "this month",
 )
 ROLE_TITLE_TERMS = (
     "director", "manager", "lead", "head", "officer", "president", "founder", "partner",
@@ -239,15 +250,42 @@ def _recipient_kind(contact_name: Any, contact_email: Any) -> str:
     return "none"
 
 
+def _is_clean_evidence_fact(value: Any) -> bool:
+    fact = _text(value)
+    if len(fact) < 20:
+        return False
+    lowered = fact.casefold()
+    junk_markers = (
+        "document.documentelement", "classlist", "@keyframes", "function(", "static.parastorage",
+        "wf-loading", "window.", "<script", "javascript", "{", "}",
+    )
+    if any(marker in lowered for marker in junk_markers):
+        return False
+    letters = sum(1 for char in fact if char.isalpha())
+    return letters >= 12 and (letters / max(1, len(fact))) >= 0.45
+
+
+def _fit_evidence(evidence: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep only primary, human-readable evidence for fit scoring and readiness."""
+    return [
+        item for item in (evidence or [])
+        if isinstance(item, dict)
+        and _text(item.get("provider")).lower() in FIT_EVIDENCE_PROVIDERS
+        and _is_clean_evidence_fact(item.get("fact_text"))
+    ]
+
+
 def _classify_tier(prospect: Dict[str, Any]) -> str:
     """Transparently distinguish flagship reach from growth and emerging partners."""
     partner_type = _text(prospect.get("partner_type")).lower()
     evidence = prospect.get("evidence") or []
+    fit_evidence = _fit_evidence(evidence)
+    primary_facts = [_text(item.get("fact_text")) for item in fit_evidence][:12]
     text = " ".join([
         _text(prospect.get("organisation_name")),
         _text(prospect.get("research_summary")),
         _text((prospect.get("strategy") or {}).get("rationale") if isinstance(prospect.get("strategy"), dict) else ""),
-        *[_text(item.get("fact_text")) for item in evidence if isinstance(item, dict)],
+        *primary_facts,
     ]).casefold()
     flagship_hits = [term for term in FLAGSHIP_TERMS if term in text]
     core_hit = any(term in text for term in FLAGSHIP_CORE_TERMS)
@@ -418,34 +456,46 @@ class PartnerIntelligence:
     ) -> Dict[str, int]:
         """Transparent 100-point model: mission, editorial, timing, reach, recipient, evidence."""
         evidence = [item for item in (evidence or []) if isinstance(item, dict)]
+        fit_evidence = _fit_evidence(evidence)
         contact_research = contact_research or []
-        evidence_text = " ".join(_text(item.get("fact_text")) for item in evidence)
+        evidence_text = " ".join(_text(item.get("fact_text")) for item in fit_evidence)
         joined = " ".join([evidence_text, _text(research_summary)]).casefold()
 
-        mission_hits = sum(1 for term in MISSION_TERMS if term in joined)
-        mission = 25 if mission_hits >= 3 else 20 if mission_hits == 2 else 14 if mission_hits == 1 else 6
+        mission_groups = sum(
+            1 for group in MISSION_THEME_GROUPS if any(term in joined for term in group)
+        )
+        mission = 25 if mission_groups >= 3 else 20 if mission_groups == 2 else 14 if mission_groups == 1 else 6
 
         editorial_hits = sum(1 for term in EDITORIAL_TERMS if term in joined)
-        editorial = 15 if editorial_hits >= 2 and mission >= 14 else 10 if editorial_hits >= 1 else 5
+        if mission >= 20 and (editorial_hits >= 1 or partner_type in {"author_publisher", "public_figure"}):
+            editorial = 15
+        elif mission >= 14 and editorial_hits >= 1:
+            editorial = 12
+        elif editorial_hits >= 2:
+            editorial = 10
+        else:
+            editorial = 5
 
         now = datetime.now(timezone.utc)
         ages: List[int] = []
-        for item in evidence:
+        for item in fit_evidence:
             published = _parse_date(item.get("published_at"))
             if published:
                 ages.append(max(0, (now - published).days))
         current_hit = any(term in joined for term in CURRENT_TERMS)
         if ages:
             youngest = min(ages)
-            timely = 15 if youngest <= 548 else 11 if youngest <= 913 else (8 if current_hit else 4)
+            timely = 15 if youngest <= 548 else 10 if youngest <= 913 else (7 if current_hit else 4)
         else:
-            timely = 15 if current_hit else 5
+            timely = 12 if current_hit else 4
 
-        flagship_signal = any(term in joined for term in FLAGSHIP_TERMS)
+        primary_evidence_text = " ".join(_text(item.get("fact_text")) for item in fit_evidence[:12])
+        reach_text = " ".join([_text(research_summary), primary_evidence_text]).casefold()
+        flagship_signal = any(term in reach_text for term in FLAGSHIP_TERMS)
         if partner_type in STRETCH_PARTNER_TYPES:
             flagship_signal = True
-        mutual = 4 if len(evidence) >= 1 else 2
-        if len(evidence) >= 2:
+        mutual = 4 if len(fit_evidence) >= 1 else 2
+        if len(fit_evidence) >= 2:
             mutual += 2
         if flagship_signal:
             mutual += 4
@@ -464,12 +514,12 @@ class PartnerIntelligence:
 
         domains = {
             urlparse(_text(item.get("source_url"))).netloc.casefold()
-            for item in evidence
+            for item in fit_evidence
             if _text(item.get("source_url"))
         }
         domains.discard("")
-        providers = {_text(item.get("provider")).lower() for item in evidence if _text(item.get("provider"))}
-        high_confidence = any(_text(item.get("confidence")).lower() == "high" for item in evidence)
+        providers = {_text(item.get("provider")).lower() for item in fit_evidence if _text(item.get("provider"))}
+        high_confidence = any(_text(item.get("confidence")).lower() == "high" for item in fit_evidence)
         if len(domains) >= 2:
             evidence_quality = 10 if (high_confidence or len(providers) >= 2) else 8
         elif len(domains) == 1:
@@ -556,7 +606,12 @@ class PartnerIntelligence:
                 """SELECT provider, status, result_count, error_code, completed_at
                    FROM partner_enrichment_runs WHERE prospect_id = ? ORDER BY id DESC""", (prospect_id,)
             ).fetchall()]
-            domains = {urlparse(item["source_url"]).netloc.casefold() for item in prospect["evidence"]}
+            fit_evidence = _fit_evidence(prospect["evidence"])
+            domains = {
+                urlparse(item["source_url"]).netloc.casefold()
+                for item in fit_evidence
+            }
+            domains.discard("")
             for candidate in prospect["contact_candidates"]:
                 candidate["recipient_kind"] = (
                     "named_person"
@@ -603,7 +658,7 @@ class PartnerIntelligence:
             tier = _classify_tier(prospect)
             recent_signal = False
             now = datetime.now(timezone.utc)
-            for item in prospect["evidence"]:
+            for item in fit_evidence:
                 published = _parse_date(item.get("published_at"))
                 if published and (now - published).days <= 120:
                     recent_signal = True
@@ -611,9 +666,19 @@ class PartnerIntelligence:
             tier_bonus = {"flagship": 6, "growth": 2, "emerging": 0}[tier]
             recipient_bonus = 4 if named_recipient else (2 if role_inbox_eligible else 0)
             priority_score = min(110, fit_score + tier_bonus + recipient_bonus + (2 if recent_signal else 0))
+            partner_type = _text(prospect.get("partner_type")).lower()
+            score_components = prospect.get("score") or {}
+            mission_component = int(score_components.get("mission_alignment") or 0)
+            editorial_component = int(score_components.get("editorial_connection") or 0)
+            evidence_component = int(score_components.get("evidence_quality") or 0)
+            type_ready = partner_type in ALLOWED_PARTNER_TYPES - {"other"}
+            alignment_ready = mission_component >= 14 and editorial_component >= 10
+            evidence_ready = len(domains) >= 2 and evidence_component >= 8
             recommended = bool(
                 recipient_eligible
-                and len(domains) >= 2
+                and evidence_ready
+                and alignment_ready
+                and type_ready
                 and fit_score >= RECOMMENDED_MIN_FIT
                 and _text(prospect.get("status")).lower() not in {
                     "suppressed", "rejected", "approved", "contacted", "responded", "booked",
@@ -643,6 +708,17 @@ class PartnerIntelligence:
                     )
                 else:
                     reasons.append("Needs a verified recipient")
+            if not type_ready:
+                reasons.append("Classify the partner type before recommending")
+            if not alignment_ready:
+                reasons.append("Needs clearer mission and editorial alignment")
+            if not evidence_ready:
+                if len(domains) < 2:
+                    reasons.append("Needs a second independent source")
+                else:
+                    reasons.append("Needs stronger independent-source evidence")
+            if fit_score < RECOMMENDED_MIN_FIT:
+                reasons.append(f"Fit below recommendation threshold ({RECOMMENDED_MIN_FIT})")
             prospect["tier"] = tier
             prospect["tier_label"] = TIER_LABELS[tier]
             prospect["recipient_kind"] = recipient_kind
@@ -691,6 +767,104 @@ class PartnerIntelligence:
             return score
         finally:
             conn.row_factory = previous_factory
+
+    @staticmethod
+    def _rule_confidence(score: Dict[str, Any]) -> str:
+        evidence_quality = int(score.get("evidence_quality") or 0)
+        mission = int(score.get("mission_alignment") or 0)
+        editorial = int(score.get("editorial_connection") or 0)
+        if evidence_quality >= 8 and mission >= 20 and editorial >= 12:
+            return "high"
+        if evidence_quality >= 4 and mission >= 14:
+            return "medium"
+        return "low"
+
+    def rescore_prospects(self, *, actor: str, dry_run: bool = False) -> Dict[str, Any]:
+        """Recompute transparent rule scores for every prospect, optionally previewing only."""
+        before = self.list_prospects()
+        before_recommended = sum(
+            1 for item in before if (item.get("recommendation") or {}).get("recommended")
+        )
+        summary: Dict[str, Any] = {
+            "dry_run": bool(dry_run),
+            "total": len(before),
+            "changed": 0,
+            "updated": 0,
+            "recommended_before": before_recommended,
+            "recommended_after": None,
+            "items": [],
+        }
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            for prospect in before:
+                prospect_id = int(prospect["id"])
+                score = self._score(
+                    prospect.get("evidence") or [],
+                    prospect.get("partner_type") or "",
+                    prospect.get("website") or "",
+                    prospect.get("contact_email") or "",
+                    contact_name=prospect.get("contact_name") or "",
+                    contact_research=prospect.get("contact_research") or [],
+                    research_summary=prospect.get("research_summary") or "",
+                )
+                confidence = self._rule_confidence(score)
+                old_fit = int(prospect.get("fit_score") or 0)
+                old_confidence = _text(prospect.get("confidence"))
+                old_score = prospect.get("score") or {}
+                old_score_total = int(old_score.get("total") or 0)
+                changed = old_fit != score["total"] or old_confidence != confidence or old_score != score
+                if changed:
+                    summary["changed"] += 1
+                summary["items"].append({
+                    "id": prospect_id,
+                    "organisation_name": _text(prospect.get("organisation_name")),
+                    "partner_type": _text(prospect.get("partner_type")),
+                    "old_fit_score": old_fit,
+                    "new_fit_score": score["total"],
+                    "old_confidence": old_confidence,
+                    "new_confidence": confidence,
+                    "old_score_total": old_score_total,
+                    "new_score_total": score["total"],
+                    "changed": changed,
+                })
+                if not dry_run:
+                    conn.execute(
+                        """UPDATE partner_prospects
+                           SET fit_score = ?, score_json = ?, confidence = ?,
+                               updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1
+                           WHERE id = ?""",
+                        (score["total"], json.dumps(score, sort_keys=True), confidence, prospect_id),
+                    )
+                    if changed:
+                        self.database._append_audit_event_conn(
+                            conn,
+                            entity_type="partner_prospect",
+                            entity_id=prospect_id,
+                            event_type="prospect_rescored",
+                            actor=actor,
+                            source="partner_intelligence",
+                            before={"fit_score": old_fit, "confidence": old_confidence, "score": old_score},
+                            after={"fit_score": score["total"], "confidence": confidence, "score": score},
+                        )
+                    summary["updated"] += 1
+            if not dry_run:
+                conn.commit()
+        if not dry_run:
+            after = self.list_prospects()
+            summary["recommended_after"] = sum(
+                1 for item in after if (item.get("recommendation") or {}).get("recommended")
+            )
+            tier_counts: Dict[str, int] = {}
+            fit_buckets = {"0-49": 0, "50-69": 0, "70-84": 0, "85+": 0}
+            for item in after:
+                tier = _text(item.get("tier")) or "unknown"
+                tier_counts[tier] = tier_counts.get(tier, 0) + 1
+                fit = int(item.get("fit_score") or 0)
+                bucket = "0-49" if fit < 50 else "50-69" if fit < 70 else "70-84" if fit < 85 else "85+"
+                fit_buckets[bucket] += 1
+            summary["tier_counts_after"] = tier_counts
+            summary["fit_buckets_after"] = fit_buckets
+        return summary
 
     def recommended_prospects(
         self, prospects: Optional[List[Dict[str, Any]]] = None
@@ -797,7 +971,8 @@ class PartnerIntelligence:
                 if url and len(fact) >= 20 and digest not in existing:
                     try:
                         self.add_evidence(prospect_id, {
-                            "source_url": url, "source_title": source.get("title") or url, "fact_text": fact
+                            "source_url": url, "source_title": source.get("title") or url, "fact_text": fact,
+                            "provider": "public_web", "evidence_type": "public_web_result", "confidence": "medium",
                         }, actor=actor)
                         existing.add(digest)
                     except PartnerIntelligenceError:

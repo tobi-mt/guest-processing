@@ -67,3 +67,28 @@ def test_asset_references_are_not_treated_as_contacts(monkeypatch):
     result = PublicSourceClient(session=AssetSession()).first_party("Hope Press", "https://hope.example")
     assert {item.contact_email for item in result.contacts} == {"hello@hope.example"}
     assert not is_plausible_contact_email("ecom-swiper@11.0.5.js")
+
+
+def test_first_party_evidence_ignores_script_and_style_content(monkeypatch):
+    class ScriptSession(FakeSession):
+        def get(self, url, **kwargs):
+            if "robots.txt" in url:
+                return FakeResponse(text="User-agent: *\nAllow: /", content_type="text/plain")
+            return FakeResponse(
+                text=(
+                    "<html><head><title>Hope Press</title>"
+                    "<style>.hidden{color:red}</style>"
+                    "<script>var secretRuntimeText = 'do not index this';</script>"
+                    "</head><body>"
+                    "<p>Hope Press publishes evidence-led books about resilience, purpose, relationships, and personal growth.</p>"
+                    "</body></html>"
+                ),
+                content_type="text/html",
+            )
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))])
+    result = PublicSourceClient(session=ScriptSession()).first_party("Hope Press", "https://hope.example")
+    assert result.evidence
+    assert "Hope Press publishes evidence-led books" in result.evidence[0].fact_text
+    assert "secretRuntimeText" not in result.evidence[0].fact_text
+    assert ".hidden" not in result.evidence[0].fact_text
