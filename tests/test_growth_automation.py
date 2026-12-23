@@ -546,3 +546,41 @@ def test_amplification_worker_holds_substack_step_up_in_queue(temp_db, monkeypat
         ).fetchone()
     assert row[0] == "queued" and row[1] == ""
     assert row[2] == "" and row[3] is not None
+
+
+def test_amplification_refresh_public_links_rewrites_only_pending_captions(temp_db):
+    from guest_database_manager.content_amplification import ContentAmplification
+
+    with temp_db._connect() as conn:
+        episode_id = conn.execute(
+            "INSERT INTO episodes (guest_name, episode_title) VALUES ('Guest', 'Episode')"
+        ).lastrowid
+        old = f"https://guest-processing-production.up.railway.app/l/{episode_id}/pinterest"
+        for platform, status, key in (
+            ("pinterest", "queued", "links-queued"),
+            ("threads", "failed", "links-failed"),
+            ("facebook", "sent", "links-sent"),
+        ):
+            conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, idempotency_key, status)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (episode_id, platform, f"amplify_episode_{episode_id}", f"Listen: {old}", key, status),
+            )
+        conn.commit()
+
+    amplifier = ContentAmplification(temp_db.db_path)
+    assert amplifier.refresh_public_links("https://go.mirrortalkpodcast.com/") == 2
+    new = f"https://go.mirrortalkpodcast.com/l/{episode_id}/pinterest"
+    with temp_db._connect() as conn:
+        rows = {
+            str(row[0]): str(row[1])
+            for row in conn.execute(
+                "SELECT platform, text FROM amplification_posts WHERE episode_id=?",
+                (episode_id,),
+            ).fetchall()
+        }
+    assert rows["pinterest"] == f"Listen: {new}"
+    assert rows["threads"] == f"Listen: {new}"
+    assert old in rows["facebook"]
+    assert amplifier.refresh_public_links("https://go.mirrortalkpodcast.com/") == 0

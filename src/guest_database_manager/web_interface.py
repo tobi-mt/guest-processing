@@ -1832,6 +1832,10 @@ class GuestWebService:
                 try:
                     current = self.content_amplification.autopublish_settings()
                     try:
+                        self.content_amplification.refresh_public_links(public_base_url)
+                    except Exception:
+                        logger.exception("Amplification public link refresh failed")
+                    try:
                         self.content_amplification.recover_stale_sending_posts(limit=50)
                     except Exception:
                         logger.exception("Stale amplification publishing recovery failed")
@@ -2274,6 +2278,10 @@ class GuestWebService:
                 except Exception as exc:
                     cycle_error = str(exc)
                     logger.exception("Social Studio auto-schedule pass failed")
+                try:
+                    self.social_studio.refresh_public_links(self._service_public_url())
+                except Exception:
+                    logger.exception("Social Studio public link refresh failed")
                 try:
                     if self._first_party_account_credentials("linkedin"):
                         self.social_studio.release_holds("linkedin")
@@ -16064,6 +16072,13 @@ def run_web_interface(
             )
     except Exception:
         logger.exception("Pre-deploy backup retention failed")
+    try:
+        service = GuestWebRequestHandler.service
+        public_base = service._service_public_url()
+        service.content_amplification.refresh_public_links(public_base)
+        service.social_studio.refresh_public_links(public_base)
+    except Exception:
+        logger.exception("Startup public link refresh failed")
     GuestWebRequestHandler.service.start_outbox_worker()
     GuestWebRequestHandler.service.start_learning_worker()
     GuestWebRequestHandler.service.start_transcript_worker()

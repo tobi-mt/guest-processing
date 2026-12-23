@@ -64,7 +64,7 @@ from guest_database_manager.social_ai import (
     save_cached_ai_copy,
     social_copy_ai_enabled,
 )
-from guest_database_manager.social_text import clean_post_text, plain_line
+from guest_database_manager.social_text import clean_post_text, plain_line, refresh_public_links
 
 
 def _text(value: Any) -> str:
@@ -2033,6 +2033,37 @@ class ContentAmplification:
                 )
                 conn.commit()
                 return int(cursor.rowcount or 0)
+        return int(_retry_locked(write) or 0)
+
+    def refresh_public_links(self, public_base_url: str = "") -> int:
+        """Point queued amplification captions at the configured public origin."""
+        base = _text(public_base_url)
+        if not base.startswith("https://"):
+            return 0
+        legacy = "guest-processing-production.up.railway.app"
+
+        def write() -> int:
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """SELECT id, text FROM amplification_posts
+                       WHERE status IN ('queued', 'failed') AND text LIKE ?""",
+                    (f"%{legacy}%",),
+                ).fetchall()
+                changed = 0
+                for row in rows:
+                    updated = refresh_public_links(row["text"], base)
+                    if updated == row["text"]:
+                        continue
+                    cursor = conn.execute(
+                        """UPDATE amplification_posts SET text=?
+                           WHERE id=? AND status IN ('queued', 'failed')""",
+                        (updated, int(row["id"])),
+                    )
+                    changed += int(cursor.rowcount or 0)
+                conn.commit()
+            return changed
+
         return int(_retry_locked(write) or 0)
 
     def recent_posts_for_reconciliation(self, *, limit: int = 10) -> list[Dict[str, Any]]:

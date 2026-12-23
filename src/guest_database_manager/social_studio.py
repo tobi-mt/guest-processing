@@ -21,12 +21,15 @@ from guest_database_manager.scheduling_intelligence import (
     release_window as shared_release_window,
     to_utc,
 )
-from guest_database_manager.social_text import clean_post_text, plain_line
+from guest_database_manager.social_text import clean_post_text, plain_line, refresh_public_links
 
-PUBLIC_BASE = (
-    os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
-    or "https://guest-processing-production.up.railway.app"
-)
+DEFAULT_PUBLIC_BASE = "https://guest-processing-production.up.railway.app"
+
+
+def _public_base() -> str:
+    return os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/") or DEFAULT_PUBLIC_BASE
+
+
 LISTEN_FALLBACK = "https://mirrortalkpodcast.com/listen/"
 
 ACTIVE_PLATFORMS = (
@@ -229,7 +232,7 @@ class SocialStudio:
         if category:
             tags.append(_hashtag(category))
         guest_line = f"with {guest}" if guest else "A Mirror Talk conversation"
-        link = f"{PUBLIC_BASE}/l/{episode_id}/{{platform}}" if episode_id else LISTEN_FALLBACK
+        link = f"{_public_base()}/l/{episode_id}/{{platform}}" if episode_id else LISTEN_FALLBACK
 
         drafts: Dict[str, str] = {}
         for platform in PLATFORM_LIMITS:
@@ -753,6 +756,31 @@ class SocialStudio:
             "platform": str(row["platform"]),
             "scheduled_for": now,
         }
+
+    def refresh_public_links(self, public_base_url: str = "") -> int:
+        """Point unpublished clip captions at the configured public origin."""
+        base = _clean(public_base_url) or _public_base()
+        legacy = "guest-processing-production.up.railway.app"
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT id, text FROM social_clip_posts
+                   WHERE status IN ('scheduled', 'failed') AND text LIKE ?""",
+                (f"%{legacy}%",),
+            ).fetchall()
+            changed = 0
+            for row in rows:
+                updated = refresh_public_links(row["text"], base)
+                if updated == row["text"]:
+                    continue
+                cursor = conn.execute(
+                    """UPDATE social_clip_posts SET text=?
+                       WHERE id=? AND status IN ('scheduled', 'failed')""",
+                    (updated, int(row["id"])),
+                )
+                changed += int(cursor.rowcount or 0)
+            conn.commit()
+        return changed
 
     def recent_posted(self, *, limit: int = 20) -> list[Dict[str, Any]]:
         with connect_database(self.db_path) as conn:

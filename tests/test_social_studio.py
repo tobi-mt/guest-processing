@@ -327,3 +327,73 @@ def test_schedule_assigns_a_copy_experiment_arm(temp_db):
     assert rows["bluesky"][0] == "default"
     assert rows["instagram"][0] in {"short_cta", "long_cta"}
     assert "link in bio" in rows["instagram"][1].lower()
+
+
+def test_refresh_public_links_rewrites_only_unpublished_clip_captions(temp_db, monkeypatch):
+    from guest_database_manager.db_connection import connect_database
+
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [{
+            "source_filename": "GD - Links.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Link topic",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_links",
+        }],
+        actor="test",
+    )
+    clip_id = studio.library()["clips"][0]["id"]
+    studio.schedule_clip(
+        clip_id, platforms=["threads"],
+        scheduled_for=datetime.now(timezone.utc) + timedelta(hours=1), actor="test",
+    )
+    old = f"https://guest-processing-production.up.railway.app/l/{episode_id}/threads"
+    new = f"https://go.mirrortalkpodcast.com/l/{episode_id}/threads"
+    with connect_database(temp_db.db_path) as conn:
+        scheduled_id = conn.execute(
+            "SELECT id FROM social_clip_posts WHERE clip_id=? AND platform='threads'",
+            (clip_id,),
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE social_clip_posts SET text=? WHERE id=?",
+            (f"Listen: {old}\n\n#MirrorTalk", scheduled_id),
+        )
+        failed_id = conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, attempts, idempotency_key)
+               VALUES (?, 'threads', ?, '2026-12-22T00:00:00+00:00', 'failed', 3, 'links-failed')""",
+            (clip_id, f"Listen: {old}"),
+        ).lastrowid
+        posted_id = conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, attempts, idempotency_key)
+               VALUES (?, 'threads', ?, '2026-12-21T00:00:00+00:00', 'posted', 1, 'links-posted')""",
+            (clip_id, f"Listen: {old}"),
+        ).lastrowid
+        conn.commit()
+
+    assert studio.refresh_public_links("https://go.mirrortalkpodcast.com/") == 2
+    with connect_database(temp_db.db_path) as conn:
+        texts = {
+            int(row[0]): str(row[1])
+            for row in conn.execute(
+                "SELECT id, text FROM social_clip_posts WHERE id IN (?, ?, ?)",
+                (scheduled_id, failed_id, posted_id),
+            ).fetchall()
+        }
+    assert texts[int(scheduled_id)] == f"Listen: {new}\n\n#MirrorTalk"
+    assert texts[int(failed_id)] == f"Listen: {new}"
+    assert old in texts[int(posted_id)]
+    assert studio.refresh_public_links("https://go.mirrortalkpodcast.com/") == 0
+
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.com")
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        clip = dict(conn.execute("SELECT * FROM social_clips WHERE id=?", (clip_id,)).fetchone())
+    drafts = studio.clip_drafts(clip)
+    assert f"https://go.mirrortalkpodcast.com/l/{episode_id}/threads" in drafts["threads"]
+    assert "guest-processing-production.up.railway.app" not in drafts["threads"]
