@@ -215,8 +215,26 @@
     const fit = Number(item.fit_score) > 0 ? `Fit ${item.fit_score}/100 · ` : '';
     target.innerHTML = `<div><p class="eyebrow">Next best action · ${escape(stageLabel[stage])}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(why)}</p><p class="field-hint">${escape(fit)}${escape(item.research_summary || 'Research is still being gathered.')}</p></div><div class="partner-next-actions"><button class="primary-button" type="button" data-next-step="${item.id}" data-next-action="${step.action}">${escape(step.label)}</button><button class="ghost-button" type="button" data-skip-next="${item.id}">Skip for now</button></div>`;
   }
+  function openPitchReview(prospectId) {
+    let card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
+    if (!card) return;
+    if (card.hidden) {
+      // The user explicitly asked to review this pitch. Clear only filters hiding it.
+      setActiveStage('all');
+      filterProspects();
+      card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
+      if (card && card.hidden) {
+        showAllPartners();
+        card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
+      }
+    }
+    if (!card || card.hidden) return;
+    revealProspect(prospectId);
+    card.scrollIntoView({block: 'start', behavior: 'auto'});
+    setWorkflowStatus('Pitch opened for review.', 'success');
+  }
   async function runNextStep(button, prospectId, action) {
-    if (action === 'open') { revealProspect(prospectId); return; }
+    if (action === 'open') { openPitchReview(prospectId); return; }
     if (button?.disabled) return;
     const config = nextStepMessages[action] || {button: 'Working…', status: 'Working on this partner…', success: 'Next step completed.'};
     const card = button?.closest('.partner-card') || document.querySelector(`[data-prospect-id="${prospectId}"]`);
@@ -231,7 +249,7 @@
         const templateId = latestTemplates[0]?.id;
         if (!templateId) { revealProspect(prospectId); return; }
         await request(`/api/partners/${prospectId}/draft`, {method:'POST', body:JSON.stringify({template_id: templateId, tone:'warm'})});
-      } else { revealProspect(prospectId); return; }
+      } else { openPitchReview(prospectId); return; }
       $('#message').textContent = config.success;
       setWorkflowStatus(config.success, 'success');
       await reloadAndReveal(prospectId, {clearFilters:false, focusSelector: config.focusSelector || ''});
