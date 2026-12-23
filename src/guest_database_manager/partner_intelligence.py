@@ -2537,7 +2537,7 @@ class PartnerIntelligence:
             return {"recorded": True, "id": int(cursor.lastrowid), "event_type": kind, "target_url": target_url}
 
     def outreach_html(self, outbox_id: int, body: str) -> str:
-        """Render a partner outreach plain-text email to styled HTML with tracked links and an open pixel."""
+        """Render partner outreach as a clean, human-style HTML email with tracked links and an open pixel."""
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
             draft = conn.execute(
@@ -2549,7 +2549,18 @@ class PartnerIntelligence:
         if not draft:
             return ""
         draft_id = int(draft["id"])
+        base = self.public_base_url().rstrip("/")
         link_pattern = re.compile(r"https?://[^\s<>\"']+")
+
+        def link_label(href: str, line: str) -> str:
+            if href.rstrip("/").casefold() == base.casefold():
+                return "Mirror Talk"
+            if "/listen/" in href:
+                title_match = re.search(r"[“\"]([^”\"]{2,90})[”\"]", line)
+                if title_match:
+                    return f"listen to “{title_match.group(1).strip()}”"
+                return "listen to a related conversation"
+            return "this link"
 
         def render_line(line: str) -> str:
             pieces: List[str] = []
@@ -2561,17 +2572,21 @@ class PartnerIntelligence:
                 pieces.append(html_escape(line[cursor:match.start()]))
                 tracked = self.tracking_url("click", draft_id, int(outbox_id), target=href)
                 pieces.append(
-                    f'<a href="{html_escape(tracked, quote=True)}" style="color:#b45309;text-decoration:underline;">'
-                    f'{html_escape(href)}</a>'
+                    f'<a href="{html_escape(tracked, quote=True)}" '
+                    'style="color:#1a5fb4;text-decoration:underline;">'
+                    f'{html_escape(link_label(href, line))}</a>'
                 )
                 pieces.append(html_escape(trailing))
                 cursor = match.end()
             pieces.append(html_escape(line[cursor:]))
             return "".join(pieces)
 
-        paragraphs = [block for block in str(body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n\n") if block.strip()]
+        paragraphs = [
+            block for block in str(body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
+            if block.strip()
+        ]
         rendered_paragraphs = [
-            '<p style="margin:0 0 15px;font-size:15px;line-height:1.65;color:#2f2520;">'
+            '<p style="margin:0 0 14px;">'
             + "<br>".join(render_line(line) for line in paragraph.split("\n"))
             + "</p>"
             for paragraph in paragraphs
@@ -2582,12 +2597,10 @@ class PartnerIntelligence:
         )
         return (
             '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
-            '<body style="margin:0;padding:24px;background:#f4efe9;">'
-            '<div style="max-width:620px;margin:0 auto;background:#fffaf3;border:1px solid #e5d9cd;'
-            'border-radius:16px;padding:26px;font-family:Arial,Helvetica,sans-serif;">'
+            '<body style="margin:0;padding:0;background:#ffffff;">'
+            '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.6;'
+            'color:#222222;max-width:640px;">'
             + "".join(rendered_paragraphs)
-            + '<p style="margin:20px 0 0;font-size:12px;line-height:1.5;color:#7a6b61;">'
-              'Mirror Talk: Soulful Conversations · Thoughtful conversations, shared with care.</p>'
             + pixel
             + "</div></body></html>"
         )
@@ -2674,10 +2687,20 @@ class PartnerIntelligence:
 
     def _pitch_links_block(self, prospect: Dict[str, Any]) -> str:
         base = self.public_base_url()
-        lines = ["Useful links:", f"• Mirror Talk: {base}"]
-        for title, url in self._relevant_episode_links(prospect):
-            lines.append(f"• Related listening — {title}: {url}")
-        return "\n".join(lines)
+        episodes = self._relevant_episode_links(prospect)
+        if not episodes:
+            return f"If useful, you can find Mirror Talk at {base}."
+        if len(episodes) == 1:
+            title, url = episodes[0]
+            return (
+                f"If useful, you can find Mirror Talk at {base}. "
+                f"You can also listen to a related conversation, “{title}”, here: {url}."
+            )
+        (title1, url1), (title2, url2) = episodes
+        return (
+            f"If useful, you can find Mirror Talk at {base}. "
+            f"You can also listen to “{title1}” ({url1}) or “{title2}” ({url2})."
+        )
 
     @staticmethod
     def _strip_outline_offers(body: str) -> str:
@@ -2717,11 +2740,15 @@ class PartnerIntelligence:
 
     def _finalize_pitch_body(self, body: str, prospect: Optional[Dict[str, Any]]) -> str:
         clean = self._strip_outline_offers(body)
-        clean = re.sub(
-            r"(?ims)\n*Useful links:\n(?:[•\-].*\n?)*",
-            "\n",
-            clean,
-        ).strip()
+        # Remove any previously generated link paragraph so repeated polishing is idempotent.
+        paragraphs = []
+        for paragraph in clean.split("\n\n"):
+            lowered = paragraph.casefold()
+            if "useful links:" in lowered or "you can find mirror talk at" in lowered:
+                continue
+            if paragraph.strip():
+                paragraphs.append(paragraph.strip())
+        clean = "\n\n".join(paragraphs).strip()
         if prospect:
             clean = self._insert_before_signoff(clean, self._pitch_links_block(prospect))
         return re.sub(r"\n{3,}", "\n\n", clean).strip()
@@ -2744,7 +2771,11 @@ class PartnerIntelligence:
                 "subject": _text(row["subject"]),
                 "changed": changed,
                 "removed_outline_offer": "outline" in _text(row["body"]).casefold() and "outline" not in updated_body.casefold(),
-                "added_links": "Useful links:" in updated_body and "Useful links:" not in _text(row["body"]),
+                "added_links": (
+                    "you can find mirror talk at" in updated_body.casefold()
+                    and "you can find mirror talk at" not in _text(row["body"]).casefold()
+                    and "useful links:" not in _text(row["body"]).casefold()
+                ),
             })
             if changed and not dry_run:
                 with self.database._connect() as conn:

@@ -79,10 +79,10 @@ def test_professional_pitch_removes_outline_offer_and_adds_relevant_links(tmp_pa
     for draft in drafted["drafts"]:
         body = draft["body"]
         assert "outline" not in body.casefold()
-        assert "Useful links:" in body
+        assert "you can find Mirror Talk at" in body
         assert "https://go.mirrortalkpodcast.example" in body
         assert "/listen/" in body
-        assert body.index("Useful links:") < body.index("Warmly,")
+        assert body.index("you can find Mirror Talk at") < body.index("Warmly,")
 
 
 def test_polish_existing_drafts_cleans_unapproved_drafts_safely(tmp_path: Path, monkeypatch):
@@ -104,7 +104,7 @@ def test_polish_existing_drafts_cleans_unapproved_drafts_safely(tmp_path: Path, 
     refreshed = service.partner_intelligence.get_prospect(prospect["id"])
     body = next(draft["body"] for draft in refreshed["drafts"] if draft["id"] == draft_id)
     assert "outline" not in body.casefold()
-    assert "Useful links:" in body
+    assert "you can find Mirror Talk at" in body
     events = service.database.list_audit_events("partner_pitch", draft_id)
     assert any(event["event_type"] == "pitch_polished" for event in events)
 
@@ -121,6 +121,10 @@ def test_partner_email_tracking_records_opens_and_clicks_without_personal_data(t
     html = service.partner_intelligence.outreach_html(outbox_id, body)
     assert "/api/partner-outreach/track/open" in html
     assert "/api/partner-outreach/track/click" in html
+    assert ">Mirror Talk</a>" in html
+    assert "listen to" in html
+    assert "background:#f4efe9" not in html
+    assert "Thoughtful conversations, shared with care" not in html
 
     engine = service.partner_intelligence
     open_url = engine.tracking_url("open", draft_id, outbox_id)
@@ -170,4 +174,4 @@ def test_outbox_delivery_uses_tracked_partner_html(tmp_path: Path, monkeypatch):
     assert result["sent"] == 1
     assert "/api/partner-outreach/track/open" in captured["html_body"]
     assert "/api/partner-outreach/track/click" in captured["html_body"]
-    assert "Useful links:" in captured["body"]
+    assert "you can find Mirror Talk at" in captured["body"]
