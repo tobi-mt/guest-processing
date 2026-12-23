@@ -270,3 +270,86 @@ button.is-busy::before {
   .partner-outreach-outcome { align-items: stretch; }
   .partner-outreach-outcome > button { width: 100%; }
 }
+
+/* Partner outreach engagement overview */
+.partner-overview-body { margin-top: 1rem; display: grid; gap: 1rem; }
+.partner-overview-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 0.65rem;
+}
+.partner-overview-kpi {
+  padding: 0.75rem 0.8rem;
+  border: 1px solid rgba(255, 244, 232, 0.14);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+}
+.partner-overview-kpi span {
+  display: block;
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.partner-overview-kpi strong {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 1.35rem;
+  color: #fff8ef;
+}
+.partner-overview-kpi small { color: var(--muted); }
+.partner-overview-columns {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+.partner-overview-block {
+  border: 1px solid rgba(255, 244, 232, 0.12);
+  border-radius: 14px;
+  padding: 0.85rem;
+  background: rgba(0, 0, 0, 0.12);
+  min-width: 0;
+}
+.partner-overview-block h3 { margin: 0 0 0.6rem; }
+.partner-overview-table-wrap { overflow-x: auto; max-width: 100%; }
+.partner-overview-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+.partner-overview-table th,
+.partner-overview-table td {
+  padding: 0.55rem 0.5rem;
+  border-bottom: 1px solid rgba(255, 244, 232, 0.1);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.partner-overview-table th {
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.partner-overview-table td a { color: #ffb38a; overflow-wrap: anywhere; }
+.partner-overview-sub { display: block; color: var(--muted); font-size: 0.76rem; }
+.partner-overview-event-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+}
+.partner-overview-event-list li {
+  padding: 0.5rem 0.6rem;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  .partner-overview-table th,
+  .partner-overview-table td { padding: 0.45rem 0.35rem; font-size: 0.78rem; }
+}

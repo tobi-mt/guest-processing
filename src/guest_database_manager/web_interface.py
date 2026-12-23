@@ -3809,6 +3809,7 @@ class GuestWebService:
             "pitch_performance": self.partner_intelligence.pitch_performance(),
             "quality_summary": self.partner_intelligence.quality_summary(),
             "outcome_summary": self.partner_intelligence.outcome_summary(),
+            "outreach_overview": self.partner_intelligence.outreach_overview(),
         }
 
     def list_partner_suggestions(self) -> Dict[str, Any]:
@@ -3875,6 +3876,9 @@ class GuestWebService:
 
     def record_partner_quality_review(self, draft_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
         return self.partner_intelligence.record_quality_review(draft_id, payload, actor=actor)
+
+    def partner_outreach_overview(self) -> Dict[str, Any]:
+        return self.partner_intelligence.outreach_overview()
 
     def polish_partner_drafts(self, *, actor: str, dry_run: bool = False) -> Dict[str, Any]:
         return self.partner_intelligence.polish_existing_drafts(actor=actor, dry_run=dry_run)
@@ -12579,6 +12583,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
                 return
             self._send_json(HTTPStatus.OK, self.service.partner_discovery_status())
+            return
+
+        if request_path == "/api/partners/outreach/overview":
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            self._send_json(HTTPStatus.OK, self.service.partner_outreach_overview())
             return
 
         if request_path == "/api/partners/suggestions":

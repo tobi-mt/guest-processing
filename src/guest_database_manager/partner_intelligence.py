@@ -2798,3 +2798,151 @@ class PartnerIntelligence:
             "dry_run": bool(dry_run), "total_drafts": len(rows),
             "changed": len(changed_ids), "changed_ids": changed_ids, "items": items[:100],
         }
+
+    def outreach_overview(self) -> Dict[str, Any]:
+        """Aggregate partner-email delivery, open, click, and link performance overview."""
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            drafts = [dict(row) for row in conn.execute(
+                """SELECT p.id AS prospect_id, p.organisation_name, p.contact_name, p.contact_email,
+                          p.status AS prospect_status, d.id AS draft_id, d.subject, d.body,
+                          d.approved_at, d.outbox_id, o.status AS outbox_status, o.attempts,
+                          o.created_at AS queued_at, o.sent_at, o.last_error, o.delivery_status
+                   FROM partner_pitch_drafts d
+                   JOIN partner_prospects p ON p.id = d.prospect_id
+                   LEFT JOIN email_outbox o ON o.id = d.outbox_id
+                   WHERE d.status = 'approved' OR d.outbox_id IS NOT NULL
+                   ORDER BY COALESCE(o.sent_at, o.created_at, d.approved_at, '') DESC, d.id DESC"""
+            ).fetchall()]
+            event_rows = [dict(row) for row in conn.execute(
+                """SELECT pitch_draft_id, event_type, COUNT(*) AS n, MAX(created_at) AS last_at
+                   FROM partner_outreach_events GROUP BY pitch_draft_id, event_type"""
+            ).fetchall()]
+            click_rows = [dict(row) for row in conn.execute(
+                """SELECT target_url, COUNT(*) AS clicks, COUNT(DISTINCT prospect_id) AS unique_prospects,
+                          MAX(created_at) AS last_clicked_at
+                   FROM partner_outreach_events
+                   WHERE event_type = 'click' AND TRIM(target_url) != ''
+                   GROUP BY target_url ORDER BY clicks DESC, last_clicked_at DESC"""
+            ).fetchall()]
+            draft_clicks = [dict(row) for row in conn.execute(
+                """SELECT pitch_draft_id, target_url, COUNT(*) AS clicks, MAX(created_at) AS last_clicked_at
+                   FROM partner_outreach_events
+                   WHERE event_type = 'click' AND TRIM(target_url) != ''
+                   GROUP BY pitch_draft_id, target_url"""
+            ).fetchall()]
+            outcome_rows = [dict(row) for row in conn.execute(
+                """SELECT prospect_id, outcome, notes, created_at FROM partner_outreach_outcomes
+                   ORDER BY id ASC"""
+            ).fetchall()]
+            recent_events = [dict(row) for row in conn.execute(
+                """SELECT e.event_type, e.target_url, e.created_at, p.id AS prospect_id,
+                          p.organisation_name, d.subject
+                   FROM partner_outreach_events e
+                   JOIN partner_prospects p ON p.id = e.prospect_id
+                   LEFT JOIN partner_pitch_drafts d ON d.id = e.pitch_draft_id
+                   ORDER BY e.id DESC LIMIT 25"""
+            ).fetchall()]
+
+        events_by_draft: Dict[int, Dict[str, Any]] = {}
+        for row in event_rows:
+            draft_id = int(row.get("pitch_draft_id") or 0)
+            slot = events_by_draft.setdefault(draft_id, {"opens": 0, "clicks": 0, "last_at": None})
+            if row.get("event_type") == "open":
+                slot["opens"] = int(row.get("n") or 0)
+            elif row.get("event_type") == "click":
+                slot["clicks"] = int(row.get("n") or 0)
+            slot["last_at"] = row.get("last_at") or slot.get("last_at")
+        clicks_by_draft: Dict[int, List[Dict[str, Any]]] = {}
+        for row in draft_clicks:
+            clicks_by_draft.setdefault(int(row.get("pitch_draft_id") or 0), []).append({
+                "url": row.get("target_url"), "clicks": int(row.get("clicks") or 0),
+                "last_clicked_at": row.get("last_clicked_at"),
+            })
+        for links in clicks_by_draft.values():
+            links.sort(key=lambda item: (int(item.get("clicks") or 0), str(item.get("last_clicked_at") or "")), reverse=True)
+        latest_outcomes: Dict[int, Dict[str, Any]] = {}
+        for row in outcome_rows:
+            latest_outcomes[int(row.get("prospect_id") or 0)] = {
+                "outcome": row.get("outcome"), "notes": row.get("notes"), "created_at": row.get("created_at"),
+            }
+
+        url_re = re.compile(r"https?://[^\s<>\"']+")
+        sent_link_counts: Dict[str, int] = {}
+        email_rows: List[Dict[str, Any]] = []
+        sent = queued = failed = 0
+        total_opens = total_clicks = unique_opens = unique_clicks = 0
+        for row in drafts:
+            draft_id = int(row.get("draft_id") or 0)
+            opens = int(events_by_draft.get(draft_id, {}).get("opens") or 0)
+            clicks = int(events_by_draft.get(draft_id, {}).get("clicks") or 0)
+            total_opens += opens
+            total_clicks += clicks
+            if opens:
+                unique_opens += 1
+            if clicks:
+                unique_clicks += 1
+            status = _text(row.get("outbox_status")).lower()
+            if status == "sent":
+                sent += 1
+                for raw_url in url_re.findall(_text(row.get("body"))):
+                    url = raw_url.rstrip(".,;:!?)]}")
+                    if url:
+                        sent_link_counts[url] = sent_link_counts.get(url, 0) + 1
+            elif status in {"pending", "sending", "retrying"}:
+                queued += 1
+            elif status in {"failed", "dead_letter"}:
+                failed += 1
+            email_rows.append({
+                "prospect_id": int(row.get("prospect_id") or 0),
+                "organisation_name": _text(row.get("organisation_name")),
+                "contact_name": _text(row.get("contact_name")),
+                "contact_email": _text(row.get("contact_email")),
+                "draft_id": draft_id,
+                "subject": _text(row.get("subject")),
+                "outbox_id": row.get("outbox_id"),
+                "outbox_status": status or "not_queued",
+                "attempts": int(row.get("attempts") or 0),
+                "queued_at": row.get("queued_at"),
+                "sent_at": row.get("sent_at"),
+                "delivery_status": _text(row.get("delivery_status")),
+                "last_error": _text(row.get("last_error")),
+                "opens": opens,
+                "clicks": clicks,
+                "last_activity_at": events_by_draft.get(draft_id, {}).get("last_at"),
+                "clicked_urls": clicks_by_draft.get(draft_id, []),
+                "latest_outcome": latest_outcomes.get(int(row.get("prospect_id") or 0)),
+            })
+
+        link_stats: List[Dict[str, Any]] = []
+        clicks_by_url = {row.get("target_url"): row for row in click_rows}
+        for url in sorted(set(sent_link_counts) | set(clicks_by_url), key=lambda value: (
+            -int((clicks_by_url.get(value) or {}).get("clicks") or 0),
+            -int(sent_link_counts.get(value) or 0),
+            str(value),
+        )):
+            click_row = clicks_by_url.get(url) or {}
+            link_stats.append({
+                "url": url,
+                "sent_count": int(sent_link_counts.get(url) or 0),
+                "clicks": int(click_row.get("clicks") or 0),
+                "unique_prospects": int(click_row.get("unique_prospects") or 0),
+                "last_clicked_at": click_row.get("last_clicked_at"),
+            })
+        total_outreach = len(email_rows)
+        return {
+            "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "total_outreach": total_outreach,
+            "sent": sent,
+            "queued": queued,
+            "failed": failed,
+            "total_opens": total_opens,
+            "unique_opens": unique_opens,
+            "total_clicks": total_clicks,
+            "unique_clicks": unique_clicks,
+            "open_rate_pct": round(unique_opens * 100 / sent, 1) if sent else None,
+            "click_rate_pct": round(unique_clicks * 100 / sent, 1) if sent else None,
+            "emails": email_rows,
+            "links": link_stats,
+            "recent_events": recent_events,
+        }

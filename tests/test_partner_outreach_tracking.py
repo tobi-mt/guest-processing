@@ -127,6 +127,7 @@ def test_partner_email_tracking_records_opens_and_clicks_without_personal_data(t
     assert "Thoughtful conversations, shared with care" not in html
 
     engine = service.partner_intelligence
+    service.database.mark_email_outbox_sent(outbox_id, provider_message_id="provider-track-1")
     open_url = engine.tracking_url("open", draft_id, outbox_id)
     open_query = parse_qs(urlparse(open_url).query)
     assert engine.verify_tracking_signature("open", draft_id, outbox_id, open_query["s"][0]) is True
@@ -145,6 +146,21 @@ def test_partner_email_tracking_records_opens_and_clicks_without_personal_data(t
     assert tracking["clicks"] == 1
     assert tracking["clicked_urls"][0]["url"] == target
     assert click_sig
+    overview = engine.outreach_overview()
+    assert overview["sent"] == 1
+    assert overview["total_opens"] == 1
+    assert overview["total_clicks"] == 1
+    assert overview["unique_opens"] == 1
+    assert overview["unique_clicks"] == 1
+    assert overview["open_rate_pct"] == 100.0
+    assert overview["click_rate_pct"] == 100.0
+    assert overview["emails"][0]["opens"] == 1
+    assert overview["emails"][0]["clicks"] == 1
+    link_row = next(row for row in overview["links"] if row["url"] == target)
+    assert link_row["clicks"] == 1
+    assert link_row["unique_prospects"] == 1
+    assert link_row["sent_count"] >= 1
+    assert overview["recent_events"]
 
 
 def test_outbox_delivery_uses_tracked_partner_html(tmp_path: Path, monkeypatch):

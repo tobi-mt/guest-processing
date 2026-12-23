@@ -227,7 +227,7 @@ def test_partner_page_serves_recommendation_styles(monkeypatch, temp_db):
         session, _headers = authenticated_session(monkeypatch, base_url)
         page = session.get(f"{base_url}/partners", timeout=5)
         assert page.status_code == 200
-        assert 'partners.css?v=20261223.4' in page.text
+        assert 'partners.css?v=20261223.8' in page.text
         assert 'id="partner-recommended"' in page.text
         assert 'data-stage-filter="recommended"' in page.text
         styles = session.get(f"{base_url}/static/partners.css", timeout=5)
@@ -471,3 +471,9 @@ def test_partner_tracking_routes_record_open_and_click(monkeypatch, temp_db):
         assert item["outreach"]["tracking"]["opens"] == 1
         assert item["outreach"]["tracking"]["clicks"] == 1
         assert item["outreach"]["tracking"]["clicked_urls"][0]["url"] == target
+        overview_response = session.get(f"{base_url}/api/partners/outreach/overview", timeout=5)
+        assert overview_response.status_code == 200
+        overview = overview_response.json()
+        assert overview["total_opens"] >= 1
+        assert overview["total_clicks"] >= 1
+        assert any(row["url"] == target and row["clicks"] >= 1 for row in overview["links"])

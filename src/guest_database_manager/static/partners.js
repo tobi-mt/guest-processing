@@ -370,6 +370,74 @@
       return `<article class="partner-recommended-card" data-recommended-id="${item.id}"><div class="partner-recommended-topline">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">Fit ${escape(item.fit_score)}/100</span><span class="partner-badge">Priority ${escape(rec.priority_score ?? item.priority_score ?? item.fit_score)}</span></div><p class="eyebrow">${escape(String(item.partner_type || '').replaceAll('_', ' '))} · ${escape(item.tier_label || 'Growth partner')}</p><h3>${escape(item.organisation_name)}</h3>${recipientLine}<p>${escape(item.research_summary || 'Evidence-backed partner opportunity.')}</p>${recommendationReasons(item)}<div class="partner-next-actions"><button class="primary-button" type="button" data-next-step="${item.id}" data-next-action="${escape(step.action)}">${escape(step.label)}</button></div></article>`;
     }).join('');
   }
+  function overviewWhen(value) {
+    if (!value) return '—';
+    let raw = String(value);
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)) raw = raw.replace(' ', 'T') + 'Z';
+    const date = new Date(raw);
+    return Number.isNaN(date.getTime()) ? raw : date.toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'});
+  }
+  function renderOutreachOverview(data) {
+    const target = $('#partner-outreach-overview-body');
+    if (!target) return;
+    const overview = data.outreach_overview || {};
+    const emails = overview.emails || [];
+    const links = overview.links || [];
+    const recent = overview.recent_events || [];
+    const pct = (value) => value == null ? '—' : `${escape(value)}%`;
+    const statusLabel = (status) => ({
+      sent: 'Sent', pending: 'Queued', sending: 'Sending', retrying: 'Retrying',
+      failed: 'Failed', dead_letter: 'Dead letter', cancelled: 'Cancelled', not_queued: 'Not queued',
+    }[String(status || '').toLowerCase()] || String(status || '').replaceAll('_', ' '));
+    const safeUrl = (value) => /^https?:\/\//i.test(String(value || '')) ? escape(value) : '#';
+    if (!Number(overview.total_outreach || 0)) {
+      target.innerHTML = '<p class="empty-state">No partner emails have been queued or sent yet. Once an approved pitch enters the outbox, opens, link clicks, and link-level performance will appear here.</p>';
+      return;
+    }
+    const kpi = (label, value, hint = '') => `<div class="partner-overview-kpi"><span>${escape(label)}</span><strong>${escape(value)}</strong>${hint ? `<small>${escape(hint)}</small>` : ''}</div>`;
+    const kpis = `<div class="partner-overview-kpis">
+      ${kpi('Sent', overview.sent ?? 0)}
+      ${kpi('Queued / sending', overview.queued ?? 0)}
+      ${kpi('Unique opens', `${overview.unique_opens ?? 0} / ${overview.sent ?? 0}`, `${overview.total_opens ?? 0} total events`)}
+      ${kpi('Unique clickers', `${overview.unique_clicks ?? 0} / ${overview.sent ?? 0}`, `${overview.total_clicks ?? 0} total clicks`)}
+      ${kpi('Open rate', pct(overview.open_rate_pct))}
+      ${kpi('Click rate', pct(overview.click_rate_pct))}
+      ${kpi('Delivery issues', overview.failed ?? 0)}
+    </div>`;
+    const emailRows = emails.length ? emails.slice(0, 30).map((item) => `<tr>
+      <td><strong>${escape(item.organisation_name)}</strong><span class="partner-overview-sub">${escape(item.contact_name || '')}${item.contact_email ? ` · ${escape(item.contact_email)}` : ''}</span></td>
+      <td>${escape(item.subject || '—')}<span class="partner-overview-sub">${escape(statusLabel(item.outbox_status))}${item.sent_at ? ` · sent ${escape(overviewWhen(item.sent_at))}` : item.queued_at ? ` · queued ${escape(overviewWhen(item.queued_at))}` : ''}${item.last_error ? ` · ${escape(item.last_error)}` : ''}</span></td>
+      <td>${escape(item.opens ?? 0)}</td>
+      <td>${escape(item.clicks ?? 0)}</td>
+      <td>${escape(String(item.latest_outcome?.outcome || 'Not recorded').replaceAll('_', ' '))}</td>
+    </tr>`).join('') : '<tr><td colspan="5">No outreach records yet.</td></tr>';
+    const linkRows = links.length ? links.slice(0, 40).map((link) => `<tr>
+      <td><a href="${safeUrl(link.url)}" target="_blank" rel="noopener">${escape(link.url)}</a></td>
+      <td>${escape(link.sent_count ?? 0)}</td>
+      <td>${escape(link.clicks ?? 0)}</td>
+      <td>${escape(link.unique_prospects ?? 0)}</td>
+      <td>${escape(overviewWhen(link.last_clicked_at))}</td>
+    </tr>`).join('') : '<tr><td colspan="5">No tracked links in sent emails yet.</td></tr>';
+    const events = recent.length ? `<div class="partner-overview-block"><h3>Recent engagement</h3><ul class="partner-overview-event-list">${recent.slice(0, 12).map((event) => `<li><strong>${escape(event.event_type === 'click' ? 'Link click' : 'Email open')}</strong> · ${escape(event.organisation_name || '')} · ${escape(overviewWhen(event.created_at))}${event.target_url ? `<br><a href="${safeUrl(event.target_url)}" target="_blank" rel="noopener">${escape(event.target_url)}</a>` : ''}</li>`).join('')}</ul></div>` : '';
+    target.innerHTML = `${kpis}
+      <div class="partner-overview-columns">
+        <div class="partner-overview-block">
+          <h3>Sent emails &amp; partner engagement</h3>
+          <div class="partner-overview-table-wrap"><table class="partner-overview-table">
+            <thead><tr><th>Partner / recipient</th><th>Status &amp; subject</th><th>Opens</th><th>Clicks</th><th>Outcome</th></tr></thead>
+            <tbody>${emailRows}</tbody>
+          </table></div>
+        </div>
+        <div class="partner-overview-block">
+          <h3>Links sent &amp; link clicks</h3>
+          <div class="partner-overview-table-wrap"><table class="partner-overview-table">
+            <thead><tr><th>Link</th><th>Sent</th><th>Clicks</th><th>People</th><th>Last click</th></tr></thead>
+            <tbody>${linkRows}</tbody>
+          </table></div>
+        </div>
+      </div>
+      ${events}`;
+  }
   async function load() {
     const [data, suggestionData, engine] = await Promise.all([request('/api/partners'), request('/api/partners/suggestions'), request('/api/partners/engine/status')]);
     latestProspects = data.prospects || [];
@@ -387,6 +455,7 @@
     );
     renderEngineStatus(engine);
     renderRecommended(data);
+    renderOutreachOverview(data);
     const reach = data.reach_proof || {};
     const formatCount = (value) => Number(value || 0).toLocaleString();
     const reachSummary = reach.lifetime_downloads_plays_views
