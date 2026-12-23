@@ -3619,7 +3619,7 @@ class GuestWebService:
         reach_proof = self.get_partner_reach_proof()
         query_text = _normalize_text(query).casefold()
         active_stage = _normalize_text(stage).lower()
-        if active_stage not in {"contact", "research", "sources", "pitch", "recommended"}:
+        if active_stage not in {"contact", "research", "sources", "pitch", "outreach", "recommended"}:
             active_stage = "all"
         active_type = _normalize_text(partner_type).lower()
         active_recipient = _normalize_text(recipient).lower()
@@ -3633,7 +3633,7 @@ class GuestWebService:
         if sort_key not in valid_sorts:
             sort_key = "fit"
         confidence_rank = {"high": 3, "medium": 2, "low": 1}
-        stage_rank = {"contact": 0, "research": 1, "sources": 2, "pitch": 3}
+        stage_rank = {"contact": 0, "research": 1, "sources": 2, "pitch": 3, "outreach": 4}
 
         def matches(prospect: Dict[str, Any]) -> bool:
             recommendation = prospect.get("recommendation") or {}
@@ -3763,7 +3763,7 @@ class GuestWebService:
             "flagship": sum(1 for prospect in all_prospects if prospect.get("tier") == "flagship"),
             "stages": {
                 stage: sum(1 for prospect in all_prospects if self._partner_stage(prospect) == stage)
-                for stage in ("contact", "research", "sources", "pitch")
+                for stage in ("contact", "research", "sources", "pitch", "outreach")
             },
             "policy": {
                 "named_recipient_preferred": True,
@@ -3965,6 +3965,8 @@ class GuestWebService:
     @staticmethod
     def _partner_stage(prospect: Dict[str, Any]) -> str:
         """Return the human-facing next step for one partner prospect."""
+        if (prospect.get("outreach") or {}).get("is_outreach"):
+            return "outreach"
         readiness = prospect.get("readiness") or {}
         if readiness.get("needs_recipient") is True and not readiness.get("role_inbox_fallback"):
             return "contact"

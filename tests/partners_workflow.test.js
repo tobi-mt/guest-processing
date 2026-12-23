@@ -138,3 +138,23 @@ test('sortProspects orders by fit, recency, name, confidence, and next step', ()
   assert.deepEqual(sortProspects(items, 'stage').map((item) => item.id), [2, 3, 1]);
   assert.deepEqual(sortProspects(items, 'fit_asc').map((item) => item.id), [1, 3, 2]);
 });
+
+test('approved outreach leaves the active pitch workflow for the Sent / Outreach stage', () => {
+  const outreach = {
+    ...base,
+    contact_name: 'Ava Stone',
+    contact_research: [{}],
+    readiness: {needs_independent_source: false},
+    status: 'approved',
+    outreach: {is_outreach: true, status: 'approved', outbox: {status: 'sent'}},
+  };
+  assert.equal(stageFor(outreach), 'outreach');
+  assert.equal(matchesFilters(outreach, '', 'outreach'), true);
+  assert.equal(matchesFilters(outreach, '', 'pitch'), false);
+  assert.deepEqual(nextStepFor(outreach), {action: 'open', label: 'Outreach status'});
+  const sorted = sortProspects([
+    {...outreach, id: 1, fit_score: 99},
+    {...base, id: 2, contact_name: '', fit_score: 95},
+  ], 'stage');
+  assert.deepEqual(sorted.map((item) => item.id), [2, 1]);
+});

@@ -120,7 +120,7 @@ def test_partner_async_submit_handlers_retain_the_form_reference() -> None:
 
     assert javascript.count("const target = event.currentTarget;") == 2
     assert "event.currentTarget.reset()" not in javascript
-    assert 'partners.js?v=20261223.3' in html
+    assert 'partners.js?v=20261223.4' in html
 
 
 def test_intake_continue_uses_immediate_browser_validation_feedback() -> None:
@@ -536,7 +536,10 @@ def test_partner_recipient_filter_reveals_actions_and_preserves_selected_recipie
     assert 'id="partner-review-queue"' in html
     assert html.index('id="partner-review-queue"') < html.index('id="partner-tools"')
     assert "filterProspects({revealStage:true})" in javascript
-    assert "card.querySelector('.partner-workflow').open = true" in javascript
+    assert "const workflow = card.querySelector('.partner-workflow');" in javascript
+    assert "if (workflow) workflow.open = true;" in javascript
+    assert 'data-stage-filter="outreach"' in html
+    assert "partner-outreach-state" in javascript
     assert 'class="partner-recipient"' in javascript
     assert "async function reloadAndReveal(prospectId" in javascript
     assert "clearFilters:Boolean(changesStage)" in javascript
@@ -548,8 +551,8 @@ def test_partner_recipient_filter_reveals_actions_and_preserves_selected_recipie
     assert "setButtonBusy" in javascript
     assert "button.is-busy" in (STATIC_ROOT / "partners.css").read_text(encoding="utf-8")
     assert "card.scrollIntoView({block:'start', behavior:window.matchMedia" not in javascript
-    assert "partners.css?v=20261223.2" in html
-    assert "partners.js?v=20261223.3" in html
+    assert "partners.css?v=20261223.4" in html
+    assert "partners.js?v=20261223.4" in html
 
 
 def test_growth_dashboard_preserves_zero_values_without_manual_import_ui() -> None:

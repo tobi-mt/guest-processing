@@ -215,3 +215,58 @@ button.is-busy::before {
   .partner-spinner,
   button.is-busy::before { animation: none; }
 }
+
+
+/* Sent / Outreach stage: approval moves the card out of active pitch editing. */
+.partner-outreach-card {
+  border-left-color: rgba(121, 209, 154, 0.7);
+}
+.partner-outreach-state {
+  margin: 0.9rem 0;
+  padding: 0.9rem;
+  border: 1px solid rgba(121, 209, 154, 0.38);
+  border-radius: 14px;
+  background: rgba(46, 125, 79, 0.10);
+}
+.partner-outreach-heading {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.6rem;
+}
+.partner-outreach-heading h4 { margin: 0; }
+.partner-outreach-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.55rem;
+  margin: 0.5rem 0;
+}
+.partner-outreach-meta > div {
+  padding: 0.5rem 0.65rem;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.14);
+}
+.partner-outreach-meta dt {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.partner-outreach-meta dd { margin: 0.2rem 0 0; overflow-wrap: anywhere; }
+.partner-outreach-outcome {
+  display: flex;
+  align-items: end;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  margin-top: 0.75rem;
+}
+.partner-outreach-outcome label { min-width: 190px; }
+.partner-sent-preview { margin-top: 0.7rem; }
+.partner-sent-preview > summary { cursor: pointer; color: var(--muted); font-weight: 700; min-height: 44px; display: flex; align-items: center; }
+.partner-sent-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .partner-outreach-outcome { align-items: stretch; }
+  .partner-outreach-outcome > button { width: 100%; }
+}

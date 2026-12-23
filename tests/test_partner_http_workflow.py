@@ -227,7 +227,7 @@ def test_partner_page_serves_recommendation_styles(monkeypatch, temp_db):
         session, _headers = authenticated_session(monkeypatch, base_url)
         page = session.get(f"{base_url}/partners", timeout=5)
         assert page.status_code == 200
-        assert 'partners.css?v=20261223.2' in page.text
+        assert 'partners.css?v=20261223.4' in page.text
         assert 'id="partner-recommended"' in page.text
         assert 'data-stage-filter="recommended"' in page.text
         styles = session.get(f"{base_url}/static/partners.css", timeout=5)
@@ -341,3 +341,61 @@ def test_partner_quality_review_and_discovery_routes(monkeypatch, temp_db):
         assert run.json()["imported"] == 1
         refreshed = session.get(f"{base_url}/api/partners/discovery/status", timeout=5).json()
         assert refreshed["item_counts"].get("imported") == 1
+
+
+def test_approved_email_moves_to_outreach_stage_and_tracks_delivery(monkeypatch, temp_db):
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv("MIRROR_TALK_DASHBOARD_SESSION_SECRET", "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with running_server(temp_db.db_path) as base_url:
+        session, headers = authenticated_session(monkeypatch, base_url)
+        created = post(session, base_url, "/api/partners", {
+            "organisation_name": "Outreach Press",
+            "website": "https://outreach.example",
+            "contact_name": "Ava Stone",
+            "contact_email": "ava@outreach.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A current resilience and purpose publisher.",
+        }, headers)
+        prospect_id = created.json()["id"]
+        for url, fact in (
+            ("https://outreach.example/news", "Outreach Press announced a new resilience, purpose and faith community book launch."),
+            ("https://publisher.example/outreach", "Independent coverage confirms a current personal growth, wellbeing and faith community programme."),
+        ):
+            assert post(session, base_url, f"/api/partners/{prospect_id}/evidence", {
+                "source_url": url, "source_title": "Coverage", "fact_text": fact,
+            }, headers).status_code == 200
+        assert post(session, base_url, f"/api/partners/{prospect_id}/contact-research", {
+            "contact_name": "Ava Stone",
+            "source_url": "https://outreach.example/team",
+            "source_title": "Team",
+            "fact_text": "Ava Stone leads partnerships at Outreach Press.",
+        }, headers).status_code == 200
+        drafted = post(session, base_url, f"/api/partners/{prospect_id}/draft", {"template_id": "editorial_conversation", "tone": "warm"}, headers)
+        draft_id = next(item["id"] for item in drafted.json()["drafts"] if item["status"] == "draft")
+        queued = post(session, base_url, f"/api/partner-pitches/{draft_id}/approve-handoff", {}, headers)
+        assert queued.status_code == 200
+        outreach = queued.json()["outreach"]
+        assert outreach["is_outreach"] is True
+        assert outreach["outbox"]["status"] == "pending"
+        assert queued.json()["recommendation"]["recommended"] is False
+
+        outreach_list = session.get(f"{base_url}/api/partners", params={"stage": "outreach"}, timeout=5).json()
+        assert [item["id"] for item in outreach_list["prospects"]] == [prospect_id]
+        pitch_list = session.get(f"{base_url}/api/partners", params={"stage": "pitch"}, timeout=5).json()
+        assert prospect_id not in [item["id"] for item in pitch_list["prospects"]]
+        assert outreach_list["recommendation_summary"]["stages"]["outreach"] == 1
+
+        outbox_id = int(outreach["outbox"]["id"])
+        temp_db.mark_email_outbox_sent(outbox_id, provider_message_id="provider-test-1")
+        refreshed = session.get(f"{base_url}/api/partners", params={"stage": "outreach"}, timeout=5).json()["prospects"][0]
+        assert refreshed["outreach"]["outbox"]["status"] == "sent"
+        assert refreshed["outreach"]["outbox"]["sent_at"]
+        outcome = post(session, base_url, f"/api/partners/{prospect_id}/outcomes", {
+            "outcome": "replied", "pitch_draft_id": draft_id, "notes": "Interested in a conversation.",
+        }, headers)
+        assert outcome.status_code == 200
+        assert outcome.json()["outreach"]["latest_outcome"]["outcome"] == "replied"
+        assert outcome.json()["status"] == "responded"

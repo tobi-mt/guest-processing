@@ -669,6 +669,37 @@ class PartnerIntelligence:
             prospect["contact_research"] = [dict(item) for item in conn.execute(
                 "SELECT * FROM partner_contact_research WHERE prospect_id = ? ORDER BY collected_at DESC, id DESC", (prospect_id,)
             ).fetchall()]
+            outreach_statuses = {"approved", "contacted", "responded", "booked", "rejected", "suppressed"}
+            queued_drafts = [draft for draft in prospect["drafts"] if draft.get("outbox_id")]
+            latest_queued = sorted(
+                queued_drafts,
+                key=lambda draft: (str(draft.get("approved_at") or ""), int(draft.get("id") or 0)),
+            )[-1] if queued_drafts else None
+            latest_outcome = conn.execute(
+                "SELECT outcome, notes, created_at FROM partner_outreach_outcomes WHERE prospect_id = ? ORDER BY id DESC LIMIT 1",
+                (prospect_id,),
+            ).fetchone()
+            if _text(prospect.get("status")).lower() in outreach_statuses or latest_queued:
+                outbox = None
+                if latest_queued:
+                    row = conn.execute(
+                        """SELECT id, status, attempts, max_attempts, last_error, created_at, updated_at,
+                                  sent_at, delivery_status, provider_message_id, sent_to, subject
+                           FROM email_outbox WHERE id = ?""",
+                        (int(latest_queued["outbox_id"]),),
+                    ).fetchone()
+                    outbox = dict(row) if row else None
+                prospect["outreach"] = {
+                    "is_outreach": True,
+                    "status": _text(prospect.get("status")).lower(),
+                    "draft_id": int(latest_queued["id"]) if latest_queued else None,
+                    "subject": _text(latest_queued.get("subject")) if latest_queued else "",
+                    "approved_at": latest_queued.get("approved_at") if latest_queued else None,
+                    "outbox": outbox,
+                    "latest_outcome": dict(latest_outcome) if latest_outcome else None,
+                }
+            else:
+                prospect["outreach"] = {"is_outreach": False}
             prospect["contact_candidates"] = [candidate for item in conn.execute(
                 "SELECT * FROM partner_contact_candidates WHERE prospect_id = ? ORDER BY CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC, id DESC", (prospect_id,)
             ).fetchall() if not (candidate := dict(item)).get("contact_email") or is_plausible_contact_email(candidate["contact_email"])]

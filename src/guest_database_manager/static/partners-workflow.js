@@ -1,5 +1,6 @@
 (function exposePartnerWorkflow(root) {
   const stageFor = (item) => {
+    if (item.outreach?.is_outreach) return 'outreach';
     if (item.readiness?.needs_recipient === true && !item.readiness?.role_inbox_fallback) return 'contact';
     if (!String(item.contact_name || '').trim()) return 'contact';
     const needsResearch = typeof item.readiness?.needs_contact_research === 'boolean'
@@ -44,7 +45,7 @@
 
   const sortProspects = (items, sort = 'fit') => {
     const confidenceRank = {high: 3, medium: 2, low: 1};
-    const stageRank = {contact: 0, research: 1, sources: 2, pitch: 3};
+    const stageRank = {contact: 0, research: 1, sources: 2, pitch: 3, outreach: 4};
     const list = [...(items || [])];
     const fit = (item) => Number(item.fit_score || 0);
     const updated = (item) => String(item.updated_at || '');
@@ -87,6 +88,7 @@
 
   const nextStepFor = (item, {hasTemplates = false} = {}) => {
     const stage = stageFor(item);
+    if (stage === 'outreach') return {action: 'open', label: 'Outreach status'};
     if (stage === 'contact') {
       const hasCandidate = (item.contact_candidates || []).some((candidate) => candidate.contact_email);
       return hasCandidate

@@ -3,12 +3,13 @@
   const csrf = () => (document.cookie.split(';').map((v) => v.trim()).find((v) => v.startsWith('dashboard_csrf=')) || '').split('=').slice(1).join('=');
   const escape = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
   const {stageFor, nextStepFor, matchesFilters, sortProspects} = window.PartnerWorkflow;
-  const stageLabel = {contact:'Needs recipient', research:'Needs verification', sources:'Needs evidence', pitch:'Ready to pitch', recommended:'Recommended'};
+  const stageLabel = {contact:'Needs recipient', research:'Needs verification', sources:'Needs evidence', pitch:'Ready to pitch', outreach:'Sent / Outreach', recommended:'Recommended'};
   const stageHelp = {
     contact:'Select the person this partnership should reach.',
     research:'Confirm the recipient’s current role with a public source.',
     sources:'Add a second independent source before drafting.',
     pitch:'Compare grounded pitch variants and approve the best one.',
+    outreach:'Track delivery and record the outreach outcome here — no pitch editing needed.',
   };
   let activeStage = 'all';
   let latestProspects = [];
@@ -85,11 +86,11 @@
     if (button.dataset.selectContact) return {url: `/api/partners/${button.dataset.selectContact}/select-contact`, body: JSON.stringify({candidate_id: Number(button.dataset.candidate)}), busy: 'Choosing…', status: 'Saving this recipient and refreshing the fit score…', success: 'Recipient saved and fit refreshed.'};
     if (button.dataset.selectBestContact) return {url: `/api/partners/${button.dataset.selectBestContact}/select-best-contact`, body: '{}', busy: 'Choosing…', status: 'Saving the best recipient candidate and refreshing the fit score…', success: 'Recipient saved and fit refreshed.'};
     if (button.dataset.selectDraft) return {url: `/api/partner-pitches/${button.dataset.selectDraft}/select`, body: '{}', busy: 'Selecting…', status: 'Selecting this variant and preparing the final send preview…', success: 'Variant selected — the final send preview is ready below.', focusSelector: '.final-pitch-preview'};
-    if (button.dataset.approveHandoff) return {url: `/api/partner-pitches/${button.dataset.approveHandoff}/approve-handoff`, body: '{}', busy: 'Approving…', status: 'Approving this pitch and queueing the email in the outbox…', success: 'Email approved and queued in the reliable outbox.', focusSelector: '.final-pitch-preview'};
-    if (button.dataset.handoff) return {url: `/api/partner-pitches/${button.dataset.handoff}/handoff`, body: '{}', busy: 'Queueing…', status: 'Queueing the approved email in the outbox…', success: 'Approved email queued in the reliable outbox.'};
+    if (button.dataset.approveHandoff) return {url: `/api/partner-pitches/${button.dataset.approveHandoff}/approve-handoff`, body: '{}', busy: 'Approving…', status: 'Approving this pitch and queueing the email in the outbox…', success: 'Email approved and queued — moved to Sent / Outreach.', focusSelector: '.partner-outreach-state', stageAfter: 'outreach'};
+    if (button.dataset.handoff) return {url: `/api/partner-pitches/${button.dataset.handoff}/handoff`, body: '{}', busy: 'Queueing…', status: 'Queueing the approved email in the outbox…', success: 'Approved email queued — moved to Sent / Outreach.', focusSelector: '.partner-outreach-state', stageAfter: 'outreach'};
     if (button.dataset.outcome) {
       const select = document.querySelector(`[data-outcome-select="${button.dataset.outcome}"]`);
-      return {url: `/api/partners/${button.dataset.outcome}/outcomes`, body: JSON.stringify({outcome: select?.value || 'contacted', pitch_draft_id: Number(button.dataset.pitch)}), busy: 'Saving…', status: 'Saving the outreach outcome…', success: 'Outreach outcome saved.'};
+      return {url: `/api/partners/${button.dataset.outcome}/outcomes`, body: JSON.stringify({outcome: select?.value || 'contacted', pitch_draft_id: Number(button.dataset.pitch)}), busy: 'Saving…', status: 'Saving the outreach outcome…', success: 'Outreach outcome saved.', focusSelector: '.partner-outreach-state'};
     }
     return null;
   }
@@ -183,14 +184,15 @@
   function revealProspect(id) {
     const card = document.querySelector(`[data-prospect-id="${id}"]`);
     if (!card) return;
-    card.querySelector('.partner-workflow').open = true;
+    const workflow = card.querySelector('.partner-workflow');
+    if (workflow) workflow.open = true;
   }
   function renderNextAction(prospects) {
     const target = $('#partner-next-action');
     if (!target) return;
     const priority = {contact:0, research:1, sources:2, pitch:3};
     const ranked = prospects
-      .filter((item) => !skippedNext.has(String(item.id)))
+      .filter((item) => !skippedNext.has(String(item.id)) && stageFor(item) !== 'outreach')
       .slice()
       .sort((left, right) => (
         Number(Boolean(right.recommendation?.recommended)) - Number(Boolean(left.recommendation?.recommended))
@@ -241,13 +243,17 @@
       if (button?.isConnected) setButtonBusy(button, false);
     }
   }
-  async function reloadAndReveal(prospectId, {clearFilters = false, focusSelector = ''} = {}) {
+  async function reloadAndReveal(prospectId, {clearFilters = false, focusSelector = '', stageAfter = ''} = {}) {
     const anchorBefore = prospectId ? document.querySelector(`[data-prospect-id="${prospectId}"]`) : null;
     const anchorTopBefore = anchorBefore ? anchorBefore.getBoundingClientRect().top : null;
     const scrollY = window.scrollY;
     const scrollX = window.scrollX;
     if (clearFilters && !prospectId) showAllPartners();
     await load();
+    if (stageAfter && stageAfter !== activeStage) {
+      setActiveStage(stageAfter);
+      filterProspects();
+    }
     let card = prospectId ? document.querySelector(`[data-prospect-id="${prospectId}"]`) : null;
     if (card && card.hidden && clearFilters) {
       // Keep search/type filters if possible; only clear the stage/recipient view that hides the active card.
@@ -381,7 +387,7 @@
     const stretchHtml = stretch.length ? `<section class="partner-lookalike-stretch"><p class="eyebrow">Stretch goal</p><h3>${escape(stretchGoal.label || 'Breakthrough reach')}</h3><p>${escape(stretchGoal.why || '')}</p>${stretchGoal.quality_gate ? `<p class="field-hint">${escape(stretchGoal.quality_gate)}</p>` : ''}<div class="lookalike-grid">${stretch.map(segmentCard).join('')}</div>${(stretchGoal.principles || []).length ? `<ul>${stretchGoal.principles.map((item) => `<li>${escape(item)}</li>`).join('')}</ul>` : ''}</section>` : '';
     $('#partner-lookalikes').innerHTML = (segments.length ? `<div class="lookalike-grid">${segments.map(segmentCard).join('')}</div><p class="field-hint">${escape(lookalikes.source_note || 'Verify every source before adding a prospect.')}</p>` : '<p>No lookalike segments yet. Add or enrich a few prospects first.</p>') + stretchHtml;
     $('#suggestions').innerHTML = suggestionData.suggestions.map((item, index) => `<article class="card"><h3>${escape(item.organisation_name)}</h3><p>${escape(item.research_summary)}</p><p>${item.evidence.length} public sources retained on import.</p><button class="secondary-button" type="button" data-import="${index}">Import for review</button></article>`).join('') || '<p>No current suggestions.</p>';
-    const stageCounts = data.prospects.reduce((counts, item) => { const stage = stageFor(item); counts[stage] += 1; return counts; }, {contact:0, research:0, sources:0, pitch:0});
+    const stageCounts = data.prospects.reduce((counts, item) => { const stage = stageFor(item); counts[stage] += 1; return counts; }, {contact:0, research:0, sources:0, pitch:0, outreach:0});
     const recommendedCount = data.prospects.filter((item) => item.recommendation?.recommended).length;
     $('[data-stage-count="all"]').textContent = data.prospects.length;
     Object.entries(stageCounts).forEach(([stage, count]) => { $(`[data-stage-count="${stage}"]`).textContent = count; });
@@ -393,8 +399,42 @@
       const step = nextStepFor(item, {hasTemplates: latestTemplates.length > 0});
       const activeDrafts = (item.drafts || []).filter((draft) => draft.status !== 'retired');
       const selectedDraft = activeDrafts.find((draft) => draft.selected_at || draft.status === 'approved');
+      const isOutreach = stage === 'outreach';
       let next = '';
-      if (!item.contact_name) {
+      if (isOutreach) {
+        const outreach = item.outreach || {};
+        const outbox = outreach.outbox || {};
+        const outboxLabels = {
+          sent: 'Sent', pending: 'Queued — waiting for outbox worker', sending: 'Sending now',
+          retrying: 'Retrying delivery', failed: 'Delivery failed — needs attention',
+          dead_letter: 'Delivery issue — needs attention', cancelled: 'Cancelled',
+        };
+        const stateText = outbox.status ? (outboxLabels[outbox.status] || outbox.status) : (
+          item.status === 'suppressed' ? 'Opted out / suppressed' : item.status === 'rejected' ? 'Closed / declined' : 'Approved'
+        );
+        const outreachDraft = (item.drafts || []).find((draft) => Number(draft.id) === Number(outreach.draft_id)) || (item.drafts || []).find((draft) => draft.outbox_id);
+        const outSubject = outreach.subject || outreachDraft?.subject || '';
+        const outBody = outreachDraft?.body || '';
+        const latestOutcome = outreach.latest_outcome || {};
+        const outcomeChoices = [['contacted','Contacted'],['replied','Replied'],['meeting','Meeting'],['booked','Booked'],['declined','Declined'],['opted_out','Opted out']];
+        const outcomeOptions = outcomeChoices.map(([value, label]) => `<option value="${value}" ${latestOutcome.outcome === value ? 'selected' : ''}>${label}</option>`).join('');
+        const whenQueued = outbox.created_at ? new Date(outbox.created_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
+        const whenSent = outbox.sent_at ? new Date(outbox.sent_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
+        next = `<section class="partner-outreach-state" aria-label="Outreach status">
+          <div class="partner-outreach-heading"><span class="partner-badge ${outbox.status === 'sent' ? 'is-named' : 'is-role'}">${escape(stateText)}</span><h4>Outreach status</h4></div>
+          <dl class="partner-outreach-meta">
+            <div><dt>Recipient</dt><dd>${escape(item.contact_name || '')}${item.contact_email ? ` &lt;${escape(item.contact_email)}&gt;` : ''}</dd></div>
+            <div><dt>Subject</dt><dd>${escape(outSubject)}</dd></div>
+            <div><dt>Outbox</dt><dd>${outbox.id ? `#${escape(outbox.id)} · ${escape(outbox.attempts ?? 0)} attempt${Number(outbox.attempts || 0) === 1 ? '' : 's'}` : '—'}</dd></div>
+            <div><dt>Queued</dt><dd>${escape(whenQueued || '—')}</dd></div>
+            <div><dt>Sent</dt><dd>${escape(whenSent || '—')}</dd></div>
+            <div><dt>Latest outcome</dt><dd>${escape(String(latestOutcome.outcome || 'Not recorded').replaceAll('_', ' '))}</dd></div>
+          </dl>
+          ${outbox.last_error ? `<p class="message">${escape(outbox.last_error)}</p>` : ''}
+          <div class="partner-outreach-outcome"><label>Record outcome<select data-outcome-select="${id}">${outcomeOptions}</select></label><button class="secondary-button" type="button" data-outcome="${id}" data-pitch="${escape(outreach.draft_id || '')}">Save outcome</button></div>
+          ${outBody ? `<details class="partner-sent-preview"><summary>View ${outbox.status === 'sent' ? 'sent' : 'queued'} email</summary><pre>${escape(outBody)}</pre></details>` : ''}
+        </section>`;
+      } else if (!item.contact_name) {
         const candidates = (item.contact_candidates || []).map((candidate) => {
           const roleInbox = candidate.recipient_kind === 'role_inbox' || !String(candidate.contact_name || '').trim() || /^(partnerships? team|team|press team|media team|communications team)$/i.test(String(candidate.contact_name || '').trim());
           const blockedRole = roleInbox && Number(item.fit_score || 0) < roleInboxMinFit;
@@ -430,7 +470,12 @@
       const evidenceNote = Number(evidenceHealth.review_required || 0) || Number(evidenceHealth.stale || 0) ? ` · ${escape(evidenceHealth.fit_ready ?? 0)} verified/fresh, ${escape(evidenceHealth.review_required ?? 0)} review-required, ${escape(evidenceHealth.stale ?? 0)} stale` : '';
       const facts = `<dl class="partner-facts"><div><dt>Evidence</dt><dd>${item.evidence.length} source${item.evidence.length === 1 ? '' : 's'} · ${item.readiness.independent_source_domains}/2 domains${evidenceNote}</dd></div><div><dt>Recipient research</dt><dd>${item.contact_research.length ? 'Verified' : (item.recipient_kind === 'role_inbox' ? 'Team inbox fallback' : 'Needed')}</dd></div><div><dt>Pitch drafts</dt><dd>${item.drafts.length || 'None'}</dd></div><div><dt>Audience proof</dt><dd>${reach.lifetime_downloads_plays_views ? `${formatCount(reach.lifetime_downloads_plays_views)} lifetime · ${formatCount(reach.countries_reached)} countries` : 'Building'}</dd></div></dl>`;
       const sponsorBrief = `<details class="sponsor-brief"><summary>Sponsor brief & audience proof</summary><dl><div><dt>Why this sponsor</dt><dd>${escape(item.strategy?.rationale || item.research_summary || 'Evidence is still being gathered.')}</dd></div><div><dt>Audience proof</dt><dd>${escape(reachSummary)}</dd></div><div><dt>Recommended ask</dt><dd>${escape(stageHelp[stage])}</dd></div></dl>${reach.source_note ? `<p class="field-hint">${escape(reach.source_note)}</p>` : ''}</details>`;
-      return `<article class="card partner-card" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}"><div class="partner-card-header"><div><p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(item.status)} · ${score} · ${escape(item.confidence)} confidence</p><div class="partner-card-badges">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">${escape(item.tier_label || 'Emerging')}</span></div></div><div class="partner-card-aside"><span class="partner-stage">${stageLabel[stage]}</span><button class="primary-button" type="button" data-next-step="${id}" data-next-action="${step.action}">${escape(step.label)}</button></div></div>${recipient}${reasons}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${sponsorBrief}<details class="partner-workflow"><summary><span><strong>Continue: ${stageLabel[stage]}</strong><small>${stageHelp[stage]}</small></span></summary><div class="partner-workflow-body">${next}<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div></div></details></div></details></article>`;
+      const secondaryTools = `<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}${isOutreach ? '' : `<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div>`}</div></details>`;
+      const headerAction = isOutreach ? '' : `<button class="primary-button" type="button" data-next-step="${id}" data-next-action="${step.action}">${escape(step.label)}</button>`;
+      const cardBody = isOutreach
+        ? `${recipient}${reasons}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${next}${secondaryTools}`
+        : `${recipient}${reasons}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${sponsorBrief}<details class="partner-workflow"><summary><span><strong>Continue: ${stageLabel[stage]}</strong><small>${stageHelp[stage]}</small></span></summary><div class="partner-workflow-body">${next}${secondaryTools}</div></details>`;
+      return `<article class="card partner-card${isOutreach ? ' partner-outreach-card' : ''}" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}"><div class="partner-card-header"><div><p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(item.status)} · ${score} · ${escape(item.confidence)} confidence</p><div class="partner-card-badges">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">${escape(item.tier_label || 'Emerging')}</span></div></div><div class="partner-card-aside"><span class="partner-stage">${stageLabel[stage]}</span>${headerAction}</div></div>${cardBody}</article>`;
     }).join('') : '<p>No prospects yet.</p>';
     filterProspects();
     renderNextAction(data.prospects);
@@ -490,7 +535,7 @@
       await request(action.url, {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))});
       $('#message').textContent = action.success;
       setWorkflowStatus(action.success, 'success');
-      await reloadAndReveal(prospectId, {clearFilters:false, focusSelector: action.focusSelector || ''});
+      await reloadAndReveal(prospectId, {clearFilters:false, focusSelector: action.focusSelector || '', stageAfter: action.stageAfter || ''});
     } catch (error) {
       $('#message').textContent = error.message;
       setWorkflowStatus(error.message, 'error');
@@ -519,7 +564,7 @@
       $('#message').textContent = action.success;
       setWorkflowStatus(action.success, 'success');
       const changesStage = button.dataset.selectContact || button.dataset.selectBestContact || button.dataset.researchContact || button.dataset.selectDraft || button.dataset.approveHandoff || button.dataset.handoff;
-      await reloadAndReveal(prospectId, {clearFilters:Boolean(changesStage), focusSelector: action.focusSelector || ''});
+      await reloadAndReveal(prospectId, {clearFilters:Boolean(changesStage), focusSelector: action.focusSelector || '', stageAfter: action.stageAfter || ''});
     } catch (error) {
       $('#message').textContent = error.message;
       setWorkflowStatus(error.message, 'error');
