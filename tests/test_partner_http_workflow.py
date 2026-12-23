@@ -216,3 +216,20 @@ def test_select_best_partner_contact_route(monkeypatch, temp_db):
 
         assert selected.status_code == 200
         assert selected.json()["contact_name"] == "Ava Best"
+
+
+def test_partner_page_serves_recommendation_styles(monkeypatch, temp_db):
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    with running_server(temp_db.db_path) as base_url:
+        session, _headers = authenticated_session(monkeypatch, base_url)
+        page = session.get(f"{base_url}/partners", timeout=5)
+        assert page.status_code == 200
+        assert 'partners.css?v=20261223.1' in page.text
+        assert 'id="partner-recommended"' in page.text
+        assert 'data-stage-filter="recommended"' in page.text
+        styles = session.get(f"{base_url}/static/partners.css", timeout=5)
+        assert styles.status_code == 200
+        assert ".partner-recommended-card" in styles.text

@@ -74,6 +74,57 @@ test('advanced filters combine partner type, recipient state, and searchable can
   assert.equal(matchesFilters(prospect, '', 'all', {recipient: 'has_recipient'}), false);
 });
 
+test('role-inbox fallback skips personal research but still needs independent evidence', () => {
+  const fallback = {
+    ...base,
+    contact_name: 'Partnerships team',
+    contact_email: 'partnerships@hope.example',
+    recipient_kind: 'role_inbox',
+    recommendation: {recommended: false, recipient_kind: 'role_inbox', role_inbox_fallback: false, has_recipient: true},
+    readiness: {needs_recipient: true, needs_contact_research: false, role_inbox_fallback: false, needs_independent_source: true},
+  };
+  assert.equal(stageFor(fallback), 'contact');
+  const eligible = {
+    ...fallback,
+    fit_score: 82,
+    recommendation: {recommended: false, recipient_kind: 'role_inbox', role_inbox_fallback: true, has_recipient: true},
+    readiness: {needs_recipient: false, needs_contact_research: false, role_inbox_fallback: true, needs_independent_source: true},
+  };
+  assert.equal(stageFor(eligible), 'sources');
+  assert.equal(stageFor({...eligible, readiness: {...eligible.readiness, needs_independent_source: false}}), 'pitch');
+});
+
+test('recommended and recipient-quality filters exclude partners without verified recipients', () => {
+  const recommended = {
+    ...base,
+    contact_name: 'Ava Stone',
+    contact_email: 'ava@hope.example',
+    recommendation: {recommended: true, recipient_kind: 'named_person', has_recipient: true, role_inbox_fallback: false},
+  };
+  const fallback = {
+    ...base,
+    contact_name: 'Partnerships team',
+    contact_email: 'partnerships@hope.example',
+    recommendation: {recommended: true, recipient_kind: 'role_inbox', has_recipient: true, role_inbox_fallback: true},
+  };
+  assert.equal(matchesFilters(recommended, '', 'recommended'), true);
+  assert.equal(matchesFilters(base, '', 'recommended'), false);
+  assert.equal(matchesFilters(recommended, '', 'all', {recipient: 'recommended'}), true);
+  assert.equal(matchesFilters(recommended, '', 'all', {recipient: 'named_recipient'}), true);
+  assert.equal(matchesFilters(fallback, '', 'all', {recipient: 'named_recipient'}), false);
+  assert.equal(matchesFilters(fallback, '', 'all', {recipient: 'role_inbox_fallback'}), true);
+  assert.equal(matchesFilters(base, '', 'all', {recipient: 'recommended'}), false);
+});
+
+test('sortProspects prioritizes recommendation priority without breaking fit ordering', () => {
+  const items = [
+    {id: 1, organisation_name: 'Flagship', partner_type: 'public_figure', fit_score: 82, updated_at: '2026-12-01', recommendation: {priority_score: 94}},
+    {id: 2, organisation_name: 'Needs recipient', partner_type: 'wellbeing', fit_score: 91, updated_at: '2026-12-03', recommendation: {priority_score: 91}},
+  ];
+  assert.deepEqual(sortProspects(items, 'priority').map((item) => item.id), [1, 2]);
+  assert.deepEqual(sortProspects(items, 'fit').map((item) => item.id), [2, 1]);
+});
+
 test('sortProspects orders by fit, recency, name, confidence, and next step', () => {
   const items = [
     {id: 1, organisation_name: 'Zeta', partner_type: 'other', fit_score: 72, confidence: 'high', updated_at: '2026-12-01', contact_name: 'Ava', contact_research: [{}], readiness: {needs_independent_source: false}},

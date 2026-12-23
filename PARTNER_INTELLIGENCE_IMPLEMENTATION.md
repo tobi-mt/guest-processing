@@ -67,3 +67,12 @@ The implementation can be release-ready without contacting anyone. Production ac
 - GDELT provides low-confidence news discovery that always requires editorial review. If the document API is unavailable, it checks a bounded recent official GKG snapshot and reports zero matches honestly.
 - ORCID uses first-party identifiers when present and otherwise performs a public affiliation search; affiliation results remain review-required.
 - Each attempted provider records `completed` even when it truthfully returns zero matches; zero-match runs carry `no_results`. Network/provider errors remain `failed`, and one unavailable provider cannot block the others.
+
+## Recommendation and recipient policy (2026-12-23)
+
+- A partner is marked **Recommended** only when it has a verified recipient email, at least two independent public source domains, a fit score of 70+, and an active status (not suppressed, rejected, approved, contacted, responded, or booked).
+- Named decision-makers are always preferred. Public-web research extracts a named person and role only when clearly tied to a published email or structured contact data; Apollo candidates are ranked the same way.
+- A verified team/role inbox is a fallback only for a strong-fit prospect (fit 75+). Team-inbox fallback skips the named-person contact-research step, but still requires two independent sources and human pitch approval before outbox handoff.
+- The transparent 100-point score covers mission alignment, editorial connection, timeliness, mutual/audience value, recipient accessibility, evidence quality, brand safety, and partner type. Flagship reach opportunities (public figures, celebrities, bestselling authors, major mission-aligned brands) receive a transparent tier boost without lowering the evidence or recipient bar.
+- New partner types `public_figure` and `brand` carry tailored decision-maker role suggestions and lookalike discovery prompts, and the pitch studio includes a dedicated `flagship_conversation` objective for high-profile guests. The lookalike brief includes a permanent breakthrough-reach stretch goal, while every surfaced segment remains a research prompt until sources and a recipient are verified.
+- The Partner Intelligence workspace surfaces a Recommended-now panel, a Recommended stage filter, named-recipient and team-inbox fallback filters, and visible reasons/status on every card. The bounded autopilot also drafts eligible prospects already at the ready-to-pitch stage and never approves or sends.

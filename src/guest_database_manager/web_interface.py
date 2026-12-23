@@ -79,7 +79,11 @@ from guest_database_manager.openai_scheduling_copilot import OpenAISchedulingCop
 from guest_database_manager.security import LoginRateLimiter, SessionError, SessionSigner, role_allows
 from guest_database_manager.maintenance import build_integrity_report, is_database_ready, prune_pre_deploy_backups
 from guest_database_manager.metrics import build_operational_metrics
-from guest_database_manager.partner_intelligence import PartnerIntelligence, PartnerIntelligenceError
+from guest_database_manager.partner_intelligence import (
+    ROLE_INBOX_FALLBACK_MIN_FIT,
+    PartnerIntelligence,
+    PartnerIntelligenceError,
+)
 from guest_database_manager.partner_discovery import curated_signals
 from guest_database_manager.partner_pitch_templates import list_pitch_templates
 from guest_database_manager.podcast_insights import PodcastInsights
@@ -3326,6 +3330,8 @@ class GuestWebService:
                           (SELECT COUNT(*) FROM partner_pitch_drafts d WHERE d.prospect_id = p.id) AS drafts
                    FROM partner_prospects p
                    WHERE p.status = 'research' AND p.fit_score >= 50
+                     AND TRIM(COALESCE(p.contact_name, '')) != ''
+                     AND TRIM(COALESCE(p.contact_email, '')) != ''
                    ORDER BY p.fit_score DESC, p.id LIMIT 25"""
             ).fetchall()]
             kit_counts = {
@@ -3396,21 +3402,29 @@ class GuestWebService:
         reach_proof = self.get_partner_reach_proof()
         query_text = _normalize_text(query).casefold()
         active_stage = _normalize_text(stage).lower()
-        if active_stage not in {"contact", "research", "sources", "pitch"}:
+        if active_stage not in {"contact", "research", "sources", "pitch", "recommended"}:
             active_stage = "all"
         active_type = _normalize_text(partner_type).lower()
         active_recipient = _normalize_text(recipient).lower()
-        if active_recipient not in {"has_recipient", "needs_recipient", "has_candidates", "needs_candidates"}:
+        if active_recipient not in {
+            "has_recipient", "needs_recipient", "has_candidates", "needs_candidates",
+            "recommended", "named_recipient", "role_inbox_fallback",
+        }:
             active_recipient = "all"
         sort_key = _normalize_text(sort).lower()
-        valid_sorts = {"fit", "fit_asc", "recent", "name", "confidence", "stage"}
+        valid_sorts = {"fit", "fit_asc", "recent", "name", "confidence", "stage", "priority"}
         if sort_key not in valid_sorts:
             sort_key = "fit"
         confidence_rank = {"high": 3, "medium": 2, "low": 1}
         stage_rank = {"contact": 0, "research": 1, "sources": 2, "pitch": 3}
 
         def matches(prospect: Dict[str, Any]) -> bool:
-            if active_stage != "all" and self._partner_stage(prospect) != active_stage:
+            recommendation = prospect.get("recommendation") or {}
+            current_stage = self._partner_stage(prospect)
+            if active_stage == "recommended":
+                if not recommendation.get("recommended"):
+                    return False
+            elif active_stage != "all" and current_stage != active_stage:
                 return False
             if active_type and _normalize_text(prospect.get("partner_type")).lower() != active_type:
                 return False
@@ -3419,7 +3433,7 @@ class GuestWebService:
                 for candidate in (prospect.get("contact_candidates") or [])
                 if isinstance(candidate, dict) and _normalize_text(candidate.get("contact_email"))
             ]
-            has_recipient = bool(_normalize_text(prospect.get("contact_name")))
+            has_recipient = bool(recommendation.get("has_recipient", bool(_normalize_text(prospect.get("contact_name")))))
             if active_recipient == "has_recipient" and not has_recipient:
                 return False
             if active_recipient == "needs_recipient" and has_recipient:
@@ -3427,6 +3441,14 @@ class GuestWebService:
             if active_recipient == "has_candidates" and not candidate_emails:
                 return False
             if active_recipient == "needs_candidates" and candidate_emails:
+                return False
+            if active_recipient == "recommended" and not recommendation.get("recommended"):
+                return False
+            if active_recipient == "named_recipient" and not (
+                recommendation.get("recipient_kind") == "named_person" and has_recipient
+            ):
+                return False
+            if active_recipient == "role_inbox_fallback" and not recommendation.get("role_inbox_fallback"):
                 return False
             if not query_text:
                 return True
@@ -3481,6 +3503,16 @@ class GuestWebService:
                 ),
                 reverse=True,
             )
+        elif sort_key == "priority":
+            filtered.sort(
+                key=lambda item: (
+                    int((item.get("recommendation") or {}).get("priority_score") or 0),
+                    int(item.get("fit_score") or 0),
+                    str(item.get("updated_at") or ""),
+                    int(item.get("id") or 0),
+                ),
+                reverse=True,
+            )
         else:
             filtered.sort(
                 key=lambda item: (
@@ -3495,8 +3527,38 @@ class GuestWebService:
             key = _normalize_text(prospect.get("partner_type")).lower()
             if key:
                 type_counts[key] = type_counts.get(key, 0) + 1
+        recommended_prospects = self.partner_intelligence.recommended_prospects(all_prospects)
+        recommendation_summary = {
+            "recommended": len(recommended_prospects),
+            "needs_recipient": sum(
+                1 for prospect in all_prospects
+                if not (prospect.get("recommendation") or {}).get("recipient_eligible")
+            ),
+            "named_recipients": sum(
+                1 for prospect in all_prospects
+                if (prospect.get("recommendation") or {}).get("recipient_kind") == "named_person"
+                and (prospect.get("recommendation") or {}).get("has_recipient")
+            ),
+            "role_inbox_fallbacks": sum(
+                1 for prospect in all_prospects
+                if (prospect.get("recommendation") or {}).get("role_inbox_fallback")
+            ),
+            "flagship": sum(1 for prospect in all_prospects if prospect.get("tier") == "flagship"),
+            "stages": {
+                stage: sum(1 for prospect in all_prospects if self._partner_stage(prospect) == stage)
+                for stage in ("contact", "research", "sources", "pitch")
+            },
+            "policy": {
+                "named_recipient_preferred": True,
+                "recommended_min_fit": 70,
+                "role_inbox_fallback_min_fit": 75,
+                "minimum_independent_sources": 2,
+            },
+        }
         return {
             "prospects": filtered,
+            "recommended_prospects": recommended_prospects,
+            "recommendation_summary": recommendation_summary,
             "total_prospects": len(all_prospects),
             "filters": {
                 "query": _normalize_text(query),
@@ -3511,6 +3573,7 @@ class GuestWebService:
             ],
             "sort_options": [
                 {"value": "fit", "label": "Best fit first"},
+                {"value": "priority", "label": "Recommended priority first"},
                 {"value": "recent", "label": "Recently updated"},
                 {"value": "name", "label": "Name A–Z"},
                 {"value": "confidence", "label": "Highest confidence"},
@@ -3634,11 +3697,14 @@ class GuestWebService:
     @staticmethod
     def _partner_stage(prospect: Dict[str, Any]) -> str:
         """Return the human-facing next step for one partner prospect."""
+        readiness = prospect.get("readiness") or {}
+        if readiness.get("needs_recipient") is True and not readiness.get("role_inbox_fallback"):
+            return "contact"
         if not _normalize_text(prospect.get("contact_name")):
             return "contact"
-        if not prospect.get("contact_research"):
+        if readiness.get("needs_contact_research"):
             return "research"
-        if (prospect.get("readiness") or {}).get("needs_independent_source"):
+        if readiness.get("needs_independent_source"):
             return "sources"
         return "pitch"
 
@@ -3671,8 +3737,10 @@ class GuestWebService:
             "public_web_empty": 0,
             "contact_candidates": 0,
             "auto_selected": 0,
+            "role_inbox_fallbacks": 0,
             "contact_research_runs": 0,
             "fit_analyzed": 0,
+            "recommended_ready": 0,
             "drafts_created": 0,
             "errors": [],
         }
@@ -3699,12 +3767,22 @@ class GuestWebService:
                     summary["errors"].append({"prospect_id": None, "error": f"Suggestion import failed: {exc}"[:240]})
 
             prospects = self.partner_intelligence.list_prospects()
-            candidates = [
-                item for item in prospects
-                if self._partner_stage(item) in {"contact", "research", "sources"}
-            ]
+
+            def needs_engine_work(item: Dict[str, Any]) -> bool:
+                stage = self._partner_stage(item)
+                if stage in {"contact", "research", "sources"}:
+                    return True
+                if stage == "pitch":
+                    return not any(
+                        str(draft.get("status")) in {"draft", "approved", "selected"}
+                        for draft in item.get("drafts", [])
+                    )
+                return False
+
+            candidates = [item for item in prospects if needs_engine_work(item)]
             candidates.sort(key=lambda item: (
                 0 if int(item.get("id") or 0) in imported_ids else 1,
+                -int(item.get("fit_score") or 0),
                 str(item.get("updated_at") or ""),
                 int(item.get("id") or 0),
             ))
@@ -3750,34 +3828,59 @@ class GuestWebService:
                         0, len(current.get("contact_candidates") or []) - before_candidates
                     )
                     if auto_select and not _normalize_text(current.get("contact_name")):
-                        high_confidence = [
+                        candidates_with_email = [
                             candidate for candidate in current.get("contact_candidates", [])
-                            if _normalize_text(candidate.get("confidence")).lower() == "high"
-                            and _normalize_text(candidate.get("contact_email"))
+                            if _normalize_text(candidate.get("contact_email"))
+                            and _normalize_text(candidate.get("confidence")).lower() == "high"
                         ]
-                        if len(high_confidence) == 1:
-                            self.partner_intelligence.select_contact_candidate(
-                                prospect_id, int(high_confidence[0]["id"]), actor=actor
-                            )
-                            summary["auto_selected"] += 1
-                            current = self.partner_intelligence.get_prospect(prospect_id) or {}
-                    if _normalize_text(current.get("contact_name")) and not current.get("contact_research"):
+                        named_high = [
+                            candidate for candidate in candidates_with_email
+                            if candidate.get("recipient_kind") == "named_person"
+                        ]
+                        role_high = [
+                            candidate for candidate in candidates_with_email
+                            if candidate.get("recipient_kind") == "role_inbox"
+                        ]
+                        selected_candidate = None
+                        if len(named_high) == 1:
+                            selected_candidate = named_high[0]
+                        elif (
+                            not named_high
+                            and len(role_high) == 1
+                            and int(current.get("fit_score") or 0) >= ROLE_INBOX_FALLBACK_MIN_FIT
+                        ):
+                            selected_candidate = role_high[0]
+                        if selected_candidate:
+                            try:
+                                self.partner_intelligence.select_contact_candidate(
+                                    prospect_id, int(selected_candidate["id"]), actor=actor
+                                )
+                                summary["auto_selected"] += 1
+                                if selected_candidate.get("recipient_kind") == "role_inbox":
+                                    summary["role_inbox_fallbacks"] += 1
+                                current = self.partner_intelligence.get_prospect(prospect_id) or {}
+                            except PartnerIntelligenceError as exc:
+                                logger.info(
+                                    "Partner engine skipped auto-select for %s: %s", prospect_id, exc
+                                )
+                    if (
+                        _normalize_text(current.get("contact_name"))
+                        and current.get("recipient_kind") != "role_inbox"
+                        and not current.get("contact_research")
+                    ):
                         self.partner_intelligence.research_contact_from_public_web(prospect_id, actor=actor)
                         summary["contact_research_runs"] += 1
                     current = self.partner_intelligence.analyze_fit(prospect_id, actor=actor)
                     summary["fit_analyzed"] += 1
                     summary["prospects_processed"] += 1
+                    if (current.get("recommendation") or {}).get("recommended"):
+                        summary["recommended_ready"] += 1
                     readiness = current.get("readiness") or {}
                     has_active_draft = any(
                         str(draft.get("status")) in {"draft", "approved", "selected"}
                         for draft in current.get("drafts", [])
                     )
-                    if (
-                        _normalize_text(current.get("contact_name"))
-                        and current.get("contact_research")
-                        and readiness.get("pitch_ready")
-                        and not has_active_draft
-                    ):
+                    if readiness.get("pitch_ready") and not has_active_draft:
                         self.partner_intelligence.draft_pitch(prospect_id, actor=actor)
                         summary["drafts_created"] += 1
                 except Exception as exc:

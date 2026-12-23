@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261221.2">
   <link rel="stylesheet" href="/static/workspace-modern.css?v=20261222.1">
+  <link rel="stylesheet" href="/static/partners.css?v=20261223.1">
 </head>
 <body>
 <main class="page-shell partner-page">
@@ -15,10 +16,11 @@
     <div>
       <p class="eyebrow">Partner Intelligence</p>
       <h1>Move each partnership to its next clear decision.</h1>
-      <p class="hero-copy">Research the organisation, verify the right recipient, prepare a grounded pitch, and approve it before anything enters the email outbox.</p>
+      <p class="hero-copy">Research the organisation, verify the right recipient, prepare a grounded pitch, and approve it before anything enters the email outbox. Named decision-makers are preferred; a team inbox is only a fallback for strong-fit opportunities.</p>
     </div>
     <nav class="partner-page-nav" aria-label="Partner workspace">
-      <a class="primary-button" href="#partner-review-queue">Review priority work</a>
+      <a class="primary-button" href="#partner-recommended">Recommended partners</a>
+      <a class="secondary-button" href="#partner-review-queue">Review priority work</a>
       <a class="secondary-button" href="#partner-tools">Add or import partners</a>
       <a class="dashboard-link" href="/operations">Back to Operations</a>
       <a class="dashboard-link" href="/insights">Podcast Reach</a>
@@ -33,11 +35,23 @@
     <div id="partner-next-action" class="partner-next-action" aria-live="polite">Finding the highest-impact next step…</div>
     <div id="partner-stage-filters" class="partner-stage-filters" role="group" aria-label="Filter partners by next action">
       <button class="partner-stage-filter is-active" type="button" data-stage-filter="all" aria-pressed="true"><span>All partners</span><strong data-stage-count="all">0</strong><small>Everything in the pipeline</small></button>
+      <button class="partner-stage-filter" type="button" data-stage-filter="recommended" aria-pressed="false"><span>Recommended</span><strong data-stage-count="recommended">0</strong><small>Recipient + 2 sources + fit 70+</small></button>
       <button class="partner-stage-filter" type="button" data-stage-filter="contact" aria-pressed="false"><span>Needs recipient</span><strong data-stage-count="contact">0</strong><small>No verified person yet</small></button>
       <button class="partner-stage-filter" type="button" data-stage-filter="research" aria-pressed="false"><span>Needs verification</span><strong data-stage-count="research">0</strong><small>Confirm role with a public source</small></button>
       <button class="partner-stage-filter" type="button" data-stage-filter="sources" aria-pressed="false"><span>Needs evidence</span><strong data-stage-count="sources">0</strong><small>Add a second independent source</small></button>
       <button class="partner-stage-filter" type="button" data-stage-filter="pitch" aria-pressed="false"><span>Ready to pitch</span><strong data-stage-count="pitch">0</strong><small>Draft and approve the message</small></button>
     </div>
+  </section>
+
+  <section class="panel partner-recommended-panel" id="partner-recommended" aria-labelledby="partner-recommended-title">
+    <div class="section-heading">
+      <div>
+        <p class="eyebrow">Recommended now</p>
+        <h2 id="partner-recommended-title">Partners worth contacting first</h2>
+        <p class="tool-copy">Only partners with a verified recipient, at least two independent public sources, and strong fit appear here. Named decision-makers come first; a team inbox is a fallback only at fit 75+. Flagship brands, personalities, and celebrities are prioritised when they meet the same evidence bar.</p>
+      </div>
+    </div>
+    <div id="partner-recommended-list" class="partner-recommended-list" aria-live="polite">Loading recommended partners…</div>
   </section>
 
   <section class="panel partner-engine" aria-labelledby="partner-engine-title">
@@ -68,9 +82,9 @@
       <div><p class="eyebrow">Priority workspace</p><h2 id="review-queue-title">Review queue</h2><p id="prospect-count" class="muted-copy"></p></div>
       <div class="partner-queue-tools">
         <label>Find a partner<input id="partner-search" type="search" placeholder="Search organisation, type, recipient, or candidate"></label>
-        <label>Sort by<select id="partner-sort"><option value="fit">Best fit first</option><option value="recent">Recently updated</option><option value="name">Name A–Z</option><option value="confidence">Highest confidence</option><option value="stage">Next step</option><option value="fit_asc">Lowest fit first</option></select></label>
+        <label>Sort by<select id="partner-sort"><option value="fit">Best fit first</option><option value="priority">Recommended priority first</option><option value="recent">Recently updated</option><option value="name">Name A–Z</option><option value="confidence">Highest confidence</option><option value="stage">Next step</option><option value="fit_asc">Lowest fit first</option></select></label>
         <label>Partner type<select id="partner-type-filter"><option value="">All partner types</option></select></label>
-        <label>Recipient<select id="partner-recipient-filter"><option value="">All recipients</option><option value="has_recipient">Recipient chosen</option><option value="needs_recipient">Needs recipient</option><option value="has_candidates">Candidates found</option><option value="needs_candidates">Needs candidates</option></select></label>
+        <label>Recipient<select id="partner-recipient-filter"><option value="">All recipients</option><option value="recommended">Recommended (verified recipient)</option><option value="named_recipient">Named recipient</option><option value="role_inbox_fallback">Team inbox fallback</option><option value="has_recipient">Recipient chosen</option><option value="needs_recipient">Needs recipient</option><option value="has_candidates">Candidates found</option><option value="needs_candidates">Needs candidates</option></select></label>
         <button id="clear-partner-filters" class="secondary-button" type="button" hidden>Clear filters</button>
       </div>
     </div>
@@ -125,7 +139,7 @@
 </main>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
-<script src="/static/partners-workflow.js?v=20261221.2"></script>
-<script src="/static/partners.js?v=20261221.2"></script>
+<script src="/static/partners-workflow.js?v=20261223.1"></script>
+<script src="/static/partners.js?v=20261223.1"></script>
 </body>
 </html>

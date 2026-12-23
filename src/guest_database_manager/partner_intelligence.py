@@ -35,6 +35,8 @@ class PartnerIntelligenceError(ValueError):
 
 ALLOWED_PARTNER_TYPES = {
     "author_publisher",
+    "public_figure",
+    "brand",
     "wellbeing",
     "faith_community",
     "leadership",
@@ -44,8 +46,52 @@ ALLOWED_PARTNER_TYPES = {
 }
 BLOCKED_TERMS = {"casino", "gambling", "betting", "payday loan", "adult", "crypto scam"}
 OUTCOMES = {"handed_off", "contacted", "replied", "meeting", "booked", "declined", "opted_out"}
+RECOMMENDED_MIN_FIT = 70
+ROLE_INBOX_FALLBACK_MIN_FIT = 75
+STRETCH_PARTNER_TYPES = ("public_figure", "brand")
+TIER_LABELS = {
+    "flagship": "Flagship reach",
+    "growth": "Growth partner",
+    "emerging": "Emerging",
+}
+TEAM_CONTACT_NAMES = {
+    "partnerships team", "partnership team", "partnerships", "partnership", "team",
+    "press team", "press office", "media team", "communications team", "community team",
+    "marketing team", "the team", "there",
+}
+ROLE_INBOX_LOCALS = {
+    "partnerships", "partners", "partner", "partnership", "collaborations", "collaboration",
+    "collab", "hello", "hi", "info", "contact", "contactus", "team", "press", "media",
+    "pr", "communications", "comms", "community", "support", "office", "enquiries",
+    "enquiry", "connect", "speaking", "booking", "bookings", "events", "marketing",
+}
+DECISION_MAKER_ROLE_TERMS = (
+    "partnership", "partners", "business development", "sponsorship", "brand",
+    "marketing", "communications", "publicity", "publicist", "press", "media",
+    "community", "programme", "program", "development", "engagement", "growth",
+    "chief", "founder", "president", "director", "head", "lead", "manager",
+    "agent", "public relations", "talent", "speaker",
+)
+FLAGSHIP_TERMS = (
+    "celebrity", "public figure", "bestselling", "best-selling", "new york times", "nyt",
+    "nobel", "grammy", "emmy", "oscar", "olympian", "global", "international", "worldwide",
+    "million", "major", "leading", "iconic", "award-winning", "award winning", "netflix",
+    "hbo", "bbc", "cnn", "ted", "tedx", "forbes", "fortune", "harvard", "oxford",
+    "cambridge", "former president", "prime minister", "senator", "governor", "athlete",
+    "musician", "actress", "actor", "film director", "producer", "broadcaster",
+    "journalist", "influencer", "creator", "founder", "ceo", "chief executive",
+    "president", "chair", "chief",
+)
+FLAGSHIP_CORE_TERMS = (
+    "celebrity", "public figure", "bestselling", "best-selling", "new york times", "nyt",
+    "nobel", "grammy", "emmy", "oscar", "olympian", "award-winning", "award winning",
+    "former president", "prime minister", "netflix", "hbo", "bbc", "cnn", "forbes",
+    "fortune", "harvard", "oxford", "cambridge",
+)
 PARTNER_RECIPIENT_ROLES: dict[str, tuple[str, ...]] = {
     "author_publisher": ("Partnerships Director", "Marketing Director", "Publicity Manager", "Brand Partnerships Lead"),
+    "public_figure": ("Talent Manager", "Publicist", "Literary Agent", "Brand Partnerships Manager", "Speaker Bureau Lead"),
+    "brand": ("Head of Brand Partnerships", "Marketing Director", "Sponsorship Lead", "Communications Director", "Partnerships Manager"),
     "wellbeing": ("Partnerships Lead", "Head of Community", "Programme Director", "Marketing Manager"),
     "faith_community": ("Programme Director", "Community Engagement Lead", "Partnerships Manager", "Communications Director"),
     "leadership": ("Head of Partnerships", "Programme Director", "Community Lead", "Marketing Director"),
@@ -61,6 +107,28 @@ LOOKALIKE_SEGMENTS: dict[str, Dict[str, Any]] = {
             "new resilience book publisher 2026 partnership",
             "faith-based publisher healing memoir partnership",
             "purpose-driven author platform podcast partnership",
+        ),
+    },
+    "public_figure": {
+        "label": "Bestselling authors, speakers, athletes, and public personalities",
+        "why": "High-reach personalities whose lived experience and message align with Mirror Talk's themes of faith, resilience, purpose, healing, relationships, and growth can bring a much larger audience into a thoughtful conversation.",
+        "queries": (
+            "bestselling author resilience memoir podcast interview 2026",
+            "celebrity mental health advocate podcast conversation",
+            "public figure purpose healing book tour 2026",
+            "award-winning speaker leadership wellbeing podcast",
+            "athlete resilience and faith memoir 2026",
+        ),
+    },
+    "brand": {
+        "label": "Purpose-led brands and major consumer platforms",
+        "why": "Larger mission-aligned brands can co-create campaigns, series, and resources around themes their audiences already care about, with editorial independence preserved.",
+        "queries": (
+            "wellbeing brand podcast partnership 2026",
+            "purpose-led consumer brand storytelling campaign podcast",
+            "health and wellness company founder podcast collaboration",
+            "major brand mental health awareness partnership 2026",
+            "mission-driven brand co-marketing podcast series",
         ),
     },
     "wellbeing": {
@@ -110,6 +178,28 @@ LOOKALIKE_SEGMENTS: dict[str, Dict[str, Any]] = {
     },
 }
 
+MISSION_TERMS = (
+    "faith", "purpose", "healing", "relationship", "wellbeing", "well-being", "resilien",
+    "leadership", "growth", "mental health", "community", "recovery", "trauma", "caregiv",
+    "hope", "belonging", "mindfulness", "renewal", "transformation", "book", "author",
+    "speaker", "advocate", "spiritual", "grief", "loss", "restoration", "care", "family",
+)
+EDITORIAL_TERMS = (
+    "story", "stories", "conversation", "podcast", "interview", "book", "author", "reader",
+    "audience", "speaker", "episode", "series", "campaign", "documentary", "film", "show",
+    "column", "newsletter", "community", "listen", "host", "launch", "announc", "release",
+)
+CURRENT_TERMS = (
+    "launch", "new", "announc", "campaign", "release", "publish", "program", "programme",
+    "event", "tour", "out now", "this week", "this month", "2026",
+)
+ROLE_TITLE_TERMS = (
+    "director", "manager", "lead", "head", "officer", "president", "founder", "partner",
+    "coordinator", "specialist", "editor", "publicist", "agent", "executive", "chief",
+    "communications", "marketing", "press", "media", "author", "speaker", "representative",
+    "associate", "assistant", "vice", "counsel", "secretary", "treasurer",
+)
+
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
@@ -125,6 +215,82 @@ def _safe_url(value: Any) -> str:
 
 def _normalise_contact(value: Any) -> str:
     return _text(value).casefold()
+
+
+def _is_generic_contact_name(value: Any) -> bool:
+    name = re.sub(r"\s+", " ", _text(value)).casefold()
+    return not name or name in TEAM_CONTACT_NAMES
+
+
+def _is_role_inbox_email(value: Any) -> bool:
+    email = _text(value).casefold()
+    if "@" not in email:
+        return False
+    return email.rsplit("@", 1)[0] in ROLE_INBOX_LOCALS
+
+
+def _recipient_kind(contact_name: Any, contact_email: Any) -> str:
+    """Return named_person, role_inbox, or none using the stored recipient fields."""
+    name = _text(contact_name)
+    if name and not _is_generic_contact_name(name):
+        return "named_person"
+    if _text(contact_email) or name:
+        return "role_inbox"
+    return "none"
+
+
+def _classify_tier(prospect: Dict[str, Any]) -> str:
+    """Transparently distinguish flagship reach from growth and emerging partners."""
+    partner_type = _text(prospect.get("partner_type")).lower()
+    evidence = prospect.get("evidence") or []
+    text = " ".join([
+        _text(prospect.get("organisation_name")),
+        _text(prospect.get("research_summary")),
+        _text((prospect.get("strategy") or {}).get("rationale") if isinstance(prospect.get("strategy"), dict) else ""),
+        *[_text(item.get("fact_text")) for item in evidence if isinstance(item, dict)],
+    ]).casefold()
+    flagship_hits = [term for term in FLAGSHIP_TERMS if term in text]
+    core_hit = any(term in text for term in FLAGSHIP_CORE_TERMS)
+    if partner_type == "public_figure":
+        return "flagship"
+    if partner_type == "brand" and flagship_hits:
+        return "flagship"
+    if core_hit or len(flagship_hits) >= 2:
+        return "flagship"
+    if len(evidence) >= 2 or _text(prospect.get("website")):
+        return "growth"
+    return "emerging"
+
+
+def _parse_date(value: Any) -> Optional[datetime]:
+    raw = _text(value)
+    if not raw:
+        return None
+    candidates = [raw]
+    if re.fullmatch(r"\d{8}", raw):
+        candidates.append(f"{raw[:4]}-{raw[4:6]}-{raw[6:]}")
+    if re.fullmatch(r"\d{4}", raw):
+        candidates.append(f"{raw}-01-01")
+    if re.fullmatch(r"\d{4}-\d{2}", raw):
+        candidates.append(f"{raw}-01")
+    for candidate in candidates:
+        text = candidate.replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    for fmt in ("%a, %d %b %Y %H:%M:%S %z", "%a, %d %b %Y %H:%M:%S %Z", "%d %b %Y", "%b %d, %Y"):
+        try:
+            parsed = datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return None
 
 
 class PartnerIntelligence:
@@ -158,9 +324,20 @@ class PartnerIntelligence:
     ) -> Dict[str, Any]:
         """Return grounded lookalike segments and search prompts based on the best current fits."""
         prospects = prospects if prospects is not None else self.list_prospects()
+        recommended = [
+            item for item in prospects
+            if (item.get("recommendation") or {}).get("recommended")
+        ]
+        fit_pool = recommended or [
+            item for item in prospects if int(item.get("fit_score") or 0) >= 70
+        ]
         best_fit = sorted(
-            [item for item in prospects if int(item.get("fit_score") or 0) >= 70],
-            key=lambda item: (-int(item.get("fit_score") or 0), str(item.get("organisation_name") or "")),
+            fit_pool,
+            key=lambda item: (
+                -int((item.get("recommendation") or {}).get("priority_score") or 0),
+                -int(item.get("fit_score") or 0),
+                str(item.get("organisation_name") or ""),
+            ),
         )[:6]
         partner_types: list[str] = []
         for item in best_fit:
@@ -169,23 +346,27 @@ class PartnerIntelligence:
                 partner_types.append(partner_type)
         if not partner_types:
             partner_types = ["author_publisher", "wellbeing", "faith_community", "leadership"]
-        segments = []
-        for partner_type in partner_types:
+        def segment_payload(partner_type: str) -> Optional[Dict[str, Any]]:
             profile = LOOKALIKE_SEGMENTS.get(partner_type)
             if not profile:
-                continue
+                return None
             examples = [
                 _text(item.get("organisation_name"))
                 for item in best_fit
                 if _text(item.get("partner_type")).lower() == partner_type
             ][:3]
-            segments.append({
+            return {
                 "partner_type": partner_type,
                 "label": profile["label"],
                 "why": profile["why"],
                 "search_queries": list(profile["queries"]),
                 "example_partners": examples,
-            })
+            }
+
+        segments = [segment for partner_type in partner_types if (segment := segment_payload(partner_type))]
+        stretch_segments = [
+            segment for partner_type in STRETCH_PARTNER_TYPES if (segment := segment_payload(partner_type))
+        ]
         return {
             "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "best_fit_partners": [
@@ -194,10 +375,29 @@ class PartnerIntelligence:
                     "partner_type": _text(item.get("partner_type")),
                     "fit_score": int(item.get("fit_score") or 0),
                     "confidence": _text(item.get("confidence")) or "low",
+                    "tier": _text(item.get("tier")) or "emerging",
                 }
                 for item in best_fit
             ],
             "segments": segments,
+            "stretch_segments": stretch_segments,
+            "stretch_goal": {
+                "label": "Breakthrough reach: bigger brands, personalities and celebrities",
+                "why": (
+                    "Use the same evidence and recipient standards to pursue high-reach authors, speakers, athletes, "
+                    "creators, public figures, and mission-aligned brands that genuinely fit Mirror Talk's themes."
+                ),
+                "quality_gate": (
+                    "Only recommended when at least two independent public sources support the fit and a verified "
+                    "recipient route is available; named decision-makers are preferred."
+                ),
+                "principles": [
+                    "Lead with a specific, source-backed reason the person's or brand's current work fits the show.",
+                    "Find the right gatekeeper or decision-maker first (publicist, agent, partnerships lead, brand team).",
+                    "Never fabricate familiarity, audience numbers, relationships, or achievements.",
+                    "Use one clear, low-friction ask; do not overwhelm high-profile contacts with generic praise.",
+                ],
+            },
             "reach_proof": reach_proof if reach_proof is not None else self.reach_proof(),
             "source_note": (
                 "Segments and queries are grounded in your strongest current fits and Mirror Talk's verified reach. "
@@ -206,23 +406,86 @@ class PartnerIntelligence:
         }
 
     @staticmethod
-    def _score(evidence: List[Dict[str, Any]], partner_type: str, website: str, contact_email: str) -> Dict[str, int]:
-        joined = " ".join(_text(item.get("fact_text")).casefold() for item in evidence)
-        current_terms = ("launch", "new", "announc", "campaign", "release", "publish", "program", "event")
-        alignment_terms = ("faith", "purpose", "healing", "relationship", "wellbeing", "well-being", "resilien", "leadership", "growth")
-        timely = 20 if any(term in joined for term in current_terms) else 5
-        mission = 25 if any(term in joined for term in alignment_terms) else 10
-        editorial = 15 if mission >= 25 else 5
-        mutual_value = 10 if len(evidence) >= 2 else 0
-        reachability = 10 if contact_email else (5 if website else 0)
+    def _score(
+        evidence: List[Dict[str, Any]],
+        partner_type: str,
+        website: str,
+        contact_email: str,
+        *,
+        contact_name: str = "",
+        contact_research: Optional[List[Dict[str, Any]]] = None,
+        research_summary: str = "",
+    ) -> Dict[str, int]:
+        """Transparent 100-point model: mission, editorial, timing, reach, recipient, evidence."""
+        evidence = [item for item in (evidence or []) if isinstance(item, dict)]
+        contact_research = contact_research or []
+        evidence_text = " ".join(_text(item.get("fact_text")) for item in evidence)
+        joined = " ".join([evidence_text, _text(research_summary)]).casefold()
+
+        mission_hits = sum(1 for term in MISSION_TERMS if term in joined)
+        mission = 25 if mission_hits >= 3 else 20 if mission_hits == 2 else 14 if mission_hits == 1 else 6
+
+        editorial_hits = sum(1 for term in EDITORIAL_TERMS if term in joined)
+        editorial = 15 if editorial_hits >= 2 and mission >= 14 else 10 if editorial_hits >= 1 else 5
+
+        now = datetime.now(timezone.utc)
+        ages: List[int] = []
+        for item in evidence:
+            published = _parse_date(item.get("published_at"))
+            if published:
+                ages.append(max(0, (now - published).days))
+        current_hit = any(term in joined for term in CURRENT_TERMS)
+        if ages:
+            youngest = min(ages)
+            timely = 15 if youngest <= 548 else 11 if youngest <= 913 else (8 if current_hit else 4)
+        else:
+            timely = 15 if current_hit else 5
+
+        flagship_signal = any(term in joined for term in FLAGSHIP_TERMS)
+        if partner_type in STRETCH_PARTNER_TYPES:
+            flagship_signal = True
+        mutual = 4 if len(evidence) >= 1 else 2
+        if len(evidence) >= 2:
+            mutual += 2
+        if flagship_signal:
+            mutual += 4
+        mutual = max(0, min(10, mutual))
+
+        recipient_kind = _recipient_kind(contact_name, contact_email)
+        has_email = bool(_text(contact_email)) and is_plausible_contact_email(_text(contact_email))
+        if recipient_kind == "named_person" and has_email:
+            reachability = 15 if contact_research else 12
+        elif has_email:
+            reachability = 8
+        elif _text(website):
+            reachability = 2
+        else:
+            reachability = 0
+
+        domains = {
+            urlparse(_text(item.get("source_url"))).netloc.casefold()
+            for item in evidence
+            if _text(item.get("source_url"))
+        }
+        domains.discard("")
+        providers = {_text(item.get("provider")).lower() for item in evidence if _text(item.get("provider"))}
+        high_confidence = any(_text(item.get("confidence")).lower() == "high" for item in evidence)
+        if len(domains) >= 2:
+            evidence_quality = 10 if (high_confidence or len(providers) >= 2) else 8
+        elif len(domains) == 1:
+            evidence_quality = 4
+        else:
+            evidence_quality = 0
+
         safety = 5 if not any(term in joined for term in BLOCKED_TERMS) else 0
         type_bonus = 5 if partner_type in ALLOWED_PARTNER_TYPES - {"other"} else 0
         components = {
             "mission_alignment": mission,
             "timeliness": timely,
             "editorial_connection": editorial,
-            "mutual_value": mutual_value,
+            "mutual_value": mutual,
             "reachability": reachability,
+            "evidence_quality": evidence_quality,
             "brand_safety": safety,
             "partner_type": type_bonus,
         }
@@ -294,12 +557,42 @@ class PartnerIntelligence:
                    FROM partner_enrichment_runs WHERE prospect_id = ? ORDER BY id DESC""", (prospect_id,)
             ).fetchall()]
             domains = {urlparse(item["source_url"]).netloc.casefold() for item in prospect["evidence"]}
+            for candidate in prospect["contact_candidates"]:
+                candidate["recipient_kind"] = (
+                    "named_person"
+                    if _text(candidate.get("contact_name")) and not _is_generic_contact_name(candidate.get("contact_name"))
+                    else "role_inbox"
+                )
+            fit_score = int(prospect.get("fit_score") or 0)
+            recipient_kind = _recipient_kind(prospect.get("contact_name"), prospect.get("contact_email"))
+            has_recipient_email = bool(_text(prospect.get("contact_email"))) and is_plausible_contact_email(_text(prospect.get("contact_email")))
+            has_recipient = has_recipient_email and recipient_kind != "none"
+            named_recipient = recipient_kind == "named_person" and has_recipient
+            role_inbox_eligible = (
+                recipient_kind == "role_inbox"
+                and has_recipient
+                and fit_score >= ROLE_INBOX_FALLBACK_MIN_FIT
+            )
+            recipient_eligible = named_recipient or role_inbox_eligible
+            needs_contact_research = (
+                bool(_text(prospect.get("contact_name")))
+                and recipient_kind != "role_inbox"
+                and not prospect["contact_research"]
+            )
+            pitch_ready = len(domains) >= 2 and (
+                (named_recipient and bool(prospect["contact_research"]))
+                or role_inbox_eligible
+            )
             prospect["readiness"] = {
                 "independent_source_domains": len(domains),
                 "needs_independent_source": len(domains) < 2,
                 "needs_contact": not bool(_text(prospect.get("contact_name"))),
-                "needs_contact_research": bool(_text(prospect.get("contact_name"))) and not prospect["contact_research"],
-                "pitch_ready": len(domains) >= 2 and bool(prospect["contact_research"] or not _text(prospect.get("contact_name"))),
+                "needs_contact_research": needs_contact_research,
+                "has_recipient": has_recipient,
+                "recipient_eligible": recipient_eligible,
+                "needs_recipient": not recipient_eligible,
+                "role_inbox_fallback": role_inbox_eligible,
+                "pitch_ready": pitch_ready,
             }
             prospect["suggested_roles"] = list(
                 PARTNER_RECIPIENT_ROLES.get(
@@ -307,7 +600,116 @@ class PartnerIntelligence:
                     PARTNER_RECIPIENT_ROLES["other"],
                 )
             )
+            tier = _classify_tier(prospect)
+            recent_signal = False
+            now = datetime.now(timezone.utc)
+            for item in prospect["evidence"]:
+                published = _parse_date(item.get("published_at"))
+                if published and (now - published).days <= 120:
+                    recent_signal = True
+                    break
+            tier_bonus = {"flagship": 6, "growth": 2, "emerging": 0}[tier]
+            recipient_bonus = 4 if named_recipient else (2 if role_inbox_eligible else 0)
+            priority_score = min(110, fit_score + tier_bonus + recipient_bonus + (2 if recent_signal else 0))
+            recommended = bool(
+                recipient_eligible
+                and len(domains) >= 2
+                and fit_score >= RECOMMENDED_MIN_FIT
+                and _text(prospect.get("status")).lower() not in {
+                    "suppressed", "rejected", "approved", "contacted", "responded", "booked",
+                }
+            )
+            reasons: List[str] = []
+            if named_recipient:
+                reasons.append("Named recipient with verified email")
+            elif role_inbox_eligible:
+                reasons.append(
+                    f"High-fit fallback to a verified team inbox (fit {ROLE_INBOX_FALLBACK_MIN_FIT}+)"
+                )
+            if len(domains) >= 2:
+                reasons.append("Two or more independent public sources")
+            if fit_score >= 80:
+                reasons.append("Strong evidence-backed fit")
+            elif fit_score >= RECOMMENDED_MIN_FIT:
+                reasons.append("Fit above recommendation threshold")
+            if tier == "flagship":
+                reasons.append("Flagship reach opportunity")
+            if recent_signal:
+                reasons.append("Recent public signal")
+            if not recipient_eligible:
+                if recipient_kind == "role_inbox" and has_recipient:
+                    reasons.append(
+                        f"Team inbox fallback needs fit {ROLE_INBOX_FALLBACK_MIN_FIT}+; find a named recipient"
+                    )
+                else:
+                    reasons.append("Needs a verified recipient")
+            prospect["tier"] = tier
+            prospect["tier_label"] = TIER_LABELS[tier]
+            prospect["recipient_kind"] = recipient_kind
+            prospect["priority_score"] = priority_score
+            prospect["recommendation"] = {
+                "recommended": recommended,
+                "priority_score": priority_score,
+                "reasons": reasons,
+                "recipient_kind": recipient_kind,
+                "has_recipient": has_recipient,
+                "recipient_eligible": recipient_eligible,
+                "role_inbox_fallback": role_inbox_eligible,
+                "role_inbox_min_fit": ROLE_INBOX_FALLBACK_MIN_FIT,
+                "recommended_min_fit": RECOMMENDED_MIN_FIT,
+                "pitch_ready": pitch_ready,
+            }
             return prospect
+
+    def _refresh_rule_score(self, conn: sqlite3.Connection, prospect_id: int) -> Optional[Dict[str, int]]:
+        """Recalculate the transparent rule score from current evidence and recipient state."""
+        previous_factory = conn.row_factory
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT * FROM partner_prospects WHERE id = ?", (prospect_id,)).fetchone()
+            if not row:
+                return None
+            evidence = [dict(item) for item in conn.execute(
+                "SELECT * FROM partner_evidence WHERE prospect_id = ?", (prospect_id,)
+            ).fetchall()]
+            contact_research = [dict(item) for item in conn.execute(
+                "SELECT * FROM partner_contact_research WHERE prospect_id = ?", (prospect_id,)
+            ).fetchall()]
+            score = self._score(
+                evidence,
+                row["partner_type"],
+                row["website"] or "",
+                row["contact_email"] or "",
+                contact_name=row["contact_name"] or "",
+                contact_research=contact_research,
+                research_summary=row["research_summary"] or "",
+            )
+            conn.execute(
+                "UPDATE partner_prospects SET fit_score = ?, score_json = ? WHERE id = ?",
+                (score["total"], json.dumps(score, sort_keys=True), prospect_id),
+            )
+            return score
+        finally:
+            conn.row_factory = previous_factory
+
+    def recommended_prospects(
+        self, prospects: Optional[List[Dict[str, Any]]] = None
+    ) -> List[Dict[str, Any]]:
+        """Return only recommended partners (recipient + evidence + fit), highest priority first."""
+        items = prospects if prospects is not None else self.list_prospects()
+        recommended = [
+            item for item in items
+            if (item.get("recommendation") or {}).get("recommended")
+        ]
+        recommended.sort(
+            key=lambda item: (
+                -int((item.get("recommendation") or {}).get("priority_score") or 0),
+                -int(item.get("fit_score") or 0),
+                _text(item.get("organisation_name")).casefold(),
+                int(item.get("id") or 0),
+            )
+        )
+        return recommended
 
     def enrich_from_free_sources(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
         """Run bounded public providers and normalize their results into retained evidence."""
@@ -457,6 +859,95 @@ class PartnerIntelligence:
                     found[value.casefold()] = value
         return found
 
+    @staticmethod
+    def _visible_text(fragment: str) -> str:
+        text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", str(fragment or ""))
+        text = re.sub(r"(?s)<[^>]+>", " ", text)
+        return re.sub(r"\s+", " ", html_unescape(text)).strip()
+
+    @staticmethod
+    def _looks_like_person_name(value: Any) -> bool:
+        name = re.sub(r"\s+", " ", _text(value)).strip(" ,.-")
+        name = re.sub(r"^(?:(?:Dr|Mr|Mrs|Ms|Prof)\.?\s+)", "", name, flags=re.I)
+        if not name or _is_generic_contact_name(name):
+            return False
+        if any(term in name.casefold() for term in ("press", "publishing", "group", "team", "department", "office", "contact", "privacy", "policy", "terms", "support")):
+            return False
+        parts = name.split()
+        if not 2 <= len(parts) <= 3:
+            return False
+        return all(re.fullmatch(r"[A-Z][A-Za-z'’\-]+", part) for part in parts)
+
+    @staticmethod
+    def _looks_like_role(value: Any) -> bool:
+        role = re.sub(r"\s+", " ", _text(value)).strip(" ,.-")
+        if not 2 <= len(role) <= 90:
+            return False
+        lowered = role.casefold()
+        return any(term in lowered for term in ROLE_TITLE_TERMS)
+
+    @classmethod
+    def _extract_public_contact_context(cls, page_html: str, email: str) -> tuple[str, str]:
+        """Extract a named contact and role only when clearly tied to the published email."""
+        page = html_unescape(str(page_html or ""))
+        email_key = _text(email).casefold()
+        if not email_key:
+            return "", ""
+        for raw in re.findall(r"(?is)<script[^>]+type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>", page):
+            try:
+                data = json.loads(html_unescape(raw).strip())
+            except (TypeError, ValueError):
+                continue
+            stack: List[Any] = data if isinstance(data, list) else [data]
+            while stack:
+                obj = stack.pop()
+                if isinstance(obj, list):
+                    stack.extend(obj)
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                graph = obj.get("@graph")
+                if isinstance(graph, list):
+                    stack.extend(graph)
+                obj_email = _text(obj.get("email")).removeprefix("mailto:").casefold()
+                if obj_email == email_key:
+                    name = _text(obj.get("name"))
+                    role = _text(obj.get("jobTitle"))
+                    if cls._looks_like_person_name(name):
+                        return name, role
+        for match in re.finditer(r"(?is)<a\b[^>]*href=[\"']mailto:([^\"']+)[\"'][^>]*>(.*?)</a>", page):
+            href_email = unquote(match.group(1)).split("?", 1)[0].strip().casefold()
+            if href_email != email_key:
+                continue
+            label = cls._visible_text(match.group(2))
+            label = re.sub(r"^(?:e-?mail|contact|write to|reach)\s+", "", label, flags=re.I).strip(" ,.-")
+            if cls._looks_like_person_name(label):
+                return label, "Published contact"
+            named = re.match(r"^(.{2,60}?)\s*[,\-–—|·]\s*(.{2,60})$", label)
+            if named and cls._looks_like_person_name(named.group(1)) and cls._looks_like_role(named.group(2)):
+                return named.group(1).strip(), named.group(2).strip()
+        plain = cls._visible_text(page)
+        for match in re.finditer(re.escape(email_key), plain, re.I):
+            window = plain[max(0, match.start() - 240):match.end() + 240]
+            for candidate in re.finditer(
+                r"([A-Z][A-Za-z'’\-]+(?:\s+[A-Z][A-Za-z'’\-]+){1,2})\s*"
+                r"(?:[,\-–—|·]|\s+is\s+|\s+serves as\s+|\s+leads\s+)\s*"
+                r"([A-Za-z][A-Za-z &/–\-]{2,60})",
+                window,
+            ):
+                name, role = candidate.group(1).strip(), candidate.group(2).strip()
+                if cls._looks_like_person_name(name) and cls._looks_like_role(role):
+                    return name, role
+            for candidate in re.finditer(
+                r"([A-Z][A-Za-z ]{2,50}(?:Director|Manager|Lead|Head|Officer|Founder|Partner|Publicist|Agent|President|Chief)[A-Za-z ]{0,25})"
+                r"\s*[,\-–—|]\s*([A-Z][A-Za-z'’\-]+(?:\s+[A-Z][A-Za-z'’\-]+){1,2})",
+                window,
+            ):
+                role, name = candidate.group(1).strip(), candidate.group(2).strip()
+                if cls._looks_like_person_name(name) and cls._looks_like_role(role):
+                    return name, role
+        return "", ""
+
     def _discover_public_contacts(self, prospect_id: int, website: str, *, actor: str) -> int:
         """Find published role inboxes; never guess or manufacture addresses."""
         parsed = urlparse(website)
@@ -527,7 +1018,7 @@ class PartnerIntelligence:
             "noreply", "no-reply", "donotreply", "do-not-reply", "postmaster", "mailer-daemon",
             "abuse", "privacy", "dmca", "unsubscribe", "bounce", "bounces", "webmaster", "support",
         }
-        email_sources: Dict[str, tuple[str, str]] = {}
+        email_sources: Dict[str, tuple[str, str, str]] = {}
         for page_url, page_html in pages:
             for email in self._published_contact_emails(page_html).values():
                 email = email.strip().strip("<>()[]\"'.,;: ")
@@ -544,17 +1035,28 @@ class PartnerIntelligence:
                 current = email_sources.get(email.casefold())
                 priority = 0 if any(term in urlparse(page_url).path.casefold() for term in ("contact", "partner", "team", "people", "leadership")) else 1
                 if current is None:
-                    email_sources[email.casefold()] = (email, page_url)
+                    email_sources[email.casefold()] = (email, page_url, page_html)
                 elif priority == 0 and current:
-                    email_sources[email.casefold()] = (email, page_url)
+                    email_sources[email.casefold()] = (email, page_url, page_html)
         added = 0
-        for email, page_url in email_sources.values():
+        for email, page_url, page_html in email_sources.values():
             local, domain = email.casefold().rsplit("@", 1)
             confidence = "high" if domain == host or domain.endswith(f".{host}") else "medium"
-            if local in {"partnerships", "partners", "partnership", "connect", "hello", "info", "contact", "team"}:
+            contact_name, extracted_role = self._extract_public_contact_context(page_html, email)
+            if contact_name:
+                role_title = extracted_role if _text(extracted_role) else "Published contact"
+                evidence_text = (
+                    f"The organisation publicly lists {contact_name} as {role_title} "
+                    f"({email}) on this page."
+                    if extracted_role
+                    else f"The organisation publicly lists {contact_name} with {email} on this page."
+                )
+            elif local in {"partnerships", "partners", "partnership", "connect", "hello", "info", "contact", "team"}:
                 role_title = "Partnerships / organisation inbox"
+                evidence_text = f"The organisation publicly lists {email} on this page."
             else:
                 role_title = "Published organisation contact"
+                evidence_text = f"The organisation publicly lists {email} on this page."
             with self.database._connect() as conn:
                 if conn.execute(
                     "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",
@@ -565,10 +1067,10 @@ class PartnerIntelligence:
                     """INSERT OR IGNORE INTO partner_contact_candidates
                        (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
                         evidence_text, provider, verification_status)
-                       VALUES (?, '', ?, ?, ?, ?, ?, 'public_web', 'published')""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'public_web', 'published')""",
                     (
-                        prospect_id, email, role_title, confidence, page_url,
-                        f"The organisation publicly lists {email} on this page.",
+                        prospect_id, contact_name, email, role_title, confidence, page_url,
+                        evidence_text,
                     ),
                 )
                 added += int(bool(cursor.rowcount))
@@ -635,7 +1137,7 @@ class PartnerIntelligence:
         return result
 
     def select_best_contact_candidate(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
-        """Select the highest-confidence recipient candidate in one operator action."""
+        """Select the best recipient candidate, preferring named decision-makers over team inboxes."""
         prospect = self.get_prospect(prospect_id)
         if not prospect:
             raise PartnerIntelligenceError("Prospect not found.")
@@ -648,14 +1150,22 @@ class PartnerIntelligence:
             raise PartnerIntelligenceError("No recipient candidates are available yet. Run public research first.")
         confidence_rank = {"high": 3, "medium": 2, "low": 1}
         verified_status = {"verified", "valid", "published"}
-        best = max(
-            candidates,
-            key=lambda candidate: (
+
+        def candidate_key(candidate: Dict[str, Any]) -> tuple:
+            name = _text(candidate.get("contact_name"))
+            is_named = bool(name) and not _is_generic_contact_name(name)
+            role = _text(candidate.get("role_title")).casefold()
+            role_rank = 2 if any(term in role for term in DECISION_MAKER_ROLE_TERMS) else (1 if role else 0)
+            return (
+                1 if is_named else 0,
                 confidence_rank.get(_text(candidate.get("confidence")).lower(), 0),
+                role_rank,
                 1 if _text(candidate.get("verification_status")).lower() in verified_status else 0,
+                1 if _text(candidate.get("provider")).lower() in {"public_web", "first_party", "first_party_jsonld", "apollo"} else 0,
                 int(candidate.get("id") or 0),
-            ),
-        )
+            )
+
+        best = max(candidates, key=candidate_key)
         return self.select_contact_candidate(prospect_id, int(best["id"]), actor=actor)
 
     @staticmethod
@@ -743,7 +1253,15 @@ class PartnerIntelligence:
         if assistant:
             strategy = assistant.generate_partner_strategy(context)
         if not strategy:
-            score = self._score(prospect["evidence"], prospect["partner_type"], prospect.get("website", ""), prospect.get("contact_email", ""))
+            score = self._score(
+                prospect["evidence"],
+                prospect["partner_type"],
+                prospect.get("website", ""),
+                prospect.get("contact_email", ""),
+                contact_name=prospect.get("contact_name", ""),
+                contact_research=prospect.get("contact_research", []),
+                research_summary=prospect.get("research_summary", ""),
+            )
             strategy = {"score": score["total"], "confidence": "medium" if len(prospect["evidence"]) >= 2 else "low",
                         "rationale": "Transparent rules-based assessment; AI semantic analysis is not configured.",
                         "risks": ["Review the source evidence before outreach."], "angles": [], "emails": []}
@@ -768,8 +1286,13 @@ class PartnerIntelligence:
         if not prospect:
             raise PartnerIntelligenceError("Prospect not found.")
         name, email = _text(payload.get("contact_name")), _text(payload.get("contact_email"))
-        if not name or "@" not in email:
+        if not name or not is_plausible_contact_email(email):
             raise PartnerIntelligenceError("A contact name and valid email address are required.")
+        if _recipient_kind(name, email) == "role_inbox" and int(prospect.get("fit_score") or 0) < ROLE_INBOX_FALLBACK_MIN_FIT:
+            raise PartnerIntelligenceError(
+                f"A team inbox is only a fallback for a strong-fit prospect (fit {ROLE_INBOX_FALLBACK_MIN_FIT}+). "
+                "Find a named decision-maker or strengthen the evidence-backed fit first."
+            )
         if _normalise_contact(email) != _normalise_contact(prospect.get("contact_email")):
             with self.database._connect() as conn:
                 if conn.execute("SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?", (_normalise_contact(email),)).fetchone():
@@ -778,7 +1301,8 @@ class PartnerIntelligence:
             conn.row_factory = sqlite3.Row
             before = dict(conn.execute("SELECT * FROM partner_prospects WHERE id = ?", (prospect_id,)).fetchone())
             conn.execute("UPDATE partner_prospects SET contact_name = ?, contact_email = ?, updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?", (name, email, prospect_id))
-            self.database._append_audit_event_conn(conn, entity_type="partner_prospect", entity_id=prospect_id, event_type="contact_set", actor=actor, source="partner_intelligence", before=before, after={"contact_name": name, "contact_email": email})
+            score = self._refresh_rule_score(conn, prospect_id)
+            self.database._append_audit_event_conn(conn, entity_type="partner_prospect", entity_id=prospect_id, event_type="contact_set", actor=actor, source="partner_intelligence", before=before, after={"contact_name": name, "contact_email": email, "recipient_kind": _recipient_kind(name, email), "score": score})
             conn.commit()
         return self.get_prospect(prospect_id) or {}
 
@@ -811,10 +1335,9 @@ class PartnerIntelligence:
             )
             if not cursor.rowcount:
                 raise PartnerIntelligenceError("This evidence has already been recorded.")
-            evidence = [dict(item) for item in conn.execute("SELECT * FROM partner_evidence WHERE prospect_id = ?", (prospect_id,))]
-            score = self._score(evidence, prospect["partner_type"], prospect.get("website", ""), prospect.get("contact_email", ""))
-            conn.execute("UPDATE partner_prospects SET fit_score = ?, score_json = ?, updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
-                         (score["total"], json.dumps(score, sort_keys=True), prospect_id))
+            score = self._refresh_rule_score(conn, prospect_id)
+            conn.execute("UPDATE partner_prospects SET updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
+                         (prospect_id,))
             self.database._append_audit_event_conn(conn, entity_type="partner_prospect", entity_id=prospect_id,
                 event_type="evidence_added", actor=actor, source="partner_intelligence", before=None,
                 after={"source_url": url, "score": score})
@@ -839,6 +1362,7 @@ class PartnerIntelligence:
                          (prospect_id, contact_name, source_url, source_title, fact_text, source_hash)
                          VALUES (?, ?, ?, ?, ?, ?)""",
                          (prospect_id, name, url, _text(payload.get("source_title")) or url, fact, digest))
+            self._refresh_rule_score(conn, prospect_id)
             self.database._append_audit_event_conn(conn, entity_type="partner_prospect", entity_id=prospect_id,
                 event_type="contact_research_added", actor=actor, source="partner_intelligence", before=None,
                 after={"contact_name": name, "source_url": url})
@@ -906,8 +1430,20 @@ class PartnerIntelligence:
         if prospect["fit_score"] < 50:
             raise PartnerIntelligenceError("This prospect needs a stronger, source-backed fit before drafting.")
         contact_name = _text(prospect.get("contact_name"))
+        contact_email = _text(prospect.get("contact_email"))
         contact_research = prospect["contact_research"]
-        if contact_name and contact_name != "Partnerships team" and not contact_research:
+        if not contact_email or not is_plausible_contact_email(contact_email):
+            raise PartnerIntelligenceError("A verified recipient email is required before drafting.")
+        if not contact_name:
+            raise PartnerIntelligenceError("Choose a named decision-maker or eligible team inbox before drafting.")
+        recipient_kind = _recipient_kind(contact_name, contact_email)
+        if recipient_kind == "role_inbox":
+            if prospect["fit_score"] < ROLE_INBOX_FALLBACK_MIN_FIT:
+                raise PartnerIntelligenceError(
+                    f"A team inbox is only a fallback for a strong-fit prospect (fit {ROLE_INBOX_FALLBACK_MIN_FIT}+). "
+                    "Find a named decision-maker before drafting."
+                )
+        elif not contact_research and contact_name != "Partnerships team":
             raise PartnerIntelligenceError("Add source-backed public research about the named contact before personalizing a pitch.")
         preferences = preferences or {}
         requested_template = _text(preferences.get("template_id"))
@@ -1103,8 +1639,14 @@ class PartnerIntelligence:
             if not draft or draft["status"] != "approved":
                 raise PartnerIntelligenceError("Approve this draft before handing it to email.")
             prospect = conn.execute("SELECT * FROM partner_prospects WHERE id = ?", (draft["prospect_id"],)).fetchone()
-        if not prospect or not _text(prospect["contact_email"]):
+        if not prospect or not _text(prospect["contact_email"]) or not is_plausible_contact_email(_text(prospect["contact_email"])):
             raise PartnerIntelligenceError("A verified recipient email is required for handoff.")
+        with self.database._connect() as conn:
+            if conn.execute(
+                "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",
+                (_normalise_contact(prospect["contact_email"]),),
+            ).fetchone():
+                raise PartnerIntelligenceError("This contact has opted out and cannot be handed off.")
         key = f"partner-pitch:{draft_id}:v1"
         outbox_id = self.database.enqueue_email_outbox(
             interview_id=None, email_type="partner_outreach", sent_to=prospect["contact_email"],

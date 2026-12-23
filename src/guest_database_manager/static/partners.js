@@ -3,7 +3,7 @@
   const csrf = () => (document.cookie.split(';').map((v) => v.trim()).find((v) => v.startsWith('dashboard_csrf=')) || '').split('=').slice(1).join('=');
   const escape = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
   const {stageFor, nextStepFor, matchesFilters, sortProspects} = window.PartnerWorkflow;
-  const stageLabel = {contact:'Needs recipient', research:'Needs verification', sources:'Needs evidence', pitch:'Ready to pitch'};
+  const stageLabel = {contact:'Needs recipient', research:'Needs verification', sources:'Needs evidence', pitch:'Ready to pitch', recommended:'Recommended'};
   const stageHelp = {
     contact:'Select the person this partnership should reach.',
     research:'Confirm the recipient’s current role with a public source.',
@@ -13,8 +13,26 @@
   let activeStage = 'all';
   let latestProspects = [];
   let latestTemplates = [];
+  let roleInboxMinFit = 75;
+  let recommendedMinFit = 70;
   const skippedNext = new Set();
   const activeDraftsOf = (item) => (item.drafts || []).filter((draft) => draft.status !== 'retired');
+  const recipientKindLabel = (kind) => ({named_person: 'Named recipient', role_inbox: 'Team inbox'}[kind] || 'Needs recipient');
+  const recipientBadge = (item) => {
+    const rec = item.recommendation || {};
+    const kind = rec.recipient_kind || item.recipient_kind || (item.contact_name ? 'named_person' : 'none');
+    if (rec.has_recipient) {
+      return `<span class="partner-badge ${kind === 'named_person' ? 'is-named' : 'is-role'}">${escape(kind === 'named_person' ? 'Named recipient' : 'Team inbox fallback')}</span>`;
+    }
+    return '<span class="partner-badge is-missing">Needs recipient</span>';
+  };
+  const tierBadge = (item) => item.tier === 'flagship'
+    ? '<span class="partner-badge is-flagship">Flagship reach</span>'
+    : '';
+  const recommendationReasons = (item) => {
+    const reasons = (item.recommendation || {}).reasons || [];
+    return reasons.length ? `<ul class="partner-reason-list">${reasons.map((reason) => `<li>${escape(reason)}</li>`).join('')}</ul>` : '';
+  };
   function setActiveStage(stage) {
     activeStage = stage;
     document.querySelectorAll('[data-stage-filter]').forEach((button) => {
@@ -106,7 +124,8 @@
       .filter((item) => !skippedNext.has(String(item.id)))
       .slice()
       .sort((left, right) => (
-        priority[stageFor(left)] - priority[stageFor(right)]
+        Number(Boolean(right.recommendation?.recommended)) - Number(Boolean(left.recommendation?.recommended))
+        || priority[stageFor(left)] - priority[stageFor(right)]
         || Number(right.fit_score || 0) - Number(left.fit_score || 0)
       ));
     const item = ranked[0];
@@ -117,7 +136,7 @@
     const stage = stageFor(item);
     const step = nextStepFor(item, {hasTemplates: latestTemplates.length > 0});
     const why = {
-      contact: 'No verified recipient yet. Pick the best public candidate or let the engine find one.',
+      contact: `No verified recipient yet. Pick the best public candidate or let the engine find one. Team inboxes are fallback only at fit ${roleInboxMinFit}+.`,
       research: 'The recipient needs a current public profile before a personalised pitch.',
       sources: `This pitch needs a second independent source (${item.readiness?.independent_source_domains || 0}/2 domains).`,
       pitch: activeDraftsOf(item).length ? 'A draft is ready for your review and approval.' : 'Evidence is complete; the next step is drafting the pitch.',
@@ -171,7 +190,7 @@
     const when = last.started_at ? new Date(last.started_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : 'Never';
     const interval = Number(engine?.interval_seconds || 86400);
     const schedule = engine?.enabled ? `Automatic every ${Math.max(1, Math.round(interval / 3600))}h` : 'Manual only';
-    target.innerHTML = `<dl class="partner-engine-grid"><div><dt>State</dt><dd><span class="status-chip ${stateTone}">${escape(state)}</span></dd></div><div><dt>Last run</dt><dd>${escape(when)}</dd></div><div><dt>Schedule</dt><dd>${escape(schedule)}</dd></div><div><dt>Prospects processed</dt><dd>${escape(details.prospects_processed ?? 0)}</dd></div><div><dt>Enriched</dt><dd>${escape(details.enriched ?? 0)}</dd></div><div><dt>Public web</dt><dd>${escape(details.public_web_runs ?? 0)}</dd></div><div><dt>Contact candidates</dt><dd>${escape(details.contact_candidates ?? 0)}</dd></div><div><dt>Auto-selected</dt><dd>${escape(details.auto_selected ?? 0)}</dd></div><div><dt>Pitches drafted</dt><dd>${escape(details.drafts_created ?? 0)}</dd></div><div><dt>Errors</dt><dd>${escape(errors.length)}</dd></div></dl><p class="field-hint">${escape(engine?.apollo_live_enabled ? 'Apollo live enrichment is enabled for recipient discovery.' : 'Apollo live enrichment is unavailable; public-source research remains available.')} ${escape(engine?.auto_select_high_confidence ? 'Auto-select is ON only for a single high-confidence candidate; pitches still require approval.' : 'Auto-select is OFF; recipient selection remains manual.')} The engine never sends or approves a pitch.</p>${errors.length ? `<details class="partner-secondary-tools"><summary>${escape(errors.length)} issue${errors.length === 1 ? '' : 's'} from the last run</summary><ul>${errors.slice(0, 5).map((item) => `<li>${escape(item.error || 'Unknown error')}</li>`).join('')}</ul></details>` : ''}`;
+    target.innerHTML = `<dl class="partner-engine-grid"><div><dt>State</dt><dd><span class="status-chip ${stateTone}">${escape(state)}</span></dd></div><div><dt>Last run</dt><dd>${escape(when)}</dd></div><div><dt>Schedule</dt><dd>${escape(schedule)}</dd></div><div><dt>Prospects processed</dt><dd>${escape(details.prospects_processed ?? 0)}</dd></div><div><dt>Enriched</dt><dd>${escape(details.enriched ?? 0)}</dd></div><div><dt>Public web</dt><dd>${escape(details.public_web_runs ?? 0)}</dd></div><div><dt>Contact candidates</dt><dd>${escape(details.contact_candidates ?? 0)}</dd></div><div><dt>Auto-selected</dt><dd>${escape(details.auto_selected ?? 0)}</dd></div><div><dt>Team inbox fallbacks</dt><dd>${escape(details.role_inbox_fallbacks ?? 0)}</dd></div><div><dt>Recommended ready</dt><dd>${escape(details.recommended_ready ?? 0)}</dd></div><div><dt>Pitches drafted</dt><dd>${escape(details.drafts_created ?? 0)}</dd></div><div><dt>Errors</dt><dd>${escape(errors.length)}</dd></div></dl><p class="field-hint">${escape(engine?.apollo_live_enabled ? 'Apollo live enrichment is enabled for recipient discovery.' : 'Apollo live enrichment is unavailable; public-source research remains available.')} ${escape(engine?.auto_select_high_confidence ? 'Auto-select is ON for one high-confidence named candidate, or a single team-inbox fallback at strong fit; pitches still require approval.' : 'Auto-select is OFF; recipient selection remains manual.')} The engine never sends or approves a pitch.</p>${errors.length ? `<details class="partner-secondary-tools"><summary>${escape(errors.length)} issue${errors.length === 1 ? '' : 's'} from the last run</summary><ul>${errors.slice(0, 5).map((item) => `<li>${escape(item.error || 'Unknown error')}</li>`).join('')}</ul></details>` : ''}`;
     const button = $('#partner-engine-run');
     if (button) {
       button.disabled = running;
@@ -192,10 +211,31 @@
     return null;
   }
 
+  function renderRecommended(data) {
+    const target = $('#partner-recommended-list');
+    if (!target) return;
+    const items = data.recommended_prospects || [];
+    const summary = data.recommendation_summary || {};
+    if (!items.length) {
+      target.innerHTML = `<p class="empty-state">No recommended partners yet. A partner is recommended only with a verified recipient, at least two independent public sources, and fit ${escape(recommendedMinFit)}+. Team inboxes are a fallback only at fit ${escape(roleInboxMinFit)}+. ${escape(summary.needs_recipient ?? 0)} prospect(s) still need a recipient.</p>`;
+      return;
+    }
+    target.innerHTML = items.map((item) => {
+      const rec = item.recommendation || {};
+      const step = nextStepFor(item, {hasTemplates: latestTemplates.length > 0});
+      const recipientLine = item.contact_email
+        ? `<p class="partner-recipient"><strong>${escape(rec.recipient_kind === 'named_person' ? 'Named recipient' : 'Team inbox fallback')}:</strong> ${escape(item.contact_name || 'Partnerships team')} &lt;${escape(item.contact_email)}&gt;</p>`
+        : '';
+      return `<article class="partner-recommended-card" data-recommended-id="${item.id}"><div class="partner-recommended-topline">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">Fit ${escape(item.fit_score)}/100</span><span class="partner-badge">Priority ${escape(rec.priority_score ?? item.priority_score ?? item.fit_score)}</span></div><p class="eyebrow">${escape(String(item.partner_type || '').replaceAll('_', ' '))} · ${escape(item.tier_label || 'Growth partner')}</p><h3>${escape(item.organisation_name)}</h3>${recipientLine}<p>${escape(item.research_summary || 'Evidence-backed partner opportunity.')}</p>${recommendationReasons(item)}<div class="partner-next-actions"><button class="primary-button" type="button" data-next-step="${item.id}" data-next-action="${escape(step.action)}">${escape(step.label)}</button></div></article>`;
+    }).join('');
+  }
   async function load() {
     const [data, suggestionData, engine] = await Promise.all([request('/api/partners'), request('/api/partners/suggestions'), request('/api/partners/engine/status')]);
     latestProspects = data.prospects || [];
     latestTemplates = data.pitch_templates || [];
+    const policy = data.recommendation_summary?.policy || {};
+    roleInboxMinFit = Number(policy.role_inbox_fallback_min_fit || 75);
+    recommendedMinFit = Number(policy.recommended_min_fit || 70);
     populatePartnerTypeFilter(
       data.available_partner_types
       || Object.entries(latestProspects.reduce((counts, item) => {
@@ -205,6 +245,7 @@
       }, {})).map(([value, count]) => ({value, label: value.replaceAll('_', ' '), count}))
     );
     renderEngineStatus(engine);
+    renderRecommended(data);
     const reach = data.reach_proof || {};
     const formatCount = (value) => Number(value || 0).toLocaleString();
     const reachSummary = reach.lifetime_downloads_plays_views
@@ -215,11 +256,18 @@
     $('#pitch-performance').innerHTML = performance.length ? `<div class="pitch-performance-grid">${performance.map((item) => `<article><strong>${escape(item.angle_title) || escape(item.template_id)}</strong><span>${escape(item.sent ?? item.sample_size ?? 0)} sent · ${escape(item.replies)} replies · ${escape(item.meetings)} meetings · ${escape(item.bookings)} bookings</span><small>${item.reply_rate_pct == null ? '—' : `${escape(item.reply_rate_pct)}% reply`} · ${item.meeting_rate_pct == null ? '—' : `${escape(item.meeting_rate_pct)}% meeting`}</small></article>`).join('')}</div>${performance.some((item) => Number(item.sample_size || 0) >= 3) ? '<p class="field-hint">The engine will favor the strongest recorded angle when no template is explicitly chosen.</p>' : '<p class="field-hint">At least three sends per angle are needed before the engine starts favoring a winner.</p>'}` : '<p>No selected-pitch outcomes yet.</p>';
     const lookalikes = data.lookalike_brief || {};
     const segments = lookalikes.segments || [];
-    $('#partner-lookalikes').innerHTML = segments.length ? `<div class="lookalike-grid">${segments.map((segment) => `<article class="lookalike-card"><p class="eyebrow">${escape(String(segment.partner_type || '').replaceAll('_', ' '))}</p><h3>${escape(segment.label)}</h3><p>${escape(segment.why)}</p>${(segment.example_partners || []).length ? `<p><strong>Based on:</strong> ${segment.example_partners.map(escape).join(', ')}</p>` : ''}<div class="lookalike-queries">${(segment.search_queries || []).map((query) => `<a class="preset-chip" target="_blank" rel="noopener" href="https://www.google.com/search?q=${encodeURIComponent(query)}">${escape(query)}</a>`).join('')}</div></article>`).join('')}</div><p class="field-hint">${escape(lookalikes.source_note || 'Verify every source before adding a prospect.')}</p>` : '<p>No lookalike segments yet. Add or enrich a few prospects first.</p>';
+    const segmentCard = (segment) => `<article class="lookalike-card"><p class="eyebrow">${escape(String(segment.partner_type || '').replaceAll('_', ' '))}</p><h3>${escape(segment.label)}</h3><p>${escape(segment.why)}</p>${(segment.example_partners || []).length ? `<p><strong>Based on:</strong> ${segment.example_partners.map(escape).join(', ')}</p>` : ''}<div class="lookalike-queries">${(segment.search_queries || []).map((query) => `<a class="preset-chip" target="_blank" rel="noopener" href="https://www.google.com/search?q=${encodeURIComponent(query)}">${escape(query)}</a>`).join('')}</div></article>`;
+    const stretch = lookalikes.stretch_segments || [];
+    const stretchGoal = lookalikes.stretch_goal || {};
+    const stretchHtml = stretch.length ? `<section class="partner-lookalike-stretch"><p class="eyebrow">Stretch goal</p><h3>${escape(stretchGoal.label || 'Breakthrough reach')}</h3><p>${escape(stretchGoal.why || '')}</p>${stretchGoal.quality_gate ? `<p class="field-hint">${escape(stretchGoal.quality_gate)}</p>` : ''}<div class="lookalike-grid">${stretch.map(segmentCard).join('')}</div>${(stretchGoal.principles || []).length ? `<ul>${stretchGoal.principles.map((item) => `<li>${escape(item)}</li>`).join('')}</ul>` : ''}</section>` : '';
+    $('#partner-lookalikes').innerHTML = (segments.length ? `<div class="lookalike-grid">${segments.map(segmentCard).join('')}</div><p class="field-hint">${escape(lookalikes.source_note || 'Verify every source before adding a prospect.')}</p>` : '<p>No lookalike segments yet. Add or enrich a few prospects first.</p>') + stretchHtml;
     $('#suggestions').innerHTML = suggestionData.suggestions.map((item, index) => `<article class="card"><h3>${escape(item.organisation_name)}</h3><p>${escape(item.research_summary)}</p><p>${item.evidence.length} public sources retained on import.</p><button class="secondary-button" type="button" data-import="${index}">Import for review</button></article>`).join('') || '<p>No current suggestions.</p>';
     const stageCounts = data.prospects.reduce((counts, item) => { const stage = stageFor(item); counts[stage] += 1; return counts; }, {contact:0, research:0, sources:0, pitch:0});
+    const recommendedCount = data.prospects.filter((item) => item.recommendation?.recommended).length;
     $('[data-stage-count="all"]').textContent = data.prospects.length;
     Object.entries(stageCounts).forEach(([stage, count]) => { $(`[data-stage-count="${stage}"]`).textContent = count; });
+    const recommendedCounter = $('[data-stage-count="recommended"]');
+    if (recommendedCounter) recommendedCounter.textContent = recommendedCount;
     $('#prospects').innerHTML = data.prospects.length ? data.prospects.map((item) => {
       const id = item.id;
       const stage = stageFor(item);
@@ -228,11 +276,17 @@
       const selectedDraft = activeDrafts.find((draft) => draft.selected_at || draft.status === 'approved');
       let next = '';
       if (!item.contact_name) {
-        const candidates = (item.contact_candidates || []).map((candidate) => `<article class="recipient-candidate" role="listitem"><div><strong>${escape(candidate.contact_name) || 'Unnamed contact'}</strong><span>${escape(candidate.role_title) || 'Role not provided'}</span><span>${escape(candidate.contact_email) || 'Email not returned'} · ${escape(candidate.provider)} · ${escape(candidate.confidence)} confidence</span></div>${candidate.contact_email ? `<button class="secondary-button" type="button" data-select-contact="${id}" data-candidate="${candidate.id}">Choose this recipient</button>` : ''}</article>`).join('');
+        const candidates = (item.contact_candidates || []).map((candidate) => {
+          const roleInbox = candidate.recipient_kind === 'role_inbox' || !String(candidate.contact_name || '').trim() || /^(partnerships? team|team|press team|media team|communications team)$/i.test(String(candidate.contact_name || '').trim());
+          const blockedRole = roleInbox && Number(item.fit_score || 0) < roleInboxMinFit;
+          const kindNote = roleInbox ? `Team inbox fallback${blockedRole ? ` — needs fit ${roleInboxMinFit}+` : ''}` : 'Named decision-maker';
+          const choose = candidate.contact_email && !blockedRole ? `<button class="secondary-button" type="button" data-select-contact="${id}" data-candidate="${candidate.id}">Choose this recipient</button>` : '';
+          return `<article class="recipient-candidate" role="listitem"><div><strong>${escape(candidate.contact_name) || (roleInbox ? 'Team inbox' : 'Unnamed contact')}</strong><span>${escape(candidate.role_title) || 'Role not provided'} · ${escape(kindNote)}</span><span>${escape(candidate.contact_email) || 'Email not returned'} · ${escape(candidate.provider)} · ${escape(candidate.confidence)} confidence</span></div>${choose}</article>`;
+        }).join('');
         const roleHints = (item.suggested_roles || []).map((role) => `<code>${escape(role)}</code>`).join(', ');
-        next = `<section class="recipient-step"><h4>Choose recipient</h4><p>Select a verified candidate, or add the intended recipient manually.</p>${roleHints ? `<p class="field-hint">Likely decision-maker roles to look for: ${roleHints}.</p>` : ''}${candidates ? `<div class="recipient-candidates" role="list">${candidates}</div><div class="recipient-actions"><button class="secondary-button" type="button" data-select-best-contact="${id}">Select best candidate</button></div>` : '<p class="empty-state">No usable recipient candidates yet. Enrich public sources or add the recipient below.</p>'}<form data-contact-form="${id}" class="guest-form"><label>Name<input name="contact_name" required></label><label>Email<input name="contact_email" type="email" required></label><button class="secondary-button">Save recipient</button></form></section>`;
+        next = `<section class="recipient-step"><h4>Choose recipient</h4><p>Select a verified candidate, or add the intended recipient manually. Named people are preferred; team inboxes are fallback only at fit ${escape(roleInboxMinFit)}+.</p>${roleHints ? `<p class="field-hint">Likely decision-maker roles to look for: ${roleHints}.</p>` : ''}${candidates ? `<div class="recipient-candidates" role="list">${candidates}</div><div class="recipient-actions"><button class="secondary-button" type="button" data-select-best-contact="${id}">Select best candidate</button></div>` : '<p class="empty-state">No usable recipient candidates yet. Enrich public sources or add the recipient below.</p>'}<form data-contact-form="${id}" class="guest-form"><label>Name<input name="contact_name" required></label><label>Email<input name="contact_email" type="email" required></label><button class="secondary-button">Save recipient</button></form></section>`;
       }
-      else if (!item.contact_research.length) next = `<p><strong>Next: research ${escape(item.contact_name)}.</strong> This is required before a personalised pitch.</p><button class="secondary-button" type="button" data-research-contact="${id}">Research public profile</button><p>Or add a verified source manually:</p><form data-contact-research-form="${id}" class="guest-form"><input name="contact_name" value="${escape(item.contact_name)}" type="hidden"><label>Source URL<input name="source_url" type="url" required></label><label>Source title<input name="source_title" required></label><label class="full-width">Public factual summary<textarea name="fact_text" required></textarea></label><button class="secondary-button">Save recipient research</button></form>`;
+      else if (item.readiness?.needs_contact_research ?? (!item.contact_research.length && item.recipient_kind !== 'role_inbox')) next = `<p><strong>Next: research ${escape(item.contact_name)}.</strong> This is required before a personalised pitch.</p><button class="secondary-button" type="button" data-research-contact="${id}">Research public profile</button><p>Or add a verified source manually:</p><form data-contact-research-form="${id}" class="guest-form"><input name="contact_name" value="${escape(item.contact_name)}" type="hidden"><label>Source URL<input name="source_url" type="url" required></label><label>Source title<input name="source_title" required></label><label class="full-width">Public factual summary<textarea name="fact_text" required></textarea></label><button class="secondary-button">Save recipient research</button></form>`;
       else if (item.readiness.needs_independent_source) next = `<p><strong>Research needed:</strong> add a second organisation source from a different website before this pitch can be generated. Current independent source domains: ${item.readiness.independent_source_domains}/2.</p><form data-evidence-form="${id}" class="guest-form"><label>Source URL<input name="source_url" type="url" required></label><label>Source title<input name="source_title" required></label><label class="full-width">Public factual summary<textarea name="fact_text" required></textarea></label><button class="secondary-button">Add independent source</button></form>`;
       else {
         const templateOptions = (data.pitch_templates || []).map((template) => `<option value="${escape(template.id)}">${escape(template.name)} — ${escape(template.objective)}</option>`).join('');
@@ -246,11 +300,13 @@
       const latestCoverage = Object.values((item.source_coverage || []).reduce((providers, run) => { if (!providers[run.provider]) providers[run.provider] = run; return providers; }, {}));
       const coverage = latestCoverage.length ? `<div class="source-coverage" aria-label="Source coverage">${latestCoverage.map((run) => `<span class="source-status ${escape(run.status)}">${escape(run.provider)} · ${escape(run.status)}${run.result_count ? ` (${run.result_count})` : run.error_code === 'no_results' ? ' (0 matches)' : ''}</span>`).join('')}</div>` : '<p>No multi-source enrichment run yet.</p>';
       const score = Number(item.fit_score) > 0 ? `Fit ${escape(item.fit_score)}/100` : 'Not scored';
-      const search = escape(`${item.organisation_name} ${item.partner_type} ${item.contact_name || ''} ${item.contact_email || ''}`.toLowerCase());
-      const recipient = item.contact_name ? `<p class="partner-recipient"><strong>Recipient:</strong> ${escape(item.contact_name)}${item.contact_email ? ` &lt;${escape(item.contact_email)}&gt;` : ''}</p>` : '';
-      const facts = `<dl class="partner-facts"><div><dt>Evidence</dt><dd>${item.evidence.length} source${item.evidence.length === 1 ? '' : 's'} · ${item.readiness.independent_source_domains}/2 domains</dd></div><div><dt>Recipient research</dt><dd>${item.contact_research.length ? 'Verified' : 'Needed'}</dd></div><div><dt>Pitch drafts</dt><dd>${item.drafts.length || 'None'}</dd></div><div><dt>Audience proof</dt><dd>${reach.lifetime_downloads_plays_views ? `${formatCount(reach.lifetime_downloads_plays_views)} lifetime · ${formatCount(reach.countries_reached)} countries` : 'Building'}</dd></div></dl>`;
+      const rec = item.recommendation || {};
+      const search = escape(`${item.organisation_name} ${item.partner_type} ${item.contact_name || ''} ${item.contact_email || ''} ${item.tier || ''}`.toLowerCase());
+      const recipient = item.contact_name ? `<p class="partner-recipient"><strong>Recipient:</strong> ${escape(item.contact_name)}${item.contact_email ? ` &lt;${escape(item.contact_email)}&gt;` : ''}<span class="partner-recipient-detail">${escape(recipientKindLabel(rec.recipient_kind || item.recipient_kind))}${rec.recommended ? ' · Recommended' : ''}${rec.role_inbox_fallback ? ` · Team inbox fallback (fit ${escape(roleInboxMinFit)}+)` : ''}</span></p>` : '';
+      const reasons = (rec.reasons || []).length ? `<div class="partner-recommendation-reasons"><strong>${rec.recommended ? 'Why recommended' : 'Recommendation status'}</strong>${recommendationReasons(item)}</div>` : '';
+      const facts = `<dl class="partner-facts"><div><dt>Evidence</dt><dd>${item.evidence.length} source${item.evidence.length === 1 ? '' : 's'} · ${item.readiness.independent_source_domains}/2 domains</dd></div><div><dt>Recipient research</dt><dd>${item.contact_research.length ? 'Verified' : (item.recipient_kind === 'role_inbox' ? 'Team inbox fallback' : 'Needed')}</dd></div><div><dt>Pitch drafts</dt><dd>${item.drafts.length || 'None'}</dd></div><div><dt>Audience proof</dt><dd>${reach.lifetime_downloads_plays_views ? `${formatCount(reach.lifetime_downloads_plays_views)} lifetime · ${formatCount(reach.countries_reached)} countries` : 'Building'}</dd></div></dl>`;
       const sponsorBrief = `<details class="sponsor-brief"><summary>Sponsor brief & audience proof</summary><dl><div><dt>Why this sponsor</dt><dd>${escape(item.strategy?.rationale || item.research_summary || 'Evidence is still being gathered.')}</dd></div><div><dt>Audience proof</dt><dd>${escape(reachSummary)}</dd></div><div><dt>Recommended ask</dt><dd>${escape(stageHelp[stage])}</dd></div></dl>${reach.source_note ? `<p class="field-hint">${escape(reach.source_note)}</p>` : ''}</details>`;
-      return `<article class="card partner-card" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}"><div class="partner-card-header"><div><p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(item.status)} · ${score} · ${escape(item.confidence)} confidence</p></div><div class="partner-card-aside"><span class="partner-stage">${stageLabel[stage]}</span><button class="primary-button" type="button" data-next-step="${id}" data-next-action="${step.action}">${escape(step.label)}</button></div></div>${recipient}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${sponsorBrief}<details class="partner-workflow"><summary><span><strong>Continue: ${stageLabel[stage]}</strong><small>${stageHelp[stage]}</small></span></summary><div class="partner-workflow-body">${next}<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div></div></details></div></details></article>`;
+      return `<article class="card partner-card" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}"><div class="partner-card-header"><div><p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(item.status)} · ${score} · ${escape(item.confidence)} confidence</p><div class="partner-card-badges">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">${escape(item.tier_label || 'Emerging')}</span></div></div><div class="partner-card-aside"><span class="partner-stage">${stageLabel[stage]}</span><button class="primary-button" type="button" data-next-step="${id}" data-next-action="${step.action}">${escape(step.label)}</button></div></div>${recipient}${reasons}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${sponsorBrief}<details class="partner-workflow"><summary><span><strong>Continue: ${stageLabel[stage]}</strong><small>${stageHelp[stage]}</small></span></summary><div class="partner-workflow-body">${next}<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div></div></details></div></details></article>`;
     }).join('') : '<p>No prospects yet.</p>';
     filterProspects();
     renderNextAction(data.prospects);
@@ -262,6 +318,11 @@
       renderNextAction(latestProspects);
       return;
     }
+    const button = event.target.closest('[data-next-step]');
+    if (!button) return;
+    await runNextStep(button, button.dataset.nextStep, button.dataset.nextAction);
+  });
+  $('#partner-recommended-list')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-next-step]');
     if (!button) return;
     await runNextStep(button, button.dataset.nextStep, button.dataset.nextAction);

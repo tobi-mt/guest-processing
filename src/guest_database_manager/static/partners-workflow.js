@@ -1,7 +1,11 @@
 (function exposePartnerWorkflow(root) {
   const stageFor = (item) => {
-    if (!item.contact_name) return 'contact';
-    if (!(item.contact_research || []).length) return 'research';
+    if (item.readiness?.needs_recipient === true && !item.readiness?.role_inbox_fallback) return 'contact';
+    if (!String(item.contact_name || '').trim()) return 'contact';
+    const needsResearch = typeof item.readiness?.needs_contact_research === 'boolean'
+      ? item.readiness.needs_contact_research
+      : !(item.contact_research || []).length && item.recipient_kind !== 'role_inbox';
+    if (needsResearch) return 'research';
     if (item.readiness?.needs_independent_source) return 'sources';
     return 'pitch';
   };
@@ -10,6 +14,7 @@
     const normalizedQuery = String(query).trim().toLowerCase();
     const partnerType = String(filters.partner_type || '').trim().toLowerCase();
     const recipient = String(filters.recipient || '').trim().toLowerCase();
+    const recommendation = item.recommendation || {};
     const candidates = (item.contact_candidates || []).filter((candidate) => candidate && candidate.contact_email);
     const hasRecipient = Boolean(String(item.contact_name || '').trim());
     const searchable = [
@@ -26,8 +31,15 @@
     if (recipient === 'needs_recipient' && hasRecipient) return false;
     if (recipient === 'has_candidates' && !candidates.length) return false;
     if (recipient === 'needs_candidates' && candidates.length) return false;
-    return (!normalizedQuery || searchable.includes(normalizedQuery))
-      && (stage === 'all' || stageFor(item) === stage);
+    if (recipient === 'recommended' && !recommendation.recommended) return false;
+    if (recipient === 'named_recipient' && !(recommendation.recipient_kind === 'named_person' && recommendation.has_recipient)) return false;
+    if (recipient === 'role_inbox_fallback' && !recommendation.role_inbox_fallback) return false;
+    if (stage === 'recommended') {
+      if (!recommendation.recommended) return false;
+    } else if (stage !== 'all' && stageFor(item) !== stage) {
+      return false;
+    }
+    return (!normalizedQuery || searchable.includes(normalizedQuery));
   };
 
   const sortProspects = (items, sort = 'fit') => {
@@ -60,6 +72,14 @@
         (stageRank[stageFor(a)] ?? 9) - (stageRank[stageFor(b)] ?? 9)
         || fit(b) - fit(a)
         || id(a) - id(b)
+      ));
+    }
+    if (sort === 'priority') {
+      return list.sort((a, b) => (
+        Number(b.recommendation?.priority_score || 0) - Number(a.recommendation?.priority_score || 0)
+        || fit(b) - fit(a)
+        || updated(b).localeCompare(updated(a))
+        || id(b) - id(a)
       ));
     }
     return list.sort((a, b) => fit(b) - fit(a) || updated(b).localeCompare(updated(a)) || id(b) - id(a));

@@ -545,3 +545,228 @@ def test_partner_engine_auto_selects_only_single_high_confidence_candidate(tmp_p
     assert summary["auto_selected"] == 1
     assert refreshed["contact_name"] == "Jordan Lee"
     assert service.partner_engine_status()["auto_select_high_confidence"] is True
+
+
+def test_recommended_partners_require_recipient_and_show_reasons(intelligence: PartnerIntelligence):
+    flagship = intelligence.create_prospect(
+        {
+            "organisation_name": "Celebrity Voice",
+            "website": "https://voice.example",
+            "partner_type": "public_figure",
+            "research_summary": "A bestselling author and award-winning speaker with a new resilience book.",
+        },
+        actor="tester",
+    )
+    for source_url, fact in (
+        ("https://voice.example/news", "Celebrity Voice announced a new bestselling book and speaking tour about resilience, purpose and healing."),
+        ("https://publisher.example/voice", "Independent coverage confirms the author's new book and faith community programme."),
+    ):
+        intelligence.add_evidence(flagship["id"], {"source_url": source_url, "source_title": "Coverage", "fact_text": fact}, actor="tester")
+
+    no_recipient = intelligence.get_prospect(flagship["id"])
+    assert no_recipient["tier"] == "flagship"
+    assert no_recipient["fit_score"] >= 70
+    assert no_recipient["recommendation"]["recommended"] is False
+    assert "Needs a verified recipient" in no_recipient["recommendation"]["reasons"]
+    assert intelligence.recommended_prospects() == []
+
+    named = intelligence.create_prospect(
+        {
+            "organisation_name": "Hope Press",
+            "website": "https://hope.example",
+            "contact_name": "Ava Stone",
+            "contact_email": "ava.stone@hope.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A values-aligned publisher with a current resilience programme.",
+        },
+        actor="tester",
+    )
+    _add_two_sources(intelligence, named["id"])
+    loaded = intelligence.get_prospect(named["id"])
+    assert loaded["recommendation"]["recommended"] is True
+    assert loaded["recommendation"]["recipient_kind"] == "named_person"
+    assert "Named recipient with verified email" in loaded["recommendation"]["reasons"]
+    assert [item["id"] for item in intelligence.recommended_prospects()] == [named["id"]]
+
+
+def test_role_inbox_fallback_requires_strong_fit_and_allows_drafting(intelligence: PartnerIntelligence):
+    weak = intelligence.create_prospect(
+        {
+            "organisation_name": "Small Team",
+            "website": "https://small.example",
+            "partner_type": "author_publisher",
+        },
+        actor="tester",
+    )
+    intelligence.add_evidence(
+        weak["id"],
+        {"source_url": "https://small.example/about", "source_title": "About", "fact_text": "Small Team publishes community stories."},
+        actor="tester",
+    )
+    assert intelligence.get_prospect(weak["id"])["fit_score"] < 75
+    with pytest.raises(PartnerIntelligenceError, match="team inbox is only a fallback"):
+        intelligence.set_contact(
+            weak["id"],
+            {"contact_name": "Partnerships team", "contact_email": "partnerships@small.example"},
+            actor="tester",
+        )
+
+    strong = intelligence.create_prospect(
+        {
+            "organisation_name": "Hope Press",
+            "website": "https://hope.example",
+            "partner_type": "author_publisher",
+        },
+        actor="tester",
+    )
+    _add_two_sources(intelligence, strong["id"])
+    assert intelligence.get_prospect(strong["id"])["fit_score"] >= 75
+    selected = intelligence.set_contact(
+        strong["id"],
+        {"contact_name": "Partnerships team", "contact_email": "partnerships@hope.example"},
+        actor="tester",
+    )
+    assert selected["recipient_kind"] == "role_inbox"
+    assert selected["readiness"]["role_inbox_fallback"] is True
+    assert selected["recommendation"]["recommended"] is True
+    drafted = intelligence.draft_pitch(strong["id"], actor="tester")
+    assert drafted["drafts"][0]["status"] == "draft"
+    assert "Partnerships team" in drafted["drafts"][0]["body"]
+
+
+def test_high_profile_partners_are_supported_and_stretch_segments_include_flagship_reach(intelligence: PartnerIntelligence):
+    figure = intelligence.create_prospect(
+        {
+            "organisation_name": "Award-Winning Author",
+            "website": "https://author.example",
+            "partner_type": "public_figure",
+            "research_summary": "Bestselling author, speaker and public figure.",
+        },
+        actor="tester",
+    )
+    brand = intelligence.create_prospect(
+        {
+            "organisation_name": "Purpose Brand",
+            "website": "https://brand.example",
+            "partner_type": "brand",
+            "research_summary": "A major purpose-led wellbeing brand.",
+        },
+        actor="tester",
+    )
+    assert "Publicist" in figure["suggested_roles"]
+    assert "Head of Brand Partnerships" in brand["suggested_roles"]
+    intelligence.add_evidence(
+        figure["id"],
+        {"source_url": "https://author.example/news", "source_title": "News",
+         "fact_text": "Award-Winning Author announced a new bestselling resilience book and international speaking tour."},
+        actor="tester",
+    )
+    intelligence.add_evidence(
+        figure["id"],
+        {"source_url": "https://media.example/profile", "source_title": "Profile",
+         "fact_text": "Media coverage describes the author as a bestselling public figure and award-winning speaker."},
+        actor="tester",
+    )
+    loaded = intelligence.get_prospect(figure["id"])
+    assert loaded["tier"] == "flagship"
+    assert loaded["score"]["mutual_value"] == 10
+    brief = intelligence.lookalike_brief()
+    assert [segment["partner_type"] for segment in brief["stretch_segments"]] == ["public_figure", "brand"]
+    assert brief["stretch_goal"]["principles"]
+    assert "named decision-makers" in brief["stretch_goal"]["quality_gate"].lower()
+
+
+def test_partner_engine_autoselects_role_inbox_fallback_only_for_strong_fit(tmp_path: Path, monkeypatch):
+    service = GuestWebService(tmp_path / "partner-engine-role-inbox.db")
+    monkeypatch.setattr("guest_database_manager.web_interface.curated_signals", lambda: [])
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_AUTO_SELECT_HIGH_CONFIDENCE", "true")
+    prospect = service.partner_intelligence.create_prospect(
+        {
+            "organisation_name": "Hope Press",
+            "website": "https://hope.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A values-aligned publisher with a current resilience programme.",
+        },
+        actor="tester",
+    )
+    _add_two_sources(service.partner_intelligence, prospect["id"])
+    with service.partner_intelligence.database._connect() as conn:
+        conn.execute(
+            """INSERT INTO partner_contact_candidates
+               (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                evidence_text, provider, verification_status)
+               VALUES (?, '', 'partnerships@hope.example', 'Partnerships / organisation inbox', 'high',
+                       'https://hope.example/contact', 'Published contact.', 'public_web', 'published')""",
+            (prospect["id"],),
+        )
+        conn.commit()
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "enrich_from_free_sources",
+        lambda prospect_id, *, actor: service.partner_intelligence.get_prospect(prospect_id),
+    )
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "analyze_fit",
+        lambda prospect_id, *, actor, episode_context=None, pitch_preferences=None:
+            service.partner_intelligence.get_prospect(prospect_id),
+    )
+
+    summary = service.run_partner_engine_cycle(actor="tester", max_prospects=1)
+    refreshed = service.partner_intelligence.get_prospect(prospect["id"])
+
+    assert summary["auto_selected"] == 1
+    assert summary["role_inbox_fallbacks"] == 1
+    assert summary["drafts_created"] >= 1
+    assert refreshed["contact_name"] == "Partnerships team"
+    assert refreshed["recipient_kind"] == "role_inbox"
+    assert refreshed["recommendation"]["role_inbox_fallback"] is True
+    assert refreshed["recommendation"]["recommended"] is True
+    assert refreshed["drafts"]
+
+
+def test_partner_engine_drafts_ready_prospect_even_when_stage_is_pitch(tmp_path: Path, monkeypatch):
+    service = GuestWebService(tmp_path / "partner-engine-pitch-stage.db")
+    monkeypatch.setattr("guest_database_manager.web_interface.curated_signals", lambda: [])
+    prospect = service.partner_intelligence.create_prospect(
+        {
+            "organisation_name": "Hope Press",
+            "website": "https://hope.example",
+            "contact_name": "Ava Stone",
+            "contact_email": "ava.stone@hope.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A values-aligned publisher with a timely resilience programme.",
+        },
+        actor="tester",
+    )
+    _add_two_sources(service.partner_intelligence, prospect["id"])
+    service.partner_intelligence.add_contact_research(
+        prospect["id"],
+        {
+            "contact_name": "Ava Stone",
+            "source_url": "https://hope.example/team",
+            "source_title": "Team",
+            "fact_text": "Ava Stone leads partnerships at Hope Press.",
+        },
+        actor="tester",
+    )
+    assert service._partner_stage(service.partner_intelligence.get_prospect(prospect["id"])) == "pitch"
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "enrich_from_free_sources",
+        lambda prospect_id, *, actor: service.partner_intelligence.get_prospect(prospect_id),
+    )
+    monkeypatch.setattr(
+        service.partner_intelligence,
+        "analyze_fit",
+        lambda prospect_id, *, actor, episode_context=None, pitch_preferences=None:
+            service.partner_intelligence.get_prospect(prospect_id),
+    )
+
+    summary = service.run_partner_engine_cycle(actor="tester", max_prospects=1)
+    refreshed = service.partner_intelligence.get_prospect(prospect["id"])
+
+    assert summary["prospects_processed"] == 1
+    assert summary["drafts_created"] == 1
+    assert refreshed["drafts"]
+    assert all(draft["status"] == "draft" for draft in refreshed["drafts"])

@@ -255,3 +255,101 @@ def test_partner_api_filters_and_sorts_prospects_and_page_exposes_controls(monke
         assert [item["value"] for item in by_name["available_partner_types"]] == [
             "author_publisher", "charity", "wellbeing",
         ]
+
+
+def test_public_web_recipient_discovery_extracts_named_decision_maker(monkeypatch, tmp_path: Path):
+    pages = {
+        "https://hope.example": '<html><body><a href="/team">Team</a></body></html>',
+        "https://hope.example/team": (
+            '<html><body>'
+            '<script type="application/ld+json">'
+            '{"@type":"Person","name":"Ava Stone","jobTitle":"Director of Partnerships","email":"mailto:ava@hope.example"}'
+            '</script>'
+            '<a href="mailto:ava@hope.example">Email Ava Stone</a>'
+            '<a href="mailto:partnerships@hope.example">Partnerships</a>'
+            '</body></html>'
+        ),
+    }
+
+    def fake_urlopen(request, timeout=0):
+        url = request.full_url if hasattr(request, "full_url") else str(request)
+        if url not in pages:
+            raise URLError("not found")
+        return _FakePage(pages[url], url)
+
+    def failed_search(_guest):
+        raise ValueError("Search unavailable")
+
+    monkeypatch.setattr("guest_database_manager.partner_intelligence.urlopen", fake_urlopen)
+    monkeypatch.setattr("guest_database_manager.partner_intelligence.research_guest_from_google_search", failed_search)
+    service = GuestWebService(tmp_path / "partner-named-web.db")
+    prospect = service.create_partner_prospect({
+        "organisation_name": "Hope Press",
+        "website": "https://hope.example",
+        "partner_type": "author_publisher",
+    }, actor="tester")
+
+    updated = service.partner_intelligence.enrich_from_public_web(prospect["id"], actor="tester")
+    named = next(item for item in updated["contact_candidates"] if item["contact_email"] == "ava@hope.example")
+    role = next(item for item in updated["contact_candidates"] if item["contact_email"] == "partnerships@hope.example")
+
+    assert named["contact_name"] == "Ava Stone"
+    assert named["role_title"] == "Director of Partnerships"
+    assert named["recipient_kind"] == "named_person"
+    assert role["recipient_kind"] == "role_inbox"
+
+
+def test_partner_api_recommended_view_requires_recipient_and_exposes_policy(tmp_path: Path):
+    service = GuestWebService(tmp_path / "partner-recommended-api.db")
+    ready = service.create_partner_prospect({
+        "organisation_name": "Hope Press",
+        "website": "https://hope.example",
+        "contact_name": "Ava Stone",
+        "contact_email": "ava.stone@hope.example",
+        "partner_type": "author_publisher",
+        "research_summary": "A values-aligned publisher with a timely resilience programme.",
+    }, actor="tester")
+    service.add_partner_evidence(ready["id"], {
+        "source_url": "https://hope.example/news",
+        "source_title": "Launch",
+        "fact_text": "Hope Press announced a new resilience, purpose and healing book launch.",
+    }, actor="tester")
+    service.add_partner_evidence(ready["id"], {
+        "source_url": "https://publisher.example/releases",
+        "source_title": "Coverage",
+        "fact_text": "Independent coverage confirms a current personal growth and faith community programme.",
+    }, actor="tester")
+
+    missing = service.create_partner_prospect({
+        "organisation_name": "No Recipient Press",
+        "website": "https://norecipient.example",
+        "partner_type": "author_publisher",
+        "research_summary": "A values-aligned publisher with a timely resilience programme.",
+    }, actor="tester")
+    service.add_partner_evidence(missing["id"], {
+        "source_url": "https://norecipient.example/news",
+        "source_title": "Launch",
+        "fact_text": "No Recipient Press announced a new resilience, purpose and healing book launch.",
+    }, actor="tester")
+    service.add_partner_evidence(missing["id"], {
+        "source_url": "https://publisher.example/no-recipient",
+        "source_title": "Coverage",
+        "fact_text": "Independent coverage confirms a current personal growth and faith community programme.",
+    }, actor="tester")
+
+    payload = service.list_partner_prospects(stage="recommended")
+    assert [item["id"] for item in payload["prospects"]] == [ready["id"]]
+    assert [item["id"] for item in payload["recommended_prospects"]] == [ready["id"]]
+    summary = payload["recommendation_summary"]
+    assert summary["recommended"] == 1
+    assert summary["needs_recipient"] == 1
+    assert summary["named_recipients"] == 1
+    assert summary["policy"]["recommended_min_fit"] == 70
+    assert summary["policy"]["role_inbox_fallback_min_fit"] == 75
+
+    assert [item["id"] for item in service.list_partner_prospects(recipient="recommended")["prospects"]] == [ready["id"]]
+    assert [item["id"] for item in service.list_partner_prospects(recipient="named_recipient")["prospects"]] == [ready["id"]]
+    assert service.list_partner_prospects(recipient="role_inbox_fallback")["prospects"] == []
+    priority = service.list_partner_prospects(sort="priority")
+    assert priority["filters"]["sort"] == "priority"
+    assert priority["prospects"][0]["id"] == ready["id"]
