@@ -13693,7 +13693,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     )
                     self._send_json(HTTPStatus.CREATED, result)
                     return
-                campaign_match = re.fullmatch(r"/api/newsletter/campaigns/(\d+)/(approve|send|cancel|update|retry-failed)", request_path)
+                campaign_match = re.fullmatch(r"/api/newsletter/campaigns/(\d+)/(approve|send|cancel|update|retry-failed|schedule)", request_path)
                 if campaign_match:
                     campaign_id = int(campaign_match.group(1))
                     action = campaign_match.group(2)
@@ -13712,6 +13712,12 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                             campaign_id,
                             actor=actor,
                             confirm=bool(payload.get("confirm")),
+                        )
+                    elif action == "schedule":
+                        result = self.service.newsletter.schedule_campaign(
+                            campaign_id,
+                            scheduled_at=str(payload.get("scheduled_at") or ""),
+                            actor=actor,
                         )
                     elif action == "cancel":
                         result = self.service.newsletter.cancel_campaign(campaign_id, actor=actor)

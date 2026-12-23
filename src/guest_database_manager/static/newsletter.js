@@ -366,7 +366,8 @@ function renderCampaigns(campaigns) {
 
     const counts = document.createElement('p');
     counts.className = 'field-hint';
-    counts.textContent = `Recipients: ${campaign.total_recipients || 0} · sent ${campaign.sent_count || 0} · failed ${campaign.failed_count || 0} · skipped ${campaign.skipped_count || 0}${campaign.last_error ? ` · ${campaign.last_error}` : ''}`;
+    const scheduled = campaign.scheduled_at ? ` · scheduled ${shortDate(campaign.scheduled_at)}` : '';
+    counts.textContent = `Recipients: ${campaign.total_recipients || 0} · sent ${campaign.sent_count || 0} · failed ${campaign.failed_count || 0} · skipped ${campaign.skipped_count || 0}${scheduled}${campaign.last_error ? ` · ${campaign.last_error}` : ''}`;
     card.appendChild(counts);
 
     const actions = document.createElement('div');

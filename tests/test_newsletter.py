@@ -949,3 +949,54 @@ def test_prepare_christmas_eve_special_creates_rich_idempotent_draft(temp_db):
         actor="tester", refresh_draft=True,
     )
     assert approved_repeat["status"] == "exists"
+
+
+def test_scheduled_campaign_sends_at_due_time_only_once(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.newsletter import NewsletterError, NewsletterService
+
+    manager = FakeEmailManager()
+    service = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+    )
+    service.import_wordpress_csv(
+        _csv([("reader@example.com", "Reader", "Subscribed")]), actor="tester"
+    )
+    campaign_id = service.create_campaign(
+        subject="Scheduled Christmas note",
+        body_text="Hello {{first_name}},\n\nWith care.",
+        actor="tester",
+    )["campaign"]["id"]
+
+    with pytest.raises(NewsletterError, match="future"):
+        service.schedule_campaign(
+            campaign_id, scheduled_at="2026-12-24T07:00:00Z", actor="tester",
+            now=datetime(2026, 12, 24, 8, 0, tzinfo=timezone.utc),
+        )
+
+    scheduled = service.schedule_campaign(
+        campaign_id, scheduled_at="2026-12-24T08:00:00Z", actor="tester",
+        now=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+    )
+    assert scheduled["campaign"]["status"] == "approved"
+    assert scheduled["campaign"]["scheduled_at"] == "2026-12-24T08:00:00Z"
+
+    before = service.run_automation(now=datetime(2026, 12, 24, 7, 55, tzinfo=timezone.utc))
+    assert before["status"] == "disabled"
+    assert manager.sent == []
+
+    due = service.run_automation(now=datetime(2026, 12, 24, 8, 0, tzinfo=timezone.utc))
+    assert due["status"] == "scheduled_processed"
+    assert due["scheduled_campaigns"][0]["campaign_id"] == campaign_id
+    assert due["scheduled_campaigns"][0]["status"] == "sent"
+    assert len(manager.sent) == 1
+    campaign = service.list_campaigns()[0]
+    assert campaign["status"] == "sent"
+    assert campaign["scheduled_at"] == "2026-12-24T08:00:00Z"
+
+    repeated = service.run_automation(now=datetime(2026, 12, 24, 8, 5, tzinfo=timezone.utc))
+    assert repeated["status"] == "disabled"
+    assert len(manager.sent) == 1

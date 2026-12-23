@@ -2787,6 +2787,18 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_074_newsletter_scheduled_sends(conn: sqlite3.Connection) -> None:
+        """Allow approved newsletter campaigns to be sent at a scheduled time."""
+        SchemaManager._add_column_if_missing(
+            conn, "newsletter_campaigns", "scheduled_at", "TEXT NOT NULL DEFAULT ''"
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_scheduled
+               ON newsletter_campaigns(status, scheduled_at)
+               WHERE scheduled_at != ''"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2865,6 +2877,7 @@ class SchemaManager:
             (71, "episode_page_context", SchemaManager._migration_071_episode_page_context),
             (72, "resend_broadcasts", SchemaManager._migration_072_resend_broadcasts),
             (73, "newsletter_automation_lock", SchemaManager._migration_073_newsletter_automation_lock),
+            (74, "newsletter_scheduled_sends", SchemaManager._migration_074_newsletter_scheduled_sends),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

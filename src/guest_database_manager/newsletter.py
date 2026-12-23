@@ -682,7 +682,7 @@ class NewsletterService:
                 """SELECT id, name, subject, preview_text, status, created_by, created_at,
                           updated_at, approved_by, approved_at, total_recipients,
                           sent_count, failed_count, skipped_count, last_error,
-                          send_provider, broadcast_id
+                          send_provider, broadcast_id, scheduled_at
                    FROM newsletter_campaigns ORDER BY id DESC LIMIT ?""",
                 (safe_limit,),
             ).fetchall()
@@ -807,7 +807,7 @@ class NewsletterService:
             for row in conn.execute(
                 """SELECT id, name, subject, status, kind, issue_key, total_recipients,
                           sent_count, failed_count, skipped_count, created_at, updated_at,
-                          send_provider, broadcast_id
+                          send_provider, broadcast_id, scheduled_at
                    FROM newsletter_campaigns ORDER BY id DESC LIMIT 10"""
             ).fetchall():
                 item = dict(row)
@@ -1434,6 +1434,49 @@ class NewsletterService:
             candidate -= timedelta(days=7)
         return candidate
 
+    def _send_due_scheduled_campaigns_locked(
+        self, current: datetime, actor: str,
+    ) -> list[Dict[str, Any]]:
+        grace = timedelta(hours=self._automation_catchup_hours())
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT id, scheduled_at FROM newsletter_campaigns
+                   WHERE status IN ('approved', 'sending')
+                     AND scheduled_at IS NOT NULL
+                     AND TRIM(CAST(scheduled_at AS TEXT)) != ''
+                   ORDER BY id"""
+            ).fetchall()
+        results: list[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                scheduled = self._parse_schedule_time(row["scheduled_at"])
+            except NewsletterError:
+                continue
+            if scheduled > current or (current - scheduled) > grace:
+                continue
+            campaign_id = int(row["id"])
+            scheduled_label = scheduled.isoformat().replace("+00:00", "Z")
+            try:
+                result = self.send_campaign(
+                    campaign_id, actor=actor, confirm=True, batch_limit=50,
+                )
+                results.append({
+                    "campaign_id": campaign_id,
+                    "scheduled_at": scheduled_label,
+                    "catch_up": (current - scheduled) > timedelta(minutes=10),
+                    "status": result.get("status"),
+                })
+            except Exception as exc:  # noqa: BLE001 - scheduled send failures are reported safely
+                logger.warning("Scheduled newsletter campaign %s failed: %s", campaign_id, exc)
+                results.append({
+                    "campaign_id": campaign_id,
+                    "scheduled_at": scheduled_label,
+                    "status": "failed",
+                    "error": str(exc)[:300],
+                })
+        return results
+
     def run_automation(
         self, *, now: Optional[datetime] = None, actor: str = "newsletter-autopilot",
         catchup_hours: Optional[float] = None,
@@ -1454,8 +1497,14 @@ class NewsletterService:
         catchup_hours: Optional[float],
     ) -> Dict[str, Any]:
         current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        scheduled_results = self._send_due_scheduled_campaigns_locked(current, actor)
         settings = self.automation_settings()
         if not settings["weekly_enabled"] and not settings["monthly_enabled"]:
+            if scheduled_results:
+                return {
+                    "status": "scheduled_processed", "action": "scheduled",
+                    "scheduled_campaigns": scheduled_results,
+                }
             return {"status": "disabled", "action": "none"}
         try:
             effective_catchup = float(
@@ -2694,6 +2743,67 @@ class NewsletterService:
             self._audit(
                 conn, entity_type="newsletter_campaign", entity_id=int(campaign_id),
                 event_type="approved", actor=actor, after={"recipient_count": eligible},
+            )
+            conn.commit()
+            updated = self._campaign_row(conn, int(campaign_id))
+        return {"campaign": updated, "summary": self.summary()}
+
+    @staticmethod
+    def _parse_schedule_time(value: Any) -> datetime:
+        if isinstance(value, datetime):
+            parsed = value
+        else:
+            text = str(value or "").strip()
+            if not text:
+                raise NewsletterError("Choose a scheduled send time.")
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise NewsletterError("Scheduled send time must be an ISO-8601 timestamp.") from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).replace(microsecond=0)
+
+    def schedule_campaign(
+        self, campaign_id: int, *, scheduled_at: Any, actor: str = "operator",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Approve if needed and schedule an existing campaign for a future UTC time."""
+        target = self._parse_schedule_time(scheduled_at)
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if target <= current:
+            raise NewsletterError("Scheduled send time must be in the future.")
+        if target > current + timedelta(days=366):
+            raise NewsletterError("Scheduled send time must be within the next year.")
+        scheduled_label = target.isoformat().replace("+00:00", "Z")
+        with connect_database(self.db_path) as conn:
+            campaign = self._campaign_row(conn, campaign_id)
+            if not campaign:
+                raise NewsletterError("Campaign not found.")
+            status = str(campaign.get("status") or "")
+            if status not in {"draft", "approved"}:
+                raise NewsletterError("Only draft or approved campaigns can be scheduled.")
+            eligible = len(self._eligible_emails_conn(conn))
+            if eligible <= 0:
+                raise NewsletterError("There are no eligible subscribers for this campaign.")
+            approved_by = str(campaign.get("approved_by") or "") or actor[:120]
+            conn.execute(
+                """UPDATE newsletter_campaigns
+                   SET status = 'approved', approved_by = ?, approved_at = COALESCE(approved_at, CURRENT_TIMESTAMP),
+                       total_recipients = ?, scheduled_at = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND status IN ('draft', 'approved')""",
+                (approved_by, eligible, scheduled_label, int(campaign_id)),
+            )
+            if status == "draft":
+                self._audit(
+                    conn, entity_type="newsletter_campaign", entity_id=int(campaign_id),
+                    event_type="approved", actor=actor,
+                    after={"recipient_count": eligible, "scheduled_at": scheduled_label},
+                )
+            self._audit(
+                conn, entity_type="newsletter_campaign", entity_id=int(campaign_id),
+                event_type="scheduled", actor=actor,
+                after={"scheduled_at": scheduled_label, "recipient_count": eligible},
             )
             conn.commit()
             updated = self._campaign_row(conn, int(campaign_id))
