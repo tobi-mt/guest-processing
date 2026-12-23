@@ -169,7 +169,7 @@ class BufferPublisher:
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Tus-Resumable": "1.0.0",
-                    "Content-Type": "application/offset-octet-stream",
+                    "Content-Type": "application/offset+octet-stream",
                     "Upload-Length": str(len(content)),
                     "Upload-Metadata": metadata,
                 },

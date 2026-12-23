@@ -28,6 +28,7 @@ def test_buffer_publisher_uploads_assets_and_schedules_tiktok_post(monkeypatch):
         calls.append((url, kwargs))
         if url == "https://uploads.buffer.com/uploads":
             assert kwargs["headers"]["Tus-Resumable"] == "1.0.0"
+            assert kwargs["headers"]["Content-Type"] == "application/offset+octet-stream"
             assert kwargs["headers"]["Upload-Length"] == str(len(kwargs["data"]))
             metadata = kwargs["headers"]["Upload-Metadata"]
             assert "filename " in metadata and "organizationId " in metadata
