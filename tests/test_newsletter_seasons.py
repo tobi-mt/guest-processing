@@ -33,14 +33,16 @@ def test_active_seasonal_theme_calendar_windows():
 def test_seasonal_theme_copy_and_window_scoping():
     christmas = seasonal_theme_for_issue(date(2026, 12, 22), "weekly", title="A Quiet Christmas")
     assert christmas is not None
-    assert christmas["subject"] == "A Mirror Talk Christmas: A Quiet Christmas"
+    assert christmas["subject"] == "Merry Christmas from Mirror Talk: A Quiet Christmas"
+    assert christmas["greeting"] == "Merry Christmas, {{first_name}},"
     assert christmas["eyebrow"] == "THE CHRISTMAS EDIT · DECEMBER 22, 2026"
     assert "Christmas" in christmas["headline"]
     assert christmas["palette"]["accent"] == "#a6332e"
 
     new_year = seasonal_theme_for_issue(date(2027, 1, 5), "weekly", title="Begin Again")
     assert new_year is not None
-    assert new_year["subject"] == "A fresh page for the new year: Begin Again"
+    assert new_year["subject"] == "Happy New Year from Mirror Talk: Begin Again"
+    assert new_year["greeting"] == "Happy New Year, {{first_name}},"
     assert "New Year" in new_year["headline"]
     assert new_year["palette"]["accent"] == "#9a6a1f"
 

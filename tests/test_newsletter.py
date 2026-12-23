@@ -512,8 +512,8 @@ def test_intelligent_editorial_issue_plan_renders_rich_animated_html(temp_db):
     assert "/l/" in preview["body_html"] and "/newsletter" in preview["body_html"]
     assert "{{" not in preview["body_text"]
     assert "{{" not in preview["body_html"]
-    assert "Hello there," in preview["body_text"]
-    assert "Hello there," in preview["body_html"]
+    assert "Merry Christmas, there," in preview["body_text"]
+    assert "Merry Christmas, there," in preview["body_html"]
     assert "/newsletter/unsubscribe?token=preview-token" in preview["body_html"]
     assert "<script" not in preview["body_html"].lower()
     monthly = service.newsletter.preview_issue("monthly", now=now)
@@ -563,7 +563,7 @@ def test_weekly_autopilot_sends_once_with_rich_html_and_respects_schedule(temp_d
     assert "newsletter-hero.gif" in message["html_body"]
     assert "{{" not in message["body"]
     assert "{{" not in message["html_body"]
-    assert "Hello Reader," in message["html_body"]
+    assert "Merry Christmas, Reader," in message["html_body"]
     assert "/newsletter/unsubscribe?token=" in message["html_body"]
     assert "Autopilot Episode" in message["html_body"] or "Evergreen" in message["html_body"]
     issues = service.newsletter.list_issues()
@@ -598,7 +598,8 @@ def test_seasonal_christmas_and_new_year_previews_use_theme_copy_and_palette(tem
         "weekly", now=datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
     )
     assert christmas["seasonal_theme"]["slug"] == "christmas"
-    assert christmas["subject"].startswith("A Mirror Talk Christmas: ")
+    assert christmas["subject"].startswith("Merry Christmas from Mirror Talk: ")
+    assert "Merry Christmas, there," in christmas["body_html"]
     assert "THE CHRISTMAS EDIT" in christmas["body_html"]
     assert "#a6332e" in christmas["body_html"]
     assert "#b65324" not in christmas["body_html"]
@@ -607,7 +608,8 @@ def test_seasonal_christmas_and_new_year_previews_use_theme_copy_and_palette(tem
         "weekly", now=datetime(2026, 12, 29, 15, 0, tzinfo=timezone.utc)
     )
     assert new_year["seasonal_theme"]["slug"] == "new_year"
-    assert new_year["subject"].startswith("A fresh page for the new year: ")
+    assert new_year["subject"].startswith("Happy New Year from Mirror Talk: ")
+    assert "Happy New Year, there," in new_year["body_html"]
     assert "THE NEW YEAR EDIT" in new_year["body_html"]
     assert "#9a6a1f" in new_year["body_html"]
 
@@ -621,7 +623,7 @@ def test_seasonal_christmas_and_new_year_previews_use_theme_copy_and_palette(tem
         "monthly", now=datetime(2027, 1, 4, 15, 0, tzinfo=timezone.utc)
     )
     assert new_year_monthly["seasonal_theme"]["slug"] == "new_year"
-    assert new_year_monthly["subject"] == "The Mirror Talk Monthly · A fresh page for January"
+    assert new_year_monthly["subject"] == "Happy New Year from Mirror Talk · A fresh page for January"
     assert "THE MONTHLY EDIT · NEW YEAR · JANUARY 2027" in new_year_monthly["body_html"]
 
 
@@ -720,7 +722,7 @@ def test_weekly_autopilot_catches_up_after_missed_slot_using_scheduled_date(temp
     assert result["catch_up"] is True
     assert len(manager.sent) == 1
     # The catch-up keeps the scheduled date's seasonal edition.
-    assert result["campaign"]["subject"].startswith("A Mirror Talk Christmas: ")
+    assert result["campaign"]["subject"].startswith("Merry Christmas from Mirror Talk: ")
 
     repeated = service.run_automation(now=datetime(2026, 12, 23, 10, 5, tzinfo=timezone.utc))
     assert repeated["status"] == "already_processed"
@@ -798,7 +800,7 @@ def test_monthly_autopilot_catches_up_and_replaces_same_day_weekly(temp_db):
     assert monthly["issue_key"] == "2027-01"
     assert monthly["scheduled_at"] == "2027-01-05T14:00:00Z"
     assert monthly["catch_up"] is True
-    assert monthly["campaign"]["subject"] == "The Mirror Talk Monthly · A fresh page for January"
+    assert monthly["campaign"]["subject"] == "Happy New Year from Mirror Talk · A fresh page for January"
     assert len(manager.sent) == 1
 
     # Monthly replaces weekly on the shared first-Tuesday slot.
@@ -864,10 +866,13 @@ def test_prepare_christmas_eve_special_creates_rich_idempotent_draft(temp_db):
     assert campaign["status"] == "draft"
     assert campaign["kind"] == "seasonal"
     assert campaign["issue_key"] == "2026-12-24-christmas-eve"
-    assert campaign["subject"].startswith("A Mirror Talk Christmas Eve: ")
+    assert campaign["subject"].startswith("Merry Christmas Eve from Mirror Talk: ")
+    assert "Merry Christmas, {{first_name}}," in campaign["body_html"]
+    assert "Merry Christmas, {{first_name}}," in campaign["body_text"]
     assert "THE CHRISTMAS EVE EDIT · DECEMBER 24, 2026" in campaign["body_html"]
-    assert "A quiet Christmas Eve conversation" in campaign["body_html"]
+    assert "A quiet Christmas Eve, with room for what matters" in campaign["body_html"]
     assert "Christmas Eve listening" in campaign["body_html"]
+    assert "we are glad you are here" in campaign["body_html"]
     assert "#a6332e" in campaign["body_html"]
     assert "cdn.jsdelivr.net/gh/tobi-mt/guest-processing@" in campaign["body_html"]
     assert "{{first_name}}" in campaign["body_html"]
@@ -882,6 +887,19 @@ def test_prepare_christmas_eve_special_creates_rich_idempotent_draft(temp_db):
     assert repeated["campaign"]["id"] == campaign["id"]
     assert len(service.list_campaigns()) == 1
 
+    refreshed = service.prepare_christmas_eve_special(
+        issue_date=datetime(2026, 12, 24, 8, 0, tzinfo=timezone.utc),
+        actor="tester", refresh_draft=True,
+    )
+    assert refreshed["status"] == "updated"
+    assert refreshed["campaign"]["id"] == campaign["id"]
+    assert "Merry Christmas, {{first_name}}," in refreshed["campaign"]["body_html"]
+
     approved = service.approve_campaign(int(campaign["id"]), actor="tester")
     assert approved["campaign"]["status"] == "approved"
     assert manager.sent == []
+    approved_repeat = service.prepare_christmas_eve_special(
+        issue_date=datetime(2026, 12, 24, 8, 0, tzinfo=timezone.utc),
+        actor="tester", refresh_draft=True,
+    )
+    assert approved_repeat["status"] == "exists"

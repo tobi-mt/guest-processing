@@ -341,12 +341,14 @@ def build_issue_plan(
     palette = dict(DEFAULT_PALETTE)
     recommended_overline = "Recommended listens"
     recommended_heading = "Worth your next walk, commute, or quiet moment"
+    greeting = "Hello {{first_name}},"
     seasonal_theme_meta = None
     if theme:
         subject = theme["subject"]
         eyebrow = theme["eyebrow"]
         headline = theme["headline"]
         intro = theme["intro"]
+        greeting = theme.get("greeting") or greeting
         recommended_overline = theme["recommended_overline"]
         recommended_heading = theme["recommended_heading"]
         palette = dict(theme["palette"])
@@ -370,6 +372,7 @@ def build_issue_plan(
         "eyebrow": eyebrow,
         "headline": headline,
         "intro": intro,
+        "greeting": greeting,
         "recommended_overline": recommended_overline,
         "recommended_heading": recommended_heading,
         "palette": palette,
@@ -398,7 +401,7 @@ def _render_text_section(card: Dict[str, Any], *, quote: bool = False) -> str:
 
 
 def render_issue_text(plan: Dict[str, Any]) -> str:
-    sections: list[str] = ["Hello {{first_name}},", "", plan["intro"]]
+    sections: list[str] = [str(plan.get("greeting") or "Hello {{first_name}},"), "", plan["intro"]]
     if plan["fresh"]:
         sections.extend(["", "FRESH FROM MIRROR TALK", ""])
         for card in plan["fresh"]:
@@ -484,6 +487,7 @@ def render_issue_html(plan: Dict[str, Any], *, base_url: str) -> str:
     eyebrow = html.escape(plan["eyebrow"])
     headline = html.escape(plan["headline"])
     intro = html.escape(plan["intro"])
+    greeting = html.escape(str(plan.get("greeting") or "Hello {{first_name}},"))
     preview_text = html.escape(plan["preview_text"])
     fresh_section = _section_html(
         "Fresh from the studio", "New conversations to step into", plan["fresh"]
@@ -542,7 +546,7 @@ def render_issue_html(plan: Dict[str, Any], *, base_url: str) -> str:
               </table>
               <p style="margin:22px 0 8px;font-size:11px;line-height:1.5;letter-spacing:2px;text-transform:uppercase;color:#b65324;font-weight:700;">{eyebrow}</p>
               <h1 class="nl-title" style="margin:0 0 16px;font-family:Georgia,'Times New Roman',serif;font-size:40px;line-height:1.12;color:#241b18;letter-spacing:-0.4px;">{headline}</h1>
-              <p style="margin:0 0 12px;font-size:16px;line-height:1.72;color:#4b3a33;">Hello {{{{first_name}}}},</p>
+              <p style="margin:0 0 12px;font-size:16px;line-height:1.72;color:#4b3a33;">{greeting}</p>
               <p style="margin:0 0 24px;font-size:16px;line-height:1.72;color:#4b3a33;">{intro}</p>
             </td>
           </tr>

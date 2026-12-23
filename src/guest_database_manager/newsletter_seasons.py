@@ -62,15 +62,18 @@ SEASONAL_THEMES: tuple[Dict[str, Any], ...] = (
             "callout_bg": "#f6ece6", "callout_border": "#e8d2c5",
             "button_bg": "#1f2a24", "button_text": "#fff8ef",
         },
-        "weekly_subject": "A Mirror Talk Christmas: {title}",
-        "monthly_subject": "The Mirror Talk Monthly · A Christmas collection for {month_name}",
+        "greeting": "Merry Christmas, {{first_name}},",
+        "weekly_subject": "Merry Christmas from Mirror Talk: {title}",
+        "monthly_subject": "Merry Christmas from Mirror Talk · A Christmas collection for {month_name}",
         "weekly_intro": (
             "For the slow days around Christmas: one fresh conversation, a few listens "
-            "to keep you company, and lines worth carrying into the new year."
+            "to keep you company, and lines worth carrying into the new year. However "
+            "you are marking the season, we are glad you are here."
         ),
         "monthly_intro": (
             "A Christmas collection for December: fresh conversations, gentle listens, "
-            "and the ideas we want to carry into the new year."
+            "and the ideas we want to carry into the new year. Thank you for being part "
+            "of Mirror Talk this year."
         ),
         "recommended_overline": "Christmas listening",
         "recommended_heading": "A few conversations for the holiday",
@@ -95,15 +98,17 @@ SEASONAL_THEMES: tuple[Dict[str, Any], ...] = (
             "callout_bg": "#f1f4fa", "callout_border": "#d8dfec",
             "button_bg": "#151d33", "button_text": "#fff8ef",
         },
-        "weekly_subject": "A fresh page for the new year: {title}",
-        "monthly_subject": "The Mirror Talk Monthly · A fresh page for {month_name}",
+        "greeting": "Happy New Year, {{first_name}},",
+        "weekly_subject": "Happy New Year from Mirror Talk: {title}",
+        "monthly_subject": "Happy New Year from Mirror Talk · A fresh page for {month_name}",
         "weekly_intro": (
             "A new year invites a slower kind of intention. Here is a fresh conversation "
             "and a few listens chosen to help you begin the year with clarity and care."
         ),
         "monthly_intro": (
             "A new year, a fresh page: conversations chosen to help you start the month "
-            "with intention, honesty, and a little room to breathe."
+            "with intention, honesty, and a little room to breathe. Thank you for starting "
+            "it with us."
         ),
         "recommended_overline": "New Year listening",
         "recommended_heading": "Conversations for a thoughtful start",
@@ -427,6 +432,7 @@ def _enrich_theme(
         "keywords": tuple(theme.get("keywords") or ()),
         "palette": {**DEFAULT_PALETTE, **(theme.get("palette") or {})},
         "subject": subject,
+        "greeting": theme.get("greeting") or "Hello {{first_name}},",
         "eyebrow": ctx["eyebrow"],
         "headline": ctx["headline"],
         "intro": ctx["intro"],
