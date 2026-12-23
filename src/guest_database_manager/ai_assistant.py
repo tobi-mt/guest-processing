@@ -259,11 +259,14 @@ relationship, achievement, or claim. Return JSON with these keys:
 - angles: array of exactly three objects with title, value_exchange, episode_connection
 - emails: array of exactly three objects with angle_title, angle_rationale, subject, body
 
-Each email must be genuinely specific, warm, concise, and written from Tobi. Mention a
+Each email must be genuinely specific, professional, warm, concise, and written from Tobi. Mention a
 verified detail, explain the mutual audience value, make one clear low-friction request,
-and avoid generic praise. If a named recipient is unavailable, address the partnerships
-or communications team. Never imply that the message has been sent.
-Follow the requested template objective and tone in the context while keeping facts grounded.
+and avoid generic praise. Do not offer to send an outline, one-pager, deck, brochure, or
+additional information, and do not write the email as a teaser for a later document.
+Do not include URLs or links; verified Mirror Talk links are appended automatically.
+If a named recipient is unavailable, address the partnerships or communications team.
+Never imply that the message has been sent. Follow the requested template objective and
+tone in the context while keeping facts grounded.
 
 Context:
 {json.dumps(context, ensure_ascii=False, sort_keys=True)}"""

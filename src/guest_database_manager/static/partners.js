@@ -441,6 +441,12 @@
         const outcomeOptions = outcomeChoices.map(([value, label]) => `<option value="${value}" ${latestOutcome.outcome === value ? 'selected' : ''}>${label}</option>`).join('');
         const whenQueued = outbox.created_at ? new Date(outbox.created_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
         const whenSent = outbox.sent_at ? new Date(outbox.sent_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
+        const tracking = outreach.tracking || {};
+        const openCount = Number(tracking.opens || 0);
+        const clickCount = Number(tracking.clicks || 0);
+        const lastOpen = tracking.last_open_at ? new Date(tracking.last_open_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
+        const lastClick = tracking.last_click_at ? new Date(tracking.last_click_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
+        const clickedUrls = tracking.clicked_urls || [];
         next = `<section class="partner-outreach-state" aria-label="Outreach status">
           <div class="partner-outreach-heading"><span class="partner-badge ${outbox.status === 'sent' ? 'is-named' : 'is-role'}">${escape(stateText)}</span><h4>Outreach status</h4></div>
           <dl class="partner-outreach-meta">
@@ -450,8 +456,11 @@
             <div><dt>Queued</dt><dd>${escape(whenQueued || '—')}</dd></div>
             <div><dt>Sent</dt><dd>${escape(whenSent || '—')}</dd></div>
             <div><dt>Latest outcome</dt><dd>${escape(String(latestOutcome.outcome || 'Not recorded').replaceAll('_', ' '))}</dd></div>
+            <div><dt>Email opens</dt><dd>${escape(openCount)}${lastOpen ? ` · last ${escape(lastOpen)}` : ''}</dd></div>
+            <div><dt>Link clicks</dt><dd>${escape(clickCount)}${lastClick ? ` · last ${escape(lastClick)}` : ''}</dd></div>
           </dl>
           ${outbox.last_error ? `<p class="message">${escape(outbox.last_error)}</p>` : ''}
+          ${clickedUrls.length ? `<details class="partner-sent-preview"><summary>Clicked links (${escape(clickedUrls.length)})</summary><ul>${clickedUrls.map((click) => `<li><a href="${escape(click.url)}" target="_blank" rel="noopener">${escape(click.url)}</a>${click.last_clicked_at ? ` <small>${escape(new Date(click.last_clicked_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}))}</small>` : ''}</li>`).join('')}</ul></details>` : ''}
           <div class="partner-outreach-outcome"><label>Record outcome<select data-outcome-select="${id}">${outcomeOptions}</select></label><button class="secondary-button" type="button" data-outcome="${id}" data-pitch="${escape(outreach.draft_id || '')}">Save outcome</button></div>
           ${outBody ? `<details class="partner-sent-preview"><summary>View ${outbox.status === 'sent' ? 'sent' : 'queued'} email</summary><pre>${escape(outBody)}</pre></details>` : ''}
         </section>`;

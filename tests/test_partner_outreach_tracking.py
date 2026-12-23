@@ -1,0 +1,171 @@
+"""Professional partner email links, outline-offer cleanup, and first-party tracking."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from guest_database_manager.web_interface import GuestWebService
+
+
+class _FakeAI:
+    def generate_partner_strategy(self, context):
+        return {
+            "score": 88,
+            "confidence": "high",
+            "rationale": "Strong source-backed alignment.",
+            "risks": [],
+            "angles": [],
+            "emails": [
+                {
+                    "angle_title": f"Angle {index}",
+                    "angle_rationale": "Verified alignment.",
+                    "subject": f"Subject {index}",
+                    "body": (
+                        f"Hello Ava,\n\nA grounded and professional note about Hope Press and Mirror Talk {index}.\n\n"
+                        "Would a short editorial outline be useful?\n\nWarmly,\nTobi\nMirror Talk: Soulful Conversations"
+                    ),
+                }
+                for index in range(1, 4)
+            ],
+        }
+
+
+def _service_with_ready_prospect(tmp_path: Path, monkeypatch, name: str = "tracking.db"):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.example")
+    service = GuestWebService(tmp_path / name)
+    service.create_episode({
+        "guest_name": "Healing Guest",
+        "episode_title": "Healing, Faith and Resilience",
+        "description": "A conversation about faith, healing, resilience and personal growth.",
+        "release_date": "2026-01-15",
+    })
+    prospect = service.create_partner_prospect({
+        "organisation_name": "Hope Press",
+        "website": "https://hope.example",
+        "contact_name": "Ava Stone",
+        "contact_email": "ava.stone@hope.example",
+        "partner_type": "author_publisher",
+        "research_summary": "A values-aligned publisher with a current resilience, healing and faith programme.",
+    }, actor="tester")
+    service.add_partner_evidence(prospect["id"], {
+        "source_url": "https://hope.example/news",
+        "source_title": "Launch",
+        "fact_text": "Hope Press announced a new resilience, purpose and healing book launch.",
+    }, actor="tester")
+    service.add_partner_evidence(prospect["id"], {
+        "source_url": "https://publisher.example/hope",
+        "source_title": "Coverage",
+        "fact_text": "Independent coverage confirms a current faith community and personal growth programme.",
+    }, actor="tester")
+    service.add_partner_contact_research(prospect["id"], {
+        "contact_name": "Ava Stone",
+        "source_url": "https://hope.example/team",
+        "source_title": "Team",
+        "fact_text": "Ava Stone leads partnerships at Hope Press.",
+    }, actor="tester")
+    service.partner_intelligence.ai_factory = lambda: _FakeAI()
+    return service, prospect
+
+
+def test_professional_pitch_removes_outline_offer_and_adds_relevant_links(tmp_path: Path, monkeypatch):
+    service, prospect = _service_with_ready_prospect(tmp_path, monkeypatch)
+    applied = service.partner_intelligence.analyze_fit(prospect["id"], actor="tester")
+    assert applied["fit_score"] >= 70
+    drafted = service.partner_intelligence.draft_pitch(prospect["id"], actor="tester")
+    for draft in drafted["drafts"]:
+        body = draft["body"]
+        assert "outline" not in body.casefold()
+        assert "Useful links:" in body
+        assert "https://go.mirrortalkpodcast.example" in body
+        assert "/listen/" in body
+        assert body.index("Useful links:") < body.index("Warmly,")
+
+
+def test_polish_existing_drafts_cleans_unapproved_drafts_safely(tmp_path: Path, monkeypatch):
+    service, prospect = _service_with_ready_prospect(tmp_path, monkeypatch)
+    service.partner_intelligence.analyze_fit(prospect["id"], actor="tester")
+    drafted = service.partner_intelligence.draft_pitch(prospect["id"], actor="tester")
+    draft_id = drafted["drafts"][0]["id"]
+    with service.database._connect() as conn:
+        conn.execute(
+            "UPDATE partner_pitch_drafts SET body = ? WHERE id = ?",
+            ("Hello Ava,\n\nA concise note.\n\nWould a short editorial outline be useful?\n\nWarmly,\nTobi", draft_id),
+        )
+        conn.commit()
+    preview = service.polish_partner_drafts(actor="tester", dry_run=True)
+    assert preview["changed"] >= 1
+    assert next(item for item in preview["items"] if item["id"] == draft_id)["removed_outline_offer"] is True
+    applied = service.polish_partner_drafts(actor="tester", dry_run=False)
+    assert draft_id in applied["changed_ids"]
+    refreshed = service.partner_intelligence.get_prospect(prospect["id"])
+    body = next(draft["body"] for draft in refreshed["drafts"] if draft["id"] == draft_id)
+    assert "outline" not in body.casefold()
+    assert "Useful links:" in body
+    events = service.database.list_audit_events("partner_pitch", draft_id)
+    assert any(event["event_type"] == "pitch_polished" for event in events)
+
+
+def test_partner_email_tracking_records_opens_and_clicks_without_personal_data(tmp_path: Path, monkeypatch):
+    service, prospect = _service_with_ready_prospect(tmp_path, monkeypatch)
+    service.partner_intelligence.analyze_fit(prospect["id"], actor="tester")
+    drafted = service.partner_intelligence.draft_pitch(prospect["id"], actor="tester")
+    draft_id = drafted["drafts"][0]["id"]
+    service.partner_intelligence.review_draft(draft_id, "approved", actor="editor")
+    queued = service.partner_intelligence.queue_approved_draft(draft_id, actor="editor")
+    outbox_id = int(queued["outreach"]["outbox"]["id"])
+    body = next(draft["body"] for draft in queued["drafts"] if draft["id"] == draft_id)
+    html = service.partner_intelligence.outreach_html(outbox_id, body)
+    assert "/api/partner-outreach/track/open" in html
+    assert "/api/partner-outreach/track/click" in html
+
+    engine = service.partner_intelligence
+    open_url = engine.tracking_url("open", draft_id, outbox_id)
+    open_query = parse_qs(urlparse(open_url).query)
+    assert engine.verify_tracking_signature("open", draft_id, outbox_id, open_query["s"][0]) is True
+    assert engine.verify_tracking_signature("click", draft_id, outbox_id, "bad", "https://example.com") is False
+    target = "https://go.mirrortalkpodcast.example/listen/1"
+    click_sig = engine.tracking_signature("click", draft_id, outbox_id, target)
+    assert engine.record_partner_tracking_event("open", draft_id, outbox_id, user_agent="Mozilla/5.0")["recorded"] is True
+    bot_result = engine.record_partner_tracking_event("click", draft_id, outbox_id, target=target, user_agent="Googlebot")
+    assert bot_result["recorded"] is False
+    assert engine.record_partner_tracking_event(
+        "click", draft_id, outbox_id, target=target, user_agent="Mozilla/5.0"
+    )["recorded"] is True
+    refreshed = engine.get_prospect(prospect["id"])
+    tracking = refreshed["outreach"]["tracking"]
+    assert tracking["opens"] == 1
+    assert tracking["clicks"] == 1
+    assert tracking["clicked_urls"][0]["url"] == target
+    assert click_sig
+
+
+def test_outbox_delivery_uses_tracked_partner_html(tmp_path: Path, monkeypatch):
+    service, prospect = _service_with_ready_prospect(tmp_path, monkeypatch)
+    service.partner_intelligence.analyze_fit(prospect["id"], actor="tester")
+    drafted = service.partner_intelligence.draft_pitch(prospect["id"], actor="tester")
+    draft_id = drafted["drafts"][0]["id"]
+    service.partner_intelligence.review_draft(draft_id, "approved", actor="editor")
+    queued = service.partner_intelligence.queue_approved_draft(draft_id, actor="editor")
+    outbox_id = int(queued["outreach"]["outbox"]["id"])
+    captured = {}
+
+    class FakeEmailManager:
+        last_error = ""
+        last_provider_message_id = "provider-123"
+        resend_api_key = ""
+
+        def is_configured(self):
+            return True
+
+        def send_email(self, to_email, subject, body, **kwargs):
+            captured.update({"to": to_email, "subject": subject, "body": body, **kwargs})
+            return True
+
+    monkeypatch.setattr(service, "_build_email_manager", lambda: FakeEmailManager())
+    result = service.process_pending_email_outbox(outbox_id=outbox_id, worker_id="qa-worker", record_idle=False)
+    assert result["sent"] == 1
+    assert "/api/partner-outreach/track/open" in captured["html_body"]
+    assert "/api/partner-outreach/track/click" in captured["html_body"]
+    assert "Useful links:" in captured["body"]

@@ -3876,6 +3876,9 @@ class GuestWebService:
     def record_partner_quality_review(self, draft_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
         return self.partner_intelligence.record_quality_review(draft_id, payload, actor=actor)
 
+    def polish_partner_drafts(self, *, actor: str, dry_run: bool = False) -> Dict[str, Any]:
+        return self.partner_intelligence.polish_existing_drafts(actor=actor, dry_run=dry_run)
+
     @staticmethod
     def _discovery_bounded_int(payload: Dict[str, Any], key: str, env_key: str, default: int, low: int, high: int) -> int:
         raw = payload.get(key)
@@ -11575,6 +11578,12 @@ class GuestWebService:
                     send_options["attachments"] = attachments_payload
                 if cc_recipients:
                     send_options["cc_emails"] = cc_recipients
+                if _normalize_text(entry.get("email_type")) == "partner_outreach":
+                    partner_html = self.partner_intelligence.outreach_html(
+                        int(entry["id"]), _normalize_text(entry.get("body"))
+                    )
+                    if partner_html:
+                        send_options["html_body"] = partner_html
                 sent = email_manager.send_email(
                     _normalize_text(entry.get("sent_to")),
                     _normalize_text(entry.get("subject")),
@@ -12179,6 +12188,41 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             self._redirect(destination, visitor_cookie=new_cookie)
+            return
+
+        if request_path in {"/api/partner-outreach/track/open", "/api/partner-outreach/track/click"}:
+            query = self._query_params(self.path)
+            kind = "open" if request_path.endswith("/open") else "click"
+            try:
+                draft_id = int(query.get("d") or "0")
+                outbox_id = int(query.get("o") or "0")
+            except (TypeError, ValueError):
+                draft_id = outbox_id = 0
+            target = _normalize_text(query.get("u")) if kind == "click" else ""
+            signature = _normalize_text(query.get("s"))
+            if (
+                draft_id <= 0
+                or outbox_id <= 0
+                or not self.service.partner_intelligence.verify_tracking_signature(
+                    kind, draft_id, outbox_id, signature, target
+                )
+            ):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid tracking link."})
+                return
+            user_agent = _normalize_text(self.headers.get("User-Agent"))
+            if kind == "open":
+                self.service.partner_intelligence.record_partner_tracking_event(
+                    "open", draft_id, outbox_id, user_agent=user_agent
+                )
+                self._send_tracking_pixel()
+                return
+            result = self.service.partner_intelligence.record_partner_tracking_event(
+                "click", draft_id, outbox_id, target=target, user_agent=user_agent
+            )
+            if not result:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Tracking link not found."})
+                return
+            self._redirect(target)
             return
 
         if request_path in {"/api/newsletter/track/open", "/api/newsletter/track/click"}:
@@ -14761,6 +14805,19 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self.service._invalidate_payload_cache("operations", "planning")
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path == "/api/partners/drafts/polish":
+            payload = self._read_json_payload()
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            try:
+                result = self.service.polish_partner_drafts(
+                    actor=actor, dry_run=bool(payload.get("dry_run"))
+                )
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
             self._send_json(HTTPStatus.OK, result)
             return
 

@@ -7,13 +7,15 @@ It turns operator-supplied public evidence into ranked, reviewable pitch drafts.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from html import unescape as html_unescape
+from html import escape as html_escape, unescape as html_unescape
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from guest_database_manager.database import GuestDatabase
@@ -689,6 +691,33 @@ class PartnerIntelligence:
                         (int(latest_queued["outbox_id"]),),
                     ).fetchone()
                     outbox = dict(row) if row else None
+                tracking = {
+                    "opens": 0, "clicks": 0, "last_open_at": None,
+                    "last_click_at": None, "clicked_urls": [],
+                }
+                if latest_queued:
+                    for row in conn.execute(
+                        """SELECT event_type, COUNT(*) AS n, MAX(created_at) AS last_at
+                           FROM partner_outreach_events WHERE pitch_draft_id = ?
+                           GROUP BY event_type""",
+                        (int(latest_queued["id"]),),
+                    ).fetchall():
+                        if row["event_type"] == "open":
+                            tracking["opens"] = int(row["n"] or 0)
+                            tracking["last_open_at"] = row["last_at"]
+                        elif row["event_type"] == "click":
+                            tracking["clicks"] = int(row["n"] or 0)
+                            tracking["last_click_at"] = row["last_at"]
+                    tracking["clicked_urls"] = [
+                        {"url": row["target_url"], "last_clicked_at": row["last_at"]}
+                        for row in conn.execute(
+                            """SELECT target_url, MAX(created_at) AS last_at
+                               FROM partner_outreach_events
+                               WHERE pitch_draft_id = ? AND event_type = 'click' AND TRIM(target_url) != ''
+                               GROUP BY target_url ORDER BY last_at DESC LIMIT 10""",
+                            (int(latest_queued["id"]),),
+                        ).fetchall()
+                    ]
                 prospect["outreach"] = {
                     "is_outreach": True,
                     "status": _text(prospect.get("status")).lower(),
@@ -697,6 +726,7 @@ class PartnerIntelligence:
                     "approved_at": latest_queued.get("approved_at") if latest_queued else None,
                     "outbox": outbox,
                     "latest_outcome": dict(latest_outcome) if latest_outcome else None,
+                    "tracking": tracking,
                 }
             else:
                 prospect["outreach"] = {"is_outreach": False}
@@ -1868,6 +1898,15 @@ class PartnerIntelligence:
                 angle_title,
                 f"{angle_rationale} {learning_note}".strip(),
             )
+        variants = [
+            (
+                variant_subject,
+                self._finalize_pitch_body(variant_body, prospect),
+                angle_title,
+                angle_rationale,
+            )
+            for variant_subject, variant_body, angle_title, angle_rationale in variants
+        ]
         with self.database._connect() as conn:
             version = int(conn.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM partner_pitch_drafts WHERE prospect_id = ?", (prospect_id,)).fetchone()[0])
             conn.execute("UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status = 'draft'", (prospect_id,))
@@ -2413,3 +2452,319 @@ class PartnerIntelligence:
                 ),
             )
             conn.commit()
+
+    @staticmethod
+    def public_base_url() -> str:
+        return (os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/") or "https://mirrortalkpodcast.com")
+
+    @staticmethod
+    def _tracking_secret() -> str:
+        for name in (
+            "MIRROR_TALK_PARTNER_TRACKING_SECRET",
+            "MIRROR_TALK_SOCIAL_TOKEN_KEY",
+            "MIRROR_TALK_DASHBOARD_SESSION_SECRET",
+        ):
+            value = os.environ.get(name, "").strip()
+            if value:
+                return value
+        return "mirror-talk-partner-tracking-v1"
+
+    def tracking_signature(self, kind: str, draft_id: int, outbox_id: int, target: str = "") -> str:
+        message = f"partner|{kind}|{int(draft_id)}|{int(outbox_id)}|{str(target or '')}"
+        return hmac.new(
+            self._tracking_secret().encode("utf-8"), message.encode("utf-8"), hashlib.sha256
+        ).hexdigest()[:40]
+
+    def tracking_url(self, kind: str, draft_id: int, outbox_id: int, target: str = "") -> str:
+        params: Dict[str, str] = {"d": str(int(draft_id)), "o": str(int(outbox_id))}
+        if kind == "click":
+            params["u"] = str(target or "")
+        params["s"] = self.tracking_signature(kind, draft_id, outbox_id, target if kind == "click" else "")
+        return f"{self.public_base_url()}/api/partner-outreach/track/{kind}?{urlencode(params)}"
+
+    def verify_tracking_signature(
+        self, kind: str, draft_id: int, outbox_id: int, signature: str, target: str = ""
+    ) -> bool:
+        if kind not in {"open", "click"}:
+            return False
+        expected = self.tracking_signature(kind, draft_id, outbox_id, target if kind == "click" else "")
+        return bool(signature) and hmac.compare_digest(expected, str(signature))
+
+    @staticmethod
+    def _tracking_bot(user_agent: str) -> bool:
+        ua = str(user_agent or "").casefold()
+        return any(marker in ua for marker in (
+            "bot", "spider", "crawler", "headless", "preview", "facebookexternalhit",
+            "slackbot", "twitterbot", "linkedinbot",
+        ))
+
+    def record_partner_tracking_event(
+        self, kind: str, draft_id: int, outbox_id: int, *, target: str = "", user_agent: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        """Record a partner-email open or link click without storing IP or personal data."""
+        if kind not in {"open", "click"}:
+            return None
+        draft_id, outbox_id = int(draft_id or 0), int(outbox_id or 0)
+        if draft_id <= 0 or outbox_id <= 0:
+            return None
+        target_url = _text(target)
+        if kind == "click":
+            parsed = urlparse(target_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                return None
+            if self._tracking_bot(user_agent):
+                return {"recorded": False, "reason": "bot"}
+        else:
+            target_url = ""
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            draft = conn.execute(
+                "SELECT id, prospect_id, outbox_id FROM partner_pitch_drafts WHERE id = ? AND outbox_id = ?",
+                (draft_id, outbox_id),
+            ).fetchone()
+            if not draft:
+                return None
+            cursor = conn.execute(
+                """INSERT INTO partner_outreach_events
+                   (prospect_id, pitch_draft_id, outbox_id, event_type, target_url, user_agent)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    int(draft["prospect_id"]), draft_id, outbox_id, kind, target_url[:1000],
+                    _text(user_agent)[:300],
+                ),
+            )
+            conn.commit()
+            return {"recorded": True, "id": int(cursor.lastrowid), "event_type": kind, "target_url": target_url}
+
+    def outreach_html(self, outbox_id: int, body: str) -> str:
+        """Render a partner outreach plain-text email to styled HTML with tracked links and an open pixel."""
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            draft = conn.execute(
+                """SELECT d.id, d.prospect_id, p.organisation_name
+                   FROM partner_pitch_drafts d JOIN partner_prospects p ON p.id = d.prospect_id
+                   WHERE d.outbox_id = ? ORDER BY d.id DESC LIMIT 1""",
+                (int(outbox_id or 0),),
+            ).fetchone()
+        if not draft:
+            return ""
+        draft_id = int(draft["id"])
+        link_pattern = re.compile(r"https?://[^\s<>\"']+")
+
+        def render_line(line: str) -> str:
+            pieces: List[str] = []
+            cursor = 0
+            for match in link_pattern.finditer(line):
+                raw = match.group(0)
+                href = raw.rstrip(".,;:!?)]}")
+                trailing = raw[len(href):]
+                pieces.append(html_escape(line[cursor:match.start()]))
+                tracked = self.tracking_url("click", draft_id, int(outbox_id), target=href)
+                pieces.append(
+                    f'<a href="{html_escape(tracked, quote=True)}" style="color:#b45309;text-decoration:underline;">'
+                    f'{html_escape(href)}</a>'
+                )
+                pieces.append(html_escape(trailing))
+                cursor = match.end()
+            pieces.append(html_escape(line[cursor:]))
+            return "".join(pieces)
+
+        paragraphs = [block for block in str(body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n\n") if block.strip()]
+        rendered_paragraphs = [
+            '<p style="margin:0 0 15px;font-size:15px;line-height:1.65;color:#2f2520;">'
+            + "<br>".join(render_line(line) for line in paragraph.split("\n"))
+            + "</p>"
+            for paragraph in paragraphs
+        ]
+        pixel = (
+            f'<img src="{html_escape(self.tracking_url("open", draft_id, int(outbox_id)), quote=True)}" '
+            'width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;" />'
+        )
+        return (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
+            '<body style="margin:0;padding:24px;background:#f4efe9;">'
+            '<div style="max-width:620px;margin:0 auto;background:#fffaf3;border:1px solid #e5d9cd;'
+            'border-radius:16px;padding:26px;font-family:Arial,Helvetica,sans-serif;">'
+            + "".join(rendered_paragraphs)
+            + '<p style="margin:20px 0 0;font-size:12px;line-height:1.5;color:#7a6b61;">'
+              'Mirror Talk: Soulful Conversations · Thoughtful conversations, shared with care.</p>'
+            + pixel
+            + "</div></body></html>"
+        )
+
+    def _pitch_link_keywords(self, prospect: Dict[str, Any]) -> List[str]:
+        parts = [
+            _text(prospect.get("organisation_name")),
+            _text(prospect.get("research_summary")),
+        ]
+        parts.extend(_text(item.get("fact_text")) for item in _fit_evidence(prospect.get("evidence") or []))
+        parts.extend(_text(item.get("fact_text")) for item in (prospect.get("contact_research") or []))
+        text = " ".join(parts).casefold()
+        stop = {
+            "that", "this", "with", "from", "have", "will", "your", "their", "about", "into",
+            "they", "them", "were", "been", "also", "more", "than", "when", "what", "which",
+            "would", "could", "should", "through", "after", "before", "over", "under", "between",
+            "current", "new", "announced", "published", "author", "book", "books", "work", "works",
+            "mirror", "talk", "conversation", "partner", "partnership", "partners", "programme",
+            "program", "community", "people", "organization", "organisation", "company",
+        }
+        words = re.findall(r"[a-z][a-z0-9'-]{3,}", text)
+        seen: List[str] = []
+        for word in words:
+            if word in stop or word in seen:
+                continue
+            seen.append(word)
+            if len(seen) >= 80:
+                break
+        return seen
+
+    def _relevant_episode_links(self, prospect: Dict[str, Any], *, limit: int = 2) -> List[tuple[str, str]]:
+        try:
+            episodes = self.database.list_episodes()
+        except Exception:
+            return []
+        if not episodes:
+            return []
+        base = self.public_base_url()
+        keywords = self._pitch_link_keywords(prospect)
+        today = datetime.now(timezone.utc).date().isoformat()
+        scored = []
+        for episode in episodes:
+            try:
+                episode_id = int(episode.get("id") or 0)
+            except (TypeError, ValueError):
+                episode_id = 0
+            if episode_id <= 0:
+                continue
+            title = _text(
+                episode.get("published_title") or episode.get("working_title")
+                or episode.get("episode_title") or episode.get("title")
+            )
+            if not title:
+                continue
+            release_date = _text(episode.get("release_date"))[:10]
+            if release_date and release_date > today:
+                continue
+            if _text(episode.get("release_status")).lower() in {"cancelled", "archived"}:
+                continue
+            haystack = " ".join([
+                title,
+                _text(episode.get("published_description") or episode.get("description")),
+                _text(episode.get("topic")),
+                _text(episode.get("category")),
+                _text(episode.get("guest_name")),
+            ]).casefold()
+            score = sum(1 for keyword in keywords if keyword in haystack)
+            scored.append((score, release_date, episode_id, title))
+        if not scored:
+            return []
+        scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+        selected = [row for row in scored if row[0] > 0][:limit]
+        if not selected:
+            selected = scored[:limit]
+        links: List[tuple[str, str]] = []
+        seen_titles: set[str] = set()
+        for _, _, episode_id, title in selected:
+            key = title.casefold()
+            if key in seen_titles:
+                continue
+            seen_titles.add(key)
+            links.append((title[:90], f"{base}/listen/{episode_id}"))
+        return links
+
+    def _pitch_links_block(self, prospect: Dict[str, Any]) -> str:
+        base = self.public_base_url()
+        lines = ["Useful links:", f"• Mirror Talk: {base}"]
+        for title, url in self._relevant_episode_links(prospect):
+            lines.append(f"• Related listening — {title}: {url}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _strip_outline_offers(body: str) -> str:
+        """Remove 'send an outline/one-pager/deck' offers from partner emails."""
+        text = str(body or "").replace("\r\n", "\n").replace("\r", "\n")
+        offer_terms = re.compile(r"(?i)\b(outline|one[- ]pager|one[- ]page|deck|brochure)\b")
+        offer_verbs = re.compile(r"(?i)\b(send|share|provide|email|offer|useful|helpful|happy|glad|prepare|put together|editorial|like)\b")
+        more_info = re.compile(r"(?i)\b(send|share|provide|email)\b[^.\n]{0,50}\b(more details|more information)\b")
+        paragraphs = text.split("\n\n")
+        cleaned_paragraphs: List[str] = []
+        for paragraph in paragraphs:
+            sentences = re.split(r"(?<=[.!?])\s+", paragraph.strip())
+            kept: List[str] = []
+            for sentence in sentences:
+                if (offer_terms.search(sentence) and offer_verbs.search(sentence)) or more_info.search(sentence):
+                    continue
+                kept.append(sentence)
+            cleaned = " ".join(kept).strip()
+            if cleaned:
+                cleaned_paragraphs.append(cleaned)
+        return re.sub(r"\n{3,}", "\n\n", "\n\n".join(cleaned_paragraphs)).strip()
+
+    @staticmethod
+    def _insert_before_signoff(body: str, block: str) -> str:
+        if not block:
+            return body.strip()
+        match = None
+        for candidate in re.finditer(
+            r"(?im)^(Warmly|Best regards|Kind regards|Best|Sincerely|Regards|All the best|Thank you),?\s*$",
+            body,
+        ):
+            match = candidate
+        if match:
+            before = body[:match.start()].rstrip()
+            after = body[match.start():].lstrip("\n")
+            return f"{before}\n\n{block}\n\n{after}".strip()
+        return f"{body.rstrip()}\n\n{block}".strip()
+
+    def _finalize_pitch_body(self, body: str, prospect: Optional[Dict[str, Any]]) -> str:
+        clean = self._strip_outline_offers(body)
+        clean = re.sub(
+            r"(?ims)\n*Useful links:\n(?:[•\-].*\n?)*",
+            "\n",
+            clean,
+        ).strip()
+        if prospect:
+            clean = self._insert_before_signoff(clean, self._pitch_links_block(prospect))
+        return re.sub(r"\n{3,}", "\n\n", clean).strip()
+
+    def polish_existing_drafts(self, *, actor: str, dry_run: bool = False) -> Dict[str, Any]:
+        """Clean outline offers and add verified useful links to existing unapproved drafts."""
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(row) for row in conn.execute(
+                "SELECT id, prospect_id, subject, body FROM partner_pitch_drafts WHERE status = 'draft' ORDER BY id"
+            ).fetchall()]
+        changed_ids: List[int] = []
+        items: List[Dict[str, Any]] = []
+        for row in rows:
+            prospect = self.get_prospect(int(row["prospect_id"])) or {}
+            updated_body = self._finalize_pitch_body(row["body"], prospect)
+            changed = updated_body != row["body"]
+            items.append({
+                "id": int(row["id"]),
+                "subject": _text(row["subject"]),
+                "changed": changed,
+                "removed_outline_offer": "outline" in _text(row["body"]).casefold() and "outline" not in updated_body.casefold(),
+                "added_links": "Useful links:" in updated_body and "Useful links:" not in _text(row["body"]),
+            })
+            if changed and not dry_run:
+                with self.database._connect() as conn:
+                    conn.execute(
+                        "UPDATE partner_pitch_drafts SET body = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'draft'",
+                        (updated_body, int(row["id"])),
+                    )
+                    self.database._append_audit_event_conn(
+                        conn, entity_type="partner_pitch", entity_id=int(row["id"]),
+                        event_type="pitch_polished", actor=actor, source="partner_intelligence",
+                        before=None,
+                        after={"body_length_before": len(row["body"]), "body_length_after": len(updated_body),
+                               "removed_outline_offer": items[-1]["removed_outline_offer"],
+                               "added_links": items[-1]["added_links"]},
+                    )
+                    conn.commit()
+            if changed:
+                changed_ids.append(int(row["id"]))
+        return {
+            "dry_run": bool(dry_run), "total_drafts": len(rows),
+            "changed": len(changed_ids), "changed_ids": changed_ids, "items": items[:100],
+        }

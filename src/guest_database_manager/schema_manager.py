@@ -2949,6 +2949,32 @@ class SchemaManager:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_partner_quality_reviews_prospect ON partner_quality_reviews(prospect_id, created_at DESC)")
 
     @staticmethod
+    def _migration_078_partner_outreach_tracking(conn: sqlite3.Connection) -> None:
+        """Record first-party open and link-click events for approved partner outreach."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS partner_outreach_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                prospect_id INTEGER NOT NULL,
+                pitch_draft_id INTEGER,
+                outbox_id INTEGER,
+                event_type TEXT NOT NULL CHECK(event_type IN ('open', 'click')),
+                target_url TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (prospect_id) REFERENCES partner_prospects(id) ON DELETE CASCADE,
+                FOREIGN KEY (pitch_draft_id) REFERENCES partner_pitch_drafts(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_partner_outreach_events_draft "
+            "ON partner_outreach_events(pitch_draft_id, event_type, created_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_partner_outreach_events_prospect "
+            "ON partner_outreach_events(prospect_id, event_type, created_at DESC)"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3031,6 +3057,7 @@ class SchemaManager:
             (75, "newsletter_analytics_learning", SchemaManager._migration_075_newsletter_analytics_learning),
             (76, "clip_multi_account_deliveries", SchemaManager._migration_076_clip_multi_account_deliveries),
             (77, "partner_growth_quality", SchemaManager._migration_077_partner_growth_quality),
+            (78, "partner_outreach_tracking", SchemaManager._migration_078_partner_outreach_tracking),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

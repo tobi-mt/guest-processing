@@ -399,3 +399,75 @@ def test_approved_email_moves_to_outreach_stage_and_tracks_delivery(monkeypatch,
         assert outcome.status_code == 200
         assert outcome.json()["outreach"]["latest_outcome"]["outcome"] == "replied"
         assert outcome.json()["status"] == "responded"
+
+
+def test_partner_tracking_routes_record_open_and_click(monkeypatch, temp_db):
+    import hashlib
+    import hmac
+    from urllib.parse import urlencode
+
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    monkeypatch.delenv("MIRROR_TALK_PARTNER_TRACKING_SECRET", raising=False)
+    monkeypatch.delenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    def signature(kind, draft_id, outbox_id, target=""):
+        message = f"partner|{kind}|{int(draft_id)}|{int(outbox_id)}|{target}"
+        return hmac.new(b"partner-test-secret", message.encode(), hashlib.sha256).hexdigest()[:40]
+
+    with running_server(temp_db.db_path) as base_url:
+        session, headers = authenticated_session(monkeypatch, base_url)
+        created = post(session, base_url, "/api/partners", {
+            "organisation_name": "Tracked Press",
+            "website": "https://tracked.example",
+            "contact_name": "Ava Stone",
+            "contact_email": "ava@tracked.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A current resilience and purpose publisher.",
+        }, headers)
+        prospect_id = created.json()["id"]
+        for url, fact in (
+            ("https://tracked.example/news", "Tracked Press announced a new resilience, purpose and faith community book launch."),
+            ("https://publisher.example/tracked", "Independent coverage confirms a current personal growth, wellbeing and faith community programme."),
+        ):
+            assert post(session, base_url, f"/api/partners/{prospect_id}/evidence", {
+                "source_url": url, "source_title": "Coverage", "fact_text": fact,
+            }, headers).status_code == 200
+        assert post(session, base_url, f"/api/partners/{prospect_id}/contact-research", {
+            "contact_name": "Ava Stone",
+            "source_url": "https://tracked.example/team",
+            "source_title": "Team",
+            "fact_text": "Ava Stone leads partnerships at Tracked Press.",
+        }, headers).status_code == 200
+        drafted = post(session, base_url, f"/api/partners/{prospect_id}/draft", {"template_id": "editorial_conversation", "tone": "warm"}, headers)
+        draft_id = next(item["id"] for item in drafted.json()["drafts"] if item["status"] == "draft")
+        queued = post(session, base_url, f"/api/partner-pitches/{draft_id}/approve-handoff", {}, headers)
+        outbox_id = int(queued.json()["outreach"]["outbox"]["id"])
+
+        open_query = urlencode({"d": draft_id, "o": outbox_id, "s": signature("open", draft_id, outbox_id)})
+        open_response = session.get(f"{base_url}/api/partner-outreach/track/open?{open_query}", timeout=5)
+        assert open_response.status_code == 200
+        assert open_response.headers.get("Content-Type", "").startswith("image/gif")
+
+        target = "https://go.mirrortalkpodcast.com/listen/1"
+        click_query = urlencode({
+            "d": draft_id, "o": outbox_id, "u": target,
+            "s": signature("click", draft_id, outbox_id, target),
+        })
+        click_response = session.get(
+            f"{base_url}/api/partner-outreach/track/click?{click_query}",
+            timeout=5, allow_redirects=False,
+        )
+        assert click_response.status_code in {301, 302, 303, 307, 308}
+        assert click_response.headers.get("Location") == target
+        invalid = session.get(f"{base_url}/api/partner-outreach/track/open?d={draft_id}&o={outbox_id}&s=bad", timeout=5)
+        assert invalid.status_code == 400
+
+        outreach = session.get(f"{base_url}/api/partners", params={"stage": "outreach"}, timeout=5).json()["prospects"]
+        item = next(entry for entry in outreach if entry["id"] == prospect_id)
+        assert item["outreach"]["tracking"]["opens"] == 1
+        assert item["outreach"]["tracking"]["clicks"] == 1
+        assert item["outreach"]["tracking"]["clicked_urls"][0]["url"] == target
