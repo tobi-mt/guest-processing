@@ -376,7 +376,7 @@ button { touch-action: manipulation; }
 
 .player-tools { display: inline-flex; align-items: center; gap: 6px; }
 .player-tool {
-  min-height: 36px;
+  min-height: 40px;
   padding: 0 11px;
   border-radius: 999px;
   border: 1px solid rgba(255, 246, 236, 0.15);
@@ -576,7 +576,7 @@ button { touch-action: manipulation; }
   .player-top { align-items: flex-start; flex-direction: column; gap: 2px; }
   .player-bottom { flex-wrap: wrap; }
   .player-tools { order: 3; width: 100%; gap: 8px; }
-  .player-tool { flex: 1; min-height: 40px; justify-content: center; }
+  .player-tool { flex: 1; min-height: 44px; justify-content: center; }
   .primary-actions .button { flex: 1 1 auto; }
   .share-actions .share-button,
   .platforms-actions .share-button { flex: 1 1 auto; justify-content: center; }
