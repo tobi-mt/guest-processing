@@ -593,7 +593,7 @@ def render_listen_page(
 <meta name="twitter:title" content="{html_escape(share_title, quote=True)}">
 <meta name="twitter:description" content="{html_escape(meta_description, quote=True)}">
 {og_image}
-<link rel="stylesheet" href="/static/listen.css?v=20261223.5">
+<link rel="stylesheet" href="/static/listen.css?v=20261223.6">
 </head>
 <body class="listen-page" data-episode-id="{episode_id}">
 {ambient_html}
@@ -670,6 +670,6 @@ def render_listen_page(
     <a href="https://mirrortalkpodcast.com/" target="_blank" rel="noopener">mirrortalkpodcast.com</a>
   </footer>
 </main>
-<script src="/static/listen.js?v=20261223.5" defer></script>
+<script src="/static/listen.js?v=20261223.6" defer></script>
 </body>
 </html>"""
