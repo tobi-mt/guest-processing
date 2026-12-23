@@ -584,3 +584,117 @@ def test_amplification_refresh_public_links_rewrites_only_pending_captions(temp_
     assert rows["threads"] == f"Listen: {new}"
     assert old in rows["facebook"]
     assert amplifier.refresh_public_links("https://go.mirrortalkpodcast.com/") == 0
+
+
+def test_canonical_spotify_episode_url_follows_redirect_chain(monkeypatch):
+    from guest_database_manager import social_funnel
+
+    calls = []
+
+    class FakeResponse:
+        url = "https://open.spotify.com/episode/5wgPVuUrfuQKhgjYf6WVGs?si=abc"
+
+        def close(self):
+            calls.append("closed")
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        assert kwargs["allow_redirects"] is True
+        assert kwargs["stream"] is True
+        return FakeResponse()
+
+    monkeypatch.setattr(social_funnel.requests, "get", fake_get)
+    source = "https://podcasters.spotify.com/pod/show/mirrortalk/episodes/Test-e3pce35"
+    assert social_funnel.canonical_spotify_episode_url(source) == (
+        "https://open.spotify.com/episode/5wgPVuUrfuQKhgjYf6WVGs"
+    )
+    assert calls == [source, "closed"]
+    assert social_funnel.canonical_spotify_episode_url("https://example.com/episode") == ""
+
+
+def test_listen_page_embeds_webplayer_and_redirects_directly_to_spotify(temp_db, monkeypatch):
+    from guest_database_manager import content_amplification
+
+    canonical = "https://open.spotify.com/episode/5wgPVuUrfuQKhgjYf6WVGs"
+    monkeypatch.setattr(
+        content_amplification,
+        "canonical_spotify_episode_url",
+        lambda url, **kwargs: canonical if "podcasters.spotify.com" in str(url) else "",
+    )
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "Cristine Hull",
+        "episode_title": "Spiritual Awakening, Surrender & Ego Management (with Cristine Hull)",
+        "category": "Spiritual Growth",
+        "release_status": "released",
+        "production_status": "released",
+        "show_notes_url": "https://mirrortalkpodcast.com/spiritual-awakening/",
+    })
+    legacy = "https://podcasters.spotify.com/pod/show/mirrortalk/episodes/Test-e3pce35"
+    audio = "https://anchor.fm/s/261b1464/podcast/play/126285349/episode.mp3"
+    with temp_db._connect() as conn:
+        conn.execute(
+            """UPDATE episodes
+               SET public_episode_url=?, audio_enclosure_url=?, rss_duration_seconds=?,
+                   rss_artwork_url=?, published_description=?
+               WHERE id=?""",
+            (legacy, audio, 2550, "https://example.com/art.jpg",
+             "A grounded conversation about surrender, ego and rebuilding an honest life.", episode["id"]),
+        )
+        conn.commit()
+    browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36"
+    with running_server(temp_db.db_path) as base_url:
+        session = requests.Session()
+        session.headers["User-Agent"] = browser
+        landing = session.get(f"{base_url}/listen/{episode['id']}", timeout=10)
+        assert landing.status_code == 200
+        html = landing.text
+        assert '<audio' in html and "data-episode-audio" in html
+        assert audio in html
+        assert "data-play-episode" in html
+        assert "/static/listen.js?v=" in html
+        assert "Listen on Spotify" in html
+        assert "Listen to this episode" in html
+        csp = landing.headers["Content-Security-Policy"]
+        assert "default-src 'none'" in csp
+        assert "script-src 'self'" in csp
+        assert "media-src https:" in csp
+
+        inline_track = session.get(
+            f"{base_url}/go",
+            params={
+                "event": "listen_click", "episode": episode["id"],
+                "platform": "landing", "target": "player", "respond": "json",
+            },
+            timeout=10,
+        )
+        assert inline_track.status_code == 200
+        assert inline_track.json() == {"ok": True}
+
+        spotify = session.get(
+            f"{base_url}/go",
+            params={
+                "event": "listen_click", "episode": episode["id"],
+                "platform": "landing", "target": "spotify",
+            },
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert spotify.status_code == 302
+        assert spotify.headers["Location"].startswith(canonical)
+        assert "utm_source=landing" in spotify.headers["Location"]
+
+        direct = session.get(
+            f"{base_url}/r/amplify",
+            params={"episode": episode["id"], "platform": "linkedin", "campaign": "qa"},
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert direct.status_code == 302
+        assert direct.headers["Location"].startswith(canonical)
+        assert "utm_source=linkedin" in direct.headers["Location"]
+    with temp_db._connect() as conn:
+        stored = conn.execute(
+            "SELECT public_episode_url FROM episodes WHERE id=?", (episode["id"],)
+        ).fetchone()[0]
+    assert stored == canonical

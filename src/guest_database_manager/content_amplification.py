@@ -46,6 +46,7 @@ from guest_database_manager.publish_reliability import (
     max_attempts_for_failure,
     next_retry_at,
 )
+from guest_database_manager.social_funnel import canonical_spotify_episode_url
 from guest_database_manager.social_artwork import (
     PLATFORM_SIZES,
     THEMES,
@@ -549,7 +550,7 @@ class ContentAmplification:
                 f"""SELECT id, guest_name, guest_email, topic, category, episode_title,
                            published_title, working_title, public_episode_url, show_notes_url,
                            release_date, release_status, transcript_text, published_description,
-                           rss_artwork_url
+                           rss_artwork_url, audio_enclosure_url, rss_duration_seconds
                     FROM episodes WHERE id IN ({placeholders})""",
                 episode_ids,
             ).fetchall()
@@ -682,6 +683,29 @@ class ContentAmplification:
             or _text(record.get("show_notes_url"))
             or "https://mirrortalkpodcast.com/listen/"
         )
+
+    def canonical_episode_destination(self, record: Dict[str, Any]) -> str:
+        """Return the final listen URL, skipping Spotify's legacy redirector pages."""
+        destination = self.episode_destination(record)
+        canonical = canonical_spotify_episode_url(destination)
+        if canonical:
+            episode_id = int(record.get("id") or 0)
+            if episode_id and canonical != _text(record.get("public_episode_url")):
+                try:
+                    with connect_database(self.db_path) as conn:
+                        conn.execute(
+                            "UPDATE episodes SET public_episode_url = ? WHERE id = ?",
+                            (canonical, episode_id),
+                        )
+                        conn.execute(
+                            "UPDATE rss_feed_items SET link = ? WHERE link = ?",
+                            (canonical, destination),
+                        )
+                        conn.commit()
+                except sqlite3.Error:
+                    pass
+            return canonical
+        return destination
 
     def record_click(
         self,

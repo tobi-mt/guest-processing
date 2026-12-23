@@ -10,10 +10,20 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+
+import requests
 
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.social_copy_quality import clean_episode_title, display_guest_name
 from guest_database_manager.social_text import clean_post_text, plain_line
+
+LISTEN_PAGE_CSP = (
+    "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; "
+    "script-src 'self'; media-src https:; connect-src 'self'; "
+    "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
+SPOTIFY_REDIRECT_HOSTS = {"podcasters.spotify.com", "creators.spotify.com"}
 
 BOT_UA_PATTERN = re.compile(
     r"(bot|crawler|spider|slurp|preview|fetch|monitor|uptime|pingdom|headless|"
@@ -299,9 +309,44 @@ class FunnelStore:
         }
 
 
+def canonical_spotify_episode_url(url: str, *, timeout: float = 12.0) -> str:
+    """Resolve a Spotify for Podcasters/Creators link to its canonical episode URL."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if (parts.hostname or "").lower() not in SPOTIFY_REDIRECT_HOSTS:
+        return ""
+    if not parts.path.startswith("/pod/"):
+        return ""
+    try:
+        response = requests.get(
+            raw,
+            allow_redirects=True,
+            timeout=timeout,
+            stream=True,
+            headers={"User-Agent": "MirrorTalkLinkResolver/1.0"},
+        )
+        final_url = str(response.url or "")
+        response.close()
+    except requests.RequestException:
+        return ""
+    try:
+        final = urlsplit(final_url)
+    except ValueError:
+        return ""
+    if (final.hostname or "").lower() not in {"open.spotify.com", "play.spotify.com"}:
+        return ""
+    match = re.search(r"/episode/([A-Za-z0-9]+)", final.path)
+    return f"https://open.spotify.com/episode/{match.group(1)}" if match else ""
+
+
 def render_listen_page(
     record: Dict[str, Any], *, platform_links: Dict[str, str], subscribed: bool = False,
-    cta_arm: str = "", campaign: str = "",
+    cta_arm: str = "", campaign: str = "", episode_url: str = "",
 ) -> str:
     """Render the lightweight owned-audience listen/landing page."""
     episode_id = int(record.get("id") or 0)
@@ -309,10 +354,12 @@ def render_listen_page(
     if resolved_cta_arm not in {"listen_only", "subscribe_alerts"}:
         resolved_cta_arm = ""
     resolved_campaign = plain_line(campaign)[:120]
-    title = plain_line(
+    raw_title = plain_line(
         record.get("published_title") or record.get("episode_title") or "Mirror Talk"
     ) or "Mirror Talk"
-    guest = plain_line(record.get("guest_name"))
+    guest_raw = plain_line(record.get("guest_name"))
+    title = clean_episode_title(raw_title, guest_raw) or raw_title
+    guest = display_guest_name(guest_raw)
     category = plain_line(record.get("category"))
     description = clean_post_text(record.get("published_description") or "", keep_paragraphs=False)
     if len(description) > 360:
@@ -320,7 +367,40 @@ def render_listen_page(
     artwork = plain_line(record.get("rss_artwork_url"))
     if not (artwork.startswith("https://") or artwork.startswith("http://")):
         artwork = ""
-    primary = f"/go?{urlencode({'event': 'listen_click', 'episode': episode_id, 'platform': 'landing', 'target': 'primary'})}"
+    audio_url = plain_line(record.get("audio_enclosure_url"))
+    if not audio_url.startswith("https://"):
+        audio_url = ""
+    duration_label = ""
+    try:
+        duration_seconds = int(record.get("rss_duration_seconds") or 0)
+    except (TypeError, ValueError):
+        duration_seconds = 0
+    if duration_seconds > 0:
+        duration_label = f"{max(1, round(duration_seconds / 60))} min listen"
+    primary_params = {
+        "event": "listen_click", "episode": episode_id,
+        "platform": "landing", "target": "primary",
+    }
+    if resolved_campaign:
+        primary_params["campaign"] = resolved_campaign
+    primary = "/go?" + urlencode(primary_params)
+    track_url = "/go?" + urlencode({
+        **primary_params, "target": "player", "respond": "json",
+    })
+    if audio_url:
+        primary_html = (
+            f'<a class="button" href="#episode-player" data-play-episode '
+            f'data-fallback="{html_escape(primary, quote=True)}">Listen to this episode</a>'
+        )
+    else:
+        primary_html = (
+            f'<a class="button" href="{html_escape(primary, quote=True)}">'
+            "Listen to this episode</a>"
+        )
+    canonical_episode = plain_line(episode_url)
+    spotify_episode = bool(
+        re.match(r"^https://open\.spotify\.com/(?:intl-[a-z]{2}/)?episode/", canonical_episode)
+    )
 
     def follow(label: str, key: str) -> str:
         url = platform_links.get(key, "")
@@ -332,18 +412,41 @@ def render_listen_page(
         })
         return f'<a class="button secondary" href="{html_escape(href, quote=True)}">{html_escape(label)}</a>'
 
-    buttons = "".join(
-        item for item in (
-            follow("Follow on Spotify", "spotify"),
-            follow("Apple Podcasts", "apple_podcasts"),
-            follow("Subscribe on YouTube", "youtube"),
-            follow("RSS", "rss"),
-        ) if item
-    )
+    secondary_buttons = []
+    if spotify_episode:
+        spotify_params = {
+            "event": "listen_click", "episode": episode_id,
+            "platform": "landing", "target": "spotify",
+        }
+        if resolved_campaign:
+            spotify_params["campaign"] = resolved_campaign
+        secondary_buttons.append(
+            f'<a class="button secondary" href="{html_escape("/go?" + urlencode(spotify_params), quote=True)}">Listen on Spotify</a>'
+        )
+    secondary_buttons.extend((
+        follow("Follow on Spotify", "spotify"),
+        follow("Apple Podcasts", "apple_podcasts"),
+        follow("Subscribe on YouTube", "youtube"),
+        follow("RSS", "rss"),
+    ))
+    buttons = "".join(item for item in secondary_buttons if item)
     image_html = (
         f'<img class="cover" src="{html_escape(artwork, quote=True)}" alt="{html_escape(title, quote=True)} episode artwork" loading="eager">'
         if artwork else '<div class="cover placeholder" aria-hidden="true">MIRROR TALK</div>'
     )
+    player_html = ""
+    if audio_url:
+        duration_html = (
+            f'<span class="player-duration">{html_escape(duration_label)}</span>'
+            if duration_label else ""
+        )
+        player_html = f"""
+      <section class="player-card" id="episode-player" aria-label="Episode audio player">
+        <div class="player-head"><span class="player-label">Listen on this page</span>{duration_html}</div>
+        <audio class="episode-audio" data-episode-audio controls preload="metadata" src="{html_escape(audio_url, quote=True)}" data-track="{html_escape(track_url, quote=True)}">
+          Your browser cannot play audio here. <a href="{html_escape(primary, quote=True)}">Listen to this episode</a>.
+        </audio>
+      </section>"""
     notice = (
         '<p class="notice" role="status">You are subscribed. Look out for the next Mirror Talk episode.</p>'
         if subscribed else ""
@@ -367,7 +470,12 @@ main {{ max-width:920px; margin:0 auto; padding:40px 20px 64px; }}
 .cover.placeholder {{ display:flex; align-items:center; justify-content:center; background:linear-gradient(145deg,#4a2539,#1c1322); color:var(--gold); font-weight:800; letter-spacing:.16em; }}
 h1 {{ font-family:Georgia,"Times New Roman",serif; font-size:clamp(30px,5vw,46px); line-height:1.08; margin:10px 0 12px; }}
 .meta {{ color:var(--accent); font-weight:700; font-size:14px; letter-spacing:.08em; text-transform:uppercase; }}
-.desc {{ color:var(--soft); font-size:17px; margin:15px 0 24px; }}
+.desc {{ color:var(--soft); font-size:17px; margin:15px 0 20px; }}
+.player-card {{ margin:0 0 18px; padding:16px; background:rgba(27,20,33,.9); border:1px solid rgba(255,246,236,.16); border-radius:16px; }}
+.player-head {{ display:flex; justify-content:space-between; gap:12px; align-items:center; margin-bottom:10px; }}
+.player-label {{ color:var(--gold); font-size:12px; font-weight:800; letter-spacing:.14em; text-transform:uppercase; }}
+.player-duration {{ color:var(--soft); font-size:13px; }}
+.episode-audio {{ width:100%; display:block; }}
 .actions {{ display:flex; flex-wrap:wrap; gap:10px; margin:0 0 26px; }}
 .button {{ display:inline-flex; min-height:46px; align-items:center; justify-content:center; padding:0 20px; border-radius:999px; background:var(--accent); color:#1a0d12; font-weight:800; text-decoration:none; }}
 .button.secondary {{ background:transparent; color:var(--cream); border:1px solid rgba(255,246,236,.26); }}
@@ -390,8 +498,9 @@ footer {{ margin-top:32px; color:#b9a9a0; font-size:13px; }}
       <h1>{html_escape(title)}</h1>
       {f'<div class="meta" style="color:#e4d4c8">with {html_escape(guest)}</div>' if guest else ''}
       {f'<p class="desc">{html_escape(description)}</p>' if description else ''}
+      {player_html}
       <div class="actions">
-        <a class="button" href="{html_escape(primary, quote=True)}">Listen to this episode</a>
+        {primary_html}
         {buttons}
       </div>
     </div>
@@ -412,5 +521,6 @@ footer {{ margin-top:32px; color:#b9a9a0; font-size:13px; }}
   </section>
   <footer>Mirror Talk: Soulful Conversations · mirrortalkpodcast.com</footer>
 </main>
+<script src="/static/listen.js?v=20261223.1" defer></script>
 </body>
 </html>"""
