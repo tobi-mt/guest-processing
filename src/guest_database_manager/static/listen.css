@@ -23,6 +23,8 @@ html { scroll-behavior: smooth; }
 body {
   margin: 0;
   min-height: 100vh;
+  min-height: 100svh;
+  overflow-wrap: break-word;
   background:
     radial-gradient(circle at 15% 0%, #3d1a33 0, transparent 44%),
     radial-gradient(circle at 92% 18%, #412b18 0, transparent 38%),
@@ -100,7 +102,7 @@ button { touch-action: manipulation; }
 .site-header {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 24px 20px 18px;
+  padding: max(24px, env(safe-area-inset-top)) 20px 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -151,7 +153,7 @@ button { touch-action: manipulation; }
 .page-shell {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 6px 20px 64px;
+  padding: 6px 20px calc(64px + env(safe-area-inset-bottom));
 }
 
 .episode-card {
@@ -170,7 +172,7 @@ button { touch-action: manipulation; }
 
 .cover-frame {
   position: relative;
-  margin: 0;
+  margin: 0 auto;
   width: 100%;
   max-width: 430px;
   aspect-ratio: 1 / 1;
@@ -374,8 +376,8 @@ button { touch-action: manipulation; }
 
 .player-tools { display: inline-flex; align-items: center; gap: 6px; }
 .player-tool {
-  min-height: 30px;
-  padding: 0 10px;
+  min-height: 36px;
+  padding: 0 11px;
   border-radius: 999px;
   border: 1px solid rgba(255, 246, 236, 0.15);
   background: rgba(255, 246, 236, 0.07);
@@ -453,8 +455,8 @@ button { touch-action: manipulation; }
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-height: 40px;
-  padding: 0 14px;
+  min-height: 44px;
+  padding: 0 15px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: rgba(255, 246, 236, 0.055);
@@ -522,7 +524,7 @@ button { touch-action: manipulation; }
   border: 1px solid var(--line-strong);
   background: rgba(10, 7, 14, 0.58);
   color: var(--cream);
-  font-size: 15px;
+  font-size: 16px;
 }
 .subscribe-form input::placeholder { color: #b8a69b; }
 .subscribe-form input:focus { border-color: rgba(255, 120, 70, 0.65); }
@@ -556,20 +558,34 @@ button { touch-action: manipulation; }
   .cover-column { position: sticky; top: 24px; }
 }
 
+@media (max-width: 700px) {
+  .ambient { position: absolute; inset: 0; opacity: 0.3; }
+  .ambient img { filter: blur(44px) brightness(0.72); transform: scale(1.05); }
+}
+
 @media (max-width: 520px) {
-  .site-header { padding-top: 18px; }
+  .site-header { padding-top: max(18px, env(safe-area-inset-top)); }
   .header-chip { display: none; }
-  .page-shell { padding: 4px 14px 48px; }
+  .page-shell { padding: 4px 14px calc(48px + env(safe-area-inset-bottom)); }
   .episode-card { border-radius: 26px; gap: 22px; padding: 18px; }
-  .cover-frame { margin: 0 auto; border-radius: 20px; }
-  .episode-content h1 { font-size: clamp(30px, 9vw, 40px); }
-  .player-card { padding: 14px; gap: 12px; }
+  .cover-frame { border-radius: 20px; }
+  .episode-content h1 { font-size: clamp(29px, 9vw, 40px); }
+  .lede { font-size: 16px; }
+  .player-card { padding: 14px; gap: 12px; align-items: flex-start; }
   .player-play { width: 52px; height: 52px; }
   .player-top { align-items: flex-start; flex-direction: column; gap: 2px; }
   .player-bottom { flex-wrap: wrap; }
-  .player-tools { order: 3; width: 100%; justify-content: flex-start; }
+  .player-tools { order: 3; width: 100%; gap: 8px; }
+  .player-tool { flex: 1; min-height: 40px; justify-content: center; }
   .primary-actions .button { flex: 1 1 auto; }
+  .share-actions .share-button,
+  .platforms-actions .share-button { flex: 1 1 auto; justify-content: center; }
   .subscribe-card { border-radius: 22px; }
+  .button { min-height: 52px; }
+}
+
+@media (hover: none) {
+  .button:hover, .cover-frame:hover img.cover, .player-play:hover { transform: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
