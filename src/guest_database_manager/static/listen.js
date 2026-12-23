@@ -50,7 +50,9 @@
         if (durationLabel) durationLabel.textContent = formatTime(duration);
         if (timeLabel) timeLabel.textContent = formatTime(audio.currentTime) + " / " + formatTime(duration);
         if (seek && document.activeElement !== seek) {
-          seek.value = String(Math.min(100, (audio.currentTime / duration) * 100));
+          const progress = Math.min(100, (audio.currentTime / duration) * 100);
+          seek.value = String(progress);
+          seek.style.setProperty("--progress", progress.toFixed(2) + "%");
         }
       } else if (timeLabel) {
         timeLabel.textContent = formatTime(audio.currentTime);
@@ -73,7 +75,9 @@
       seek.addEventListener("input", function () {
         const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
         if (!duration) return;
-        audio.currentTime = (Number(seek.value) / 100) * duration;
+        const progress = (Number(seek.value) / 100) * duration;
+        seek.style.setProperty("--progress", progress.toFixed(2) + "%");
+        audio.currentTime = progress;
         refreshTimeline();
       });
     }
@@ -93,7 +97,7 @@
         const currentRate = speeds.indexOf(audio.playbackRate);
         const nextRate = speeds[(currentRate + 1) % speeds.length] || 1;
         audio.playbackRate = nextRate;
-        speedButton.textContent = (nextRate === 1 ? "1" : String(nextRate).replace(/^0\./, ".")) + "×";
+        speedButton.textContent = nextRate + "×";
       });
     }
 

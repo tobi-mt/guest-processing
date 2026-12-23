@@ -593,7 +593,7 @@ def render_listen_page(
 <meta name="twitter:title" content="{html_escape(share_title, quote=True)}">
 <meta name="twitter:description" content="{html_escape(meta_description, quote=True)}">
 {og_image}
-<link rel="stylesheet" href="/static/listen.css?v=20261223.2">
+<link rel="stylesheet" href="/static/listen.css?v=20261223.3">
 </head>
 <body class="listen-page" data-episode-id="{episode_id}">
 {ambient_html}
@@ -658,7 +658,7 @@ def render_listen_page(
       {f'<input type="hidden" name="cta_arm" value="{html_escape(resolved_cta_arm, quote=True)}">' if resolved_cta_arm else ''}
       {f'<input type="hidden" name="campaign" value="{html_escape(resolved_campaign, quote=True)}">' if resolved_campaign else ''}
       <label class="sr-only" for="subscriber-name">First name</label>
-      <input id="subscriber-name" type="text" name="name" placeholder="First name (optional)" autocomplete="given-name" maxlength="160">
+      <input id="subscriber-name" type="text" name="name" placeholder="First name" autocomplete="given-name" maxlength="160">
       <label class="sr-only" for="subscriber-email">Email address</label>
       <input id="subscriber-email" type="email" name="email" placeholder="Your email address" autocomplete="email" required maxlength="254">
       <button class="button" type="submit">Subscribe by email</button>
@@ -670,6 +670,6 @@ def render_listen_page(
     <a href="https://mirrortalkpodcast.com/" target="_blank" rel="noopener">mirrortalkpodcast.com</a>
   </footer>
 </main>
-<script src="/static/listen.js?v=20261223.2" defer></script>
+<script src="/static/listen.js?v=20261223.3" defer></script>
 </body>
 </html>"""

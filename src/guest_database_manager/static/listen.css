@@ -327,11 +327,48 @@ button { touch-action: manipulation; }
 }
 
 .player-seek {
+  -webkit-appearance: none;
+  appearance: none;
   display: block;
   width: 100%;
-  margin: 9px 0 8px;
-  accent-color: var(--accent);
+  height: 6px;
+  margin: 11px 0 10px;
+  border-radius: 999px;
+  border: 0;
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent) var(--progress, 0%),
+    rgba(255, 246, 236, 0.2) var(--progress, 0%),
+    rgba(255, 246, 236, 0.2) 100%
+  );
   cursor: pointer;
+  outline-offset: 7px;
+}
+.player-seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--cream);
+  background: var(--accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42);
+  cursor: pointer;
+}
+.player-seek::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--cream);
+  background: var(--accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42);
+  cursor: pointer;
+}
+.player-seek::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 246, 236, 0.2);
 }
 .player-seek:disabled { cursor: default; opacity: 0.55; }
 
