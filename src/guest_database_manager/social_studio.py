@@ -33,7 +33,7 @@ def _public_base() -> str:
 LISTEN_FALLBACK = "https://mirrortalkpodcast.com/listen/"
 
 ACTIVE_PLATFORMS = (
-    "instagram", "tiktok", "youtube", "facebook", "threads", "linkedin", "bluesky",
+    "instagram", "tiktok", "youtube", "facebook", "threads", "linkedin", "bluesky", "x",
 )
 PLATFORM_LIMITS = {
     "instagram": 2200, "tiktok": 2200, "youtube": 5000, "facebook": 63206,

@@ -319,3 +319,82 @@ def test_direct_publish_uses_copy_headline_instead_of_raw_name_title(temp_db, mo
     )
     assert calls[0][0] == "What Visiting 33 Places of Worship Teaches Us About Faith"
     assert calls[0][1].startswith("What Visiting 33 Places of Worship")
+
+
+def test_buffer_publisher_uploads_video_and_posts_to_x(monkeypatch):
+    import base64
+
+    from guest_database_manager.buffer_social import BufferPublisher
+
+    def fake_post(url, **kwargs):
+        if url == "https://uploads.buffer.com/uploads":
+            metadata = kwargs["headers"]["Upload-Metadata"]
+            decoded = {}
+            for pair in metadata.split(","):
+                key, value = pair.split(" ", 1)
+                decoded[key] = base64.b64decode(value).decode("utf-8")
+            assert decoded["filename"].endswith(".mp4")
+            assert decoded["organizationId"] == "org-1"
+            assert kwargs["headers"]["Upload-Length"] == str(len(kwargs["data"]))
+            return FakeResponse({"id": "vid-1", "status": "ready", "type": "video"}, status=201)
+        if url == "https://api.buffer.com":
+            query = kwargs["json"]["query"]
+            if "channels(input" in query:
+                return FakeResponse({"data": {"channels": [
+                    {"id": "chan-x", "name": "Mirror Talk X", "service": "twitter", "type": "profile"},
+                ]}})
+            if "createPost" in query:
+                payload = kwargs["json"]["variables"]["input"]
+                assert payload["channelId"] == "chan-x"
+                assert payload["assets"] == [{"video": {"id": "vid-1"}}]
+                assert payload["text"] == "Short X clip caption"
+                return FakeResponse({"data": {"createPost": {"post": {
+                    "id": "buffer-x-1", "text": payload["text"], "dueAt": payload["dueAt"],
+                }}}})
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    publisher = BufferPublisher({"organization_id": "org-1", "api_key": "buffer-key"})
+    result = publisher.create_post("x", "Short X clip caption", videos=[b"fake-mp4-bytes"])
+    assert result["provider"] == "buffer"
+    assert result["provider_post_id"] == "buffer-x-1"
+    assert result["provider_status"] == "SCHEDULED"
+
+
+def test_buffer_publisher_downloads_video_from_public_url(monkeypatch):
+    from guest_database_manager import buffer_social
+    from guest_database_manager.buffer_social import BufferPublisher
+
+    monkeypatch.setattr(buffer_social.time, "sleep", lambda _seconds: None)
+
+    def fake_post(url, **kwargs):
+        if url == "https://uploads.buffer.com/uploads/url":
+            assert kwargs["json"]["url"] == "https://go.mirrortalkpodcast.com/media/clip.mp4"
+            assert kwargs["json"]["metadata"]["filename"].endswith(".mp4")
+            assert kwargs["headers"]["Prefer"] == "wait=30"
+            return FakeResponse({"id": "vid-url", "status": "processing"}, status=202)
+        if url == "https://api.buffer.com":
+            query = kwargs["json"]["query"]
+            if "assets(input" in query:
+                assert kwargs["json"]["variables"]["input"]["ids"] == ["vid-url"]
+                return FakeResponse({"data": {"assets": {"edges": [
+                    {"node": {"id": "vid-url", "status": "ready"}},
+                ]}}})
+            if "channels(input" in query:
+                return FakeResponse({"data": {"channels": [
+                    {"id": "chan-x", "name": "Mirror Talk X", "service": "twitter", "type": "profile"},
+                ]}})
+            if "createPost" in query:
+                payload = kwargs["json"]["variables"]["input"]
+                assert payload["assets"] == [{"video": {"id": "vid-url"}}]
+                return FakeResponse({"data": {"createPost": {"post": {
+                    "id": "buffer-x-2", "text": payload["text"], "dueAt": payload["dueAt"],
+                }}}})
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    publisher = BufferPublisher({"organization_id": "org-1", "api_key": "buffer-key"})
+    result = publisher.create_post(
+        "x", "Short X clip caption", video_urls=["https://go.mirrortalkpodcast.com/media/clip.mp4"]
+    )
+    assert result["provider_post_id"] == "buffer-x-2"

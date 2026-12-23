@@ -442,3 +442,27 @@ def test_handoff_platforms_are_gated_by_configuration(monkeypatch):
     monkeypatch.setenv("MAKE_HANDOFF_ENABLED", "true")
     monkeypatch.setenv("MAKE_HANDOFF_PLATFORMS", "facebook,instagram")
     assert SocialIngest.handoff_platforms() == {"facebook", "instagram"}
+
+
+def test_buffer_channels_are_scheduled_for_clips(temp_db, monkeypatch):
+    from guest_database_manager.buffer_social import BufferPublisher
+    from guest_database_manager.db_connection import connect_database
+
+    _episode(temp_db)
+    monkeypatch.setenv("BUFFER_API_KEY", "test-key")
+    monkeypatch.setattr(BufferPublisher, "enabled", staticmethod(lambda: True))
+    monkeypatch.setattr(
+        BufferPublisher,
+        "channel_platforms",
+        lambda self: {"x": {"id": "chan-x"}, "tiktok": {"id": "chan-tt"}},
+    )
+    ingest = SocialIngest(temp_db.db_path)
+    result = ingest.ingest([_clip("GD - On X.mp4", "hash-x-buffer")], actor="test")
+    assert result["results"][0]["schedule"]["status"] == "scheduled"
+    with connect_database(temp_db.db_path) as conn:
+        platforms = {
+            row[0] for row in conn.execute(
+                "SELECT platform FROM social_clip_posts WHERE status='scheduled'"
+            ).fetchall()
+        }
+    assert {"x", "tiktok"} <= platforms

@@ -397,3 +397,65 @@ def test_refresh_public_links_rewrites_only_unpublished_clip_captions(temp_db, m
     drafts = studio.clip_drafts(clip)
     assert f"https://go.mirrortalkpodcast.com/l/{episode_id}/threads" in drafts["threads"]
     assert "guest-processing-production.up.railway.app" not in drafts["threads"]
+
+
+def test_x_clip_schedules_and_publishes_through_buffer(temp_db, monkeypatch):
+    from io import BytesIO
+
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.com")
+    episode_id = _episode(temp_db)
+    service = GuestWebService(temp_db.db_path)
+    studio = service.social_studio
+    studio.import_clips(
+        [{
+            "source_filename": "GD - On X.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "X clip topic",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_x",
+        }],
+        actor="test",
+    )
+    clip_id = studio.library()["clips"][0]["id"]
+    created = studio.schedule_clip(
+        clip_id,
+        platforms=["x"],
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+        actor="test",
+        allow_local_media=True,
+    )
+    assert [row["platform"] for row in created["created"]] == ["x"]
+    service.social_media.store(clip_id, BytesIO(b"fake-mp4-video"), expected_bytes=14)
+    claimed = studio.claim_due_posts(limit=5)
+    assert len(claimed) == 1
+    post = claimed[0]
+
+    published = []
+
+    class FakeBuffer:
+        def create_post(self, platform, text, **kwargs):
+            published.append((platform, text, kwargs))
+            return {
+                "provider": "buffer",
+                "provider_post_id": "buffer-clip-1",
+                "provider_permalink": "",
+                "provider_status": "SCHEDULED",
+            }
+
+    assert service._publish_buffer_clip_post(post, FakeBuffer(), attempts=1) is True
+    assert published and published[0][0] == "x"
+    caption = published[0][1]
+    assert "https://go.mirrortalkpodcast.com/l/" in caption
+    assert len(caption) <= 280
+    assert published[0][2]["videos"] == [b"fake-mp4-video"]
+    with temp_db._connect() as conn:
+        row = conn.execute(
+            "SELECT status, provider, provider_post_id, last_error FROM social_clip_posts WHERE id=?",
+            (int(post["id"]),),
+        ).fetchone()
+    assert tuple(row) == ("posted", "buffer", "buffer-clip-1", "")
+    assert not service.social_media.exists(clip_id)

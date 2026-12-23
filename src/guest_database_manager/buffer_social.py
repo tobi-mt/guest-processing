@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -13,6 +14,7 @@ from guest_database_manager.social_providers import PublisherError
 
 BUFFER_GRAPHQL_URL = "https://api.buffer.com"
 BUFFER_UPLOADS_URL = "https://uploads.buffer.com/uploads"
+BUFFER_SINGLE_UPLOAD_BYTES = 100 * 1024 * 1024
 BUFFER_PLATFORM_SERVICES = {
     "tiktok": {"tiktok"},
     "x": {"twitter", "x"},
@@ -153,10 +155,10 @@ class BufferPublisher:
             },
         }
 
-    def _upload_image(self, image: bytes, *, filename: str) -> str:
+    def _upload_media(self, content: bytes, *, filename: str, label: str = "media") -> str:
         organization_id = self.resolve_organization_id()
-        if not image:
-            raise PublisherError("Buffer image upload was empty.")
+        if not content:
+            raise PublisherError(f"Buffer {label} upload was empty.")
         metadata = ",".join(
             f"{key} {base64.b64encode(value.encode('utf-8')).decode('ascii')}"
             for key, value in (("filename", filename), ("organizationId", organization_id))
@@ -167,17 +169,21 @@ class BufferPublisher:
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Tus-Resumable": "1.0.0",
-                    "Content-Type": "application/offset+octet-stream",
-                    "Upload-Length": str(len(image)),
+                    "Content-Type": "application/offset-octet-stream",
+                    "Upload-Length": str(len(content)),
                     "Upload-Metadata": metadata,
                 },
-                data=image,
-                timeout=120,
+                data=content,
+                timeout=240,
             )
         except requests.RequestException as exc:
-            raise PublisherError("Buffer could not receive the image upload.") from exc
+            raise PublisherError(f"Buffer could not receive the {label} upload.") from exc
+        if response.status_code == 429:
+            raise PublisherError("Buffer upload rate limit reached; retry later.")
+        if response.status_code == 403:
+            raise PublisherError("Buffer API key lacks permission to upload media.")
         if not response.ok:
-            raise PublisherError(f"Buffer rejected the image upload (HTTP {response.status_code}).")
+            raise PublisherError(f"Buffer rejected the {label} upload (HTTP {response.status_code}).")
         try:
             asset = response.json() or {}
         except ValueError as exc:
@@ -186,8 +192,81 @@ class BufferPublisher:
         if not asset_id:
             raise PublisherError("Buffer did not return an uploaded asset id.")
         if _text(asset.get("status")).casefold() not in {"", "ready"}:
-            raise PublisherError("Buffer is still processing an image upload; retry later.")
+            raise PublisherError(f"Buffer is still processing the {label} upload; retry later.")
         return asset_id
+
+    def _upload_image(self, image: bytes, *, filename: str) -> str:
+        return self._upload_media(image, filename=filename, label="image")
+
+    def _upload_video_url(self, url: str, *, filename: str) -> str:
+        organization_id = self.resolve_organization_id()
+        if not str(url).startswith("https://"):
+            raise PublisherError("Buffer video downloads need a public https link.")
+        try:
+            response = requests.post(
+                f"{BUFFER_UPLOADS_URL}/url",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                    "Prefer": "wait=30",
+                },
+                json={
+                    "url": url,
+                    "metadata": {"filename": filename, "organizationId": organization_id},
+                },
+                timeout=70,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Buffer could not start the video download.") from exc
+        if response.status_code == 429:
+            raise PublisherError("Buffer upload rate limit reached; retry later.")
+        if response.status_code == 403:
+            raise PublisherError("Buffer API key lacks permission to upload media.")
+        if not response.ok:
+            raise PublisherError(f"Buffer rejected the video download (HTTP {response.status_code}).")
+        try:
+            asset = response.json() or {}
+        except ValueError as exc:
+            raise PublisherError("Buffer returned an unreadable upload response.") from exc
+        asset_id = _text(asset.get("id"))
+        if not asset_id:
+            raise PublisherError("Buffer did not return an uploaded asset id.")
+        status = _text(asset.get("status")).casefold()
+        if status in {"", "ready"}:
+            return asset_id
+        if status == "failed":
+            raise PublisherError("Buffer could not process the video.")
+        delay = 2.0
+        for _ in range(8):
+            time.sleep(delay)
+            delay = min(10.0, delay * 1.5)
+            try:
+                data = self._graphql(
+                    """query BufferAssetStatus($input: AssetsInput!) {
+                         assets(input: $input) { edges { node { id status } } }
+                       }""",
+                    {"input": {"organizationId": organization_id, "ids": [asset_id]}},
+                )
+            except PublisherError:
+                continue
+            edges = (data.get("assets") or {}).get("edges") or []
+            node = next(
+                (
+                    edge.get("node")
+                    for edge in edges
+                    if isinstance(edge, dict)
+                    and _text((edge.get("node") or {}).get("id")) == asset_id
+                ),
+                None,
+            )
+            if not node:
+                continue
+            state = _text(node.get("status")).casefold()
+            if state == "ready":
+                return asset_id
+            if state == "failed":
+                raise PublisherError("Buffer could not process the video.")
+        raise PublisherError("Buffer did not finish downloading the video in time.")
 
     def get_post(self, post_id: str) -> Dict[str, Any]:
         """Read a Buffer post's current publishing state."""
@@ -221,6 +300,8 @@ class BufferPublisher:
         text: str,
         *,
         images: Optional[List[bytes]] = None,
+        videos: Optional[List[bytes]] = None,
+        video_urls: Optional[List[str]] = None,
         scheduled_for: Optional[str] = None,
     ) -> Dict[str, Any]:
         platform = _text(platform).casefold()
@@ -240,6 +321,18 @@ class BufferPublisher:
                 bytes(image), filename=f"mirror-talk-{platform}-{index + 1}.png"
             )
             assets.append({"image": {"id": asset_id}})
+        for index, video in enumerate(videos or []):
+            asset_id = self._upload_media(
+                bytes(video),
+                filename=f"mirror-talk-{platform}-{index + 1}.mp4",
+                label="video",
+            )
+            assets.append({"video": {"id": asset_id}})
+        for index, url in enumerate(video_urls or []):
+            asset_id = self._upload_video_url(
+                str(url), filename=f"mirror-talk-{platform}-{index + 1}.mp4"
+            )
+            assets.append({"video": {"id": asset_id}})
         if platform == "tiktok" and not assets:
             raise PublisherError("TikTok posts through Buffer need at least one image or video.")
         due_at = ""

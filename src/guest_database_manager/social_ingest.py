@@ -11,10 +11,15 @@ import hashlib
 import os
 import sqlite3
 import threading
-from datetime import date, datetime, timedelta
+import time
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
+from guest_database_manager.buffer_social import (
+    BufferPublisher,
+    buffer_credentials_from_provider_app,
+)
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.scheduling_intelligence import (
     AUDIENCE_TZ_ENV,
@@ -32,6 +37,7 @@ from guest_database_manager.social_studio import (
     MAX_CLIP_SECONDS,
     SocialStudio,
 )
+from guest_database_manager.social_providers import ProviderAppStore
 
 __all__ = [
     "AUDIENCE_TZ_ENV",
@@ -107,6 +113,30 @@ class SocialIngest:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
         self.studio = SocialStudio(self.db_path)
+        self._buffer_platforms_cache: Optional[tuple[float, list[str]]] = None
+
+    def _buffer_platforms(self) -> list[str]:
+        """Channels connected through Buffer that can receive video clips."""
+        if not BufferPublisher.enabled():
+            return []
+        now = time.monotonic()
+        if self._buffer_platforms_cache and now - self._buffer_platforms_cache[0] < 60:
+            return list(self._buffer_platforms_cache[1])
+        platforms: list[str] = []
+        try:
+            credentials = buffer_credentials_from_provider_app(
+                ProviderAppStore(self.db_path).get("buffer")
+            )
+            if credentials:
+                channels = BufferPublisher(credentials).channel_platforms()
+                platforms = [
+                    name for name in ACTIVE_PLATFORMS
+                    if name in {"x", "tiktok"} and name in channels
+                ]
+        except Exception:
+            platforms = []
+        self._buffer_platforms_cache = (now, list(platforms))
+        return platforms
 
     # ------------------------------------------------------------------ intake
     def ingest(
@@ -398,6 +428,8 @@ class SocialIngest:
                 ).fetchall()
             ]
             connected += [name for name in self.handoff_platforms() if name not in connected]
+            buffer_platforms = set(self._buffer_platforms())
+            connected += [name for name in buffer_platforms if name not in connected]
             if not connected:
                 return 0
             rows = conn.execute(
@@ -408,9 +440,22 @@ class SocialIngest:
                    WHERE p.status='scheduled' AND c.review_status='ok'
                    GROUP BY p.clip_id"""
             ).fetchall()
+        now = datetime.now(timezone.utc)
         for row in rows:
             present = {name for name in str(row["platforms"] or "").split(",") if name}
             missing = [name for name in connected if name in ACTIVE_PLATFORMS and name not in present]
+            if not missing:
+                continue
+            try:
+                moment = datetime.fromisoformat(str(row["slot"]))
+            except ValueError:
+                continue
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            if moment < now and buffer_platforms:
+                # Never backfill Buffer channels into past slots: that would
+                # publish several old clips at once.
+                missing = [name for name in missing if name not in buffer_platforms]
             if not missing:
                 continue
             try:
@@ -591,7 +636,7 @@ class SocialIngest:
     def _publishable_platforms(self, clip: Dict[str, Any], conn: sqlite3.Connection) -> list[str]:
         connected = {row["platform"] for row in conn.execute(
             "SELECT platform FROM social_accounts WHERE status='connected'"
-        ).fetchall()} | self.handoff_platforms()
+        ).fetchall()} | self.handoff_platforms() | set(self._buffer_platforms())
         return [name for name in ACTIVE_PLATFORMS if name in connected]
 
     @staticmethod

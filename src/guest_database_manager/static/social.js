@@ -50,7 +50,7 @@
     target.className = `message ${tone}`.trim();
   }
 
-  const PUBLISH_PLATFORMS = ['instagram', 'tiktok', 'youtube', 'facebook', 'threads', 'linkedin', 'bluesky'];
+  const PUBLISH_PLATFORMS = ['instagram', 'tiktok', 'youtube', 'facebook', 'threads', 'linkedin', 'bluesky', 'x'];
   const CONNECT_PLATFORMS = {
     bluesky: {
       label: 'Bluesky',
@@ -592,10 +592,13 @@
       connected: new Set((payload.accounts || []).map((account) => account.platform)),
     };
     const grid = $('#social-accounts');
-    const cards = accountState.accounts.map((account) => `<article class="platform-card connected" data-platform-card="${escape(account.platform)}">
+    const cards = accountState.accounts.map((account) => {
+      const canDisconnect = account.id !== null && account.id !== undefined && account.provider !== 'buffer';
+      return `<article class="platform-card connected" data-platform-card="${escape(account.platform)}">
       <div class="platform-card-head">${platformMarkHtml(account.platform)}<span class="platform-name"><strong>${escape(platformName(account.platform))}</strong><small>${escape(account.username || account.account_label)}</small></span></div>
-      <div class="platform-actions"><span class="status-chip success">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span><button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button></div>
-    </article>`);
+      <div class="platform-actions"><span class="status-chip success">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span>${canDisconnect ? `<button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button>` : ''}</div>
+    </article>`;
+    });
     const available = accountState.supported.filter((name) => !accountState.connected.has(name));
     const connectCards = available.map((name) => {
       const config = CONNECT_PLATFORMS[name] || {};

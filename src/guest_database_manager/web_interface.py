@@ -96,7 +96,11 @@ from guest_database_manager.media_packs import media_pack
 from guest_database_manager.social_text import clean_post_text, plain_line
 from guest_database_manager.social_copy_quality import clean_episode_title, is_name_only_title
 from guest_database_manager.bundle_social import BundleSocialClient, BundleSocialError
-from guest_database_manager.buffer_social import BufferPublisher, buffer_credentials_from_provider_app
+from guest_database_manager.buffer_social import (
+    BUFFER_SINGLE_UPLOAD_BYTES,
+    BufferPublisher,
+    buffer_credentials_from_provider_app,
+)
 from guest_database_manager.social_video import render_pack_short
 from guest_database_manager.public_ratings import PublicRatingsCollector
 from guest_database_manager.podcast_advisory import PodcastAdvisory
@@ -2257,11 +2261,12 @@ class GuestWebService:
             self._amplification_worker_thread.join(timeout=max(0.0, float(timeout_seconds)))
 
     def start_social_studio_worker(self, *, interval_seconds: float = 60.0) -> None:
-        """Publish due Social Studio clip posts through first-party accounts or Bundle.social."""
+        """Publish due Social Studio clip posts through first-party accounts, Buffer or Bundle.social."""
         client = self._bundle_social_client()
-        if not client and not self.social_accounts.list():
+        buffer_client = self._buffer_social_client()
+        if not client and not buffer_client and not self.social_accounts.list():
             logger.warning(
-                "Social Studio publisher not started: no first-party account and no Bundle.social"
+                "Social Studio publisher not started: no connected account, Buffer or Bundle.social"
             )
             return
         if self._social_studio_worker_thread and self._social_studio_worker_thread.is_alive():
@@ -2286,6 +2291,15 @@ class GuestWebService:
                     if self._first_party_account_credentials("linkedin"):
                         self.social_studio.release_holds("linkedin")
                         self.content_amplification.release_holds("linkedin")
+                    buffer_platforms: set[str] = set()
+                    if buffer_client:
+                        try:
+                            buffer_platforms = set(buffer_client.channel_platforms())
+                        except PublisherError:
+                            buffer_platforms = set()
+                        for buffer_platform in buffer_platforms:
+                            if buffer_platform in {"x", "tiktok"}:
+                                self.social_studio.release_holds(buffer_platform)
                     for post in self.social_studio.claim_due_posts(limit=10):
                         attempts = int(post.get("attempts") or 0)
                         platform = str(post.get("platform") or "")
@@ -2298,6 +2312,19 @@ class GuestWebService:
                             continue
                         if self._publish_first_party_post(post, attempts=attempts):
                             continue
+                        if platform in {"x", "tiktok"} and buffer_client:
+                            if platform not in buffer_platforms:
+                                self.social_studio.hold_post(
+                                    int(post["id"]),
+                                    error=(
+                                        f"Holding {platform.upper()} post until the {platform.upper()} "
+                                        "channel is connected in Buffer."
+                                    ),
+                                    retry_minutes=60,
+                                )
+                                continue
+                            if self._publish_buffer_clip_post(post, buffer_client, attempts=attempts):
+                                continue
                         if not client:
                             self.social_studio.mark_failed(
                                 int(post["id"]),
@@ -2690,6 +2717,61 @@ class GuestWebService:
             provider_post_id=str(result.get("provider_post_id") or ""),
             provider_permalink=str(result.get("provider_permalink") or ""),
             provider=platform,
+        )
+        self.social_media.delete_post(post_id)
+        if not self.social_studio.clip_has_pending_posts(clip_id):
+            self.social_media.delete(clip_id)
+        return True
+
+    def _publish_buffer_clip_post(
+        self, post: Dict[str, Any], buffer_client: BufferPublisher, *, attempts: int
+    ) -> bool:
+        """Publish one due clip to X or TikTok through Buffer's video upload."""
+        platform = str(post.get("platform") or "").lower()
+        clip_id = int(post["clip_id"])
+        post_id = int(post["id"])
+        has_post_media = self.social_media.post_exists(post_id)
+        if has_post_media:
+            media_path = self.social_media.post_path_for(post_id)
+        elif self.social_media.exists(clip_id):
+            media_path = self.social_media.path_for(clip_id)
+        else:
+            self.social_studio.mark_failed(
+                post_id,
+                error="Waiting for the local agent to stage this clip.",
+                terminal=False,
+                attempts=0,
+            )
+            return True
+        try:
+            caption = fit_platform_text(platform, clean_post_text(str(post.get("text") or "")))
+            if not caption:
+                raise PublisherError("A caption is required before publishing.")
+            if media_path.stat().st_size <= BUFFER_SINGLE_UPLOAD_BYTES:
+                result = buffer_client.create_post(
+                    platform, caption, videos=[media_path.read_bytes()]
+                )
+            else:
+                signed = (
+                    self.social_media.signed_post_path(post_id)
+                    if has_post_media
+                    else self.social_media.signed_path(clip_id)
+                )
+                result = buffer_client.create_post(
+                    platform,
+                    caption,
+                    video_urls=[f"{self._service_public_url()}{signed}"],
+                )
+        except (OSError, PublisherError, ValueError) as exc:
+            self.social_studio.mark_failed(
+                int(post["id"]), error=str(exc), terminal=attempts >= 3, attempts=attempts
+            )
+            return True
+        self.social_studio.mark_posted(
+            int(post["id"]),
+            provider_post_id=str(result.get("provider_post_id") or ""),
+            provider_permalink=str(result.get("provider_permalink") or ""),
+            provider="buffer",
         )
         self.social_media.delete_post(post_id)
         if not self.social_studio.clip_has_pending_posts(clip_id):
@@ -12115,10 +12197,28 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 "pinterest", "tumblr", "mastodon", "reddit", "telegram", "discord",
                 "medium", "substack", "flipboard",
             ))
+            accounts = self.service.social_accounts.list()
+            known = {str(account.get("platform") or "") for account in accounts}
+            buffer_client = self.service._buffer_social_client()
+            if buffer_client:
+                try:
+                    for platform, channel in (buffer_client.channel_platforms() or {}).items():
+                        if platform in known:
+                            continue
+                        accounts.append({
+                            "id": None,
+                            "platform": platform,
+                            "account_label": "Buffer",
+                            "username": str(channel.get("name") or f"Mirror Talk {platform.upper()}"),
+                            "status": "connected",
+                            "provider": "buffer",
+                        })
+                except Exception:
+                    pass
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    "accounts": self.service.social_accounts.list(),
+                    "accounts": accounts,
                     "supported": supported,
                 },
             )
