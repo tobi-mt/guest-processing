@@ -39,7 +39,7 @@ def _service_with_ready_prospect(tmp_path: Path, monkeypatch, name: str = "track
     service = GuestWebService(tmp_path / name)
     service.create_episode({
         "guest_name": "Healing Guest",
-        "episode_title": "Healing, Faith and Resilience",
+        "episode_title": "How to Build a Purpose-Driven Business with Profit, Joy, and Social Impact (with Brent Freeman)",
         "description": "A conversation about faith, healing, resilience and personal growth.",
         "release_date": "2026-01-15",
     })
@@ -79,10 +79,12 @@ def test_professional_pitch_removes_outline_offer_and_adds_relevant_links(tmp_pa
     for draft in drafted["drafts"]:
         body = draft["body"]
         assert "outline" not in body.casefold()
-        assert "you can find Mirror Talk at" in body
+        assert "get a feel for the show" in body
         assert "https://go.mirrortalkpodcast.example" in body
         assert "/listen/" in body
-        assert body.index("you can find Mirror Talk at") < body.index("Warmly,")
+        assert "How to Build a Purpose-Driven Business with Profit, Joy, and Social Impact (with Brent Freeman)" in body
+        assert "Brent Fr”" not in body
+        assert body.index("get a feel for the show") < body.index("Warmly,")
 
 
 def test_polish_existing_drafts_cleans_unapproved_drafts_safely(tmp_path: Path, monkeypatch):
@@ -104,7 +106,7 @@ def test_polish_existing_drafts_cleans_unapproved_drafts_safely(tmp_path: Path, 
     refreshed = service.partner_intelligence.get_prospect(prospect["id"])
     body = next(draft["body"] for draft in refreshed["drafts"] if draft["id"] == draft_id)
     assert "outline" not in body.casefold()
-    assert "you can find Mirror Talk at" in body
+    assert "get a feel for the show" in body
     events = service.database.list_audit_events("partner_pitch", draft_id)
     assert any(event["event_type"] == "pitch_polished" for event in events)
 
@@ -122,7 +124,7 @@ def test_partner_email_tracking_records_opens_and_clicks_without_personal_data(t
     assert "/api/partner-outreach/track/open" in html
     assert "/api/partner-outreach/track/click" in html
     assert ">Mirror Talk</a>" in html
-    assert "listen to" in html
+    assert "Listen to " in html
     assert "background:#f4efe9" not in html
     assert "Thoughtful conversations, shared with care" not in html
 
@@ -190,4 +192,4 @@ def test_outbox_delivery_uses_tracked_partner_html(tmp_path: Path, monkeypatch):
     assert result["sent"] == 1
     assert "/api/partner-outreach/track/open" in captured["html_body"]
     assert "/api/partner-outreach/track/click" in captured["html_body"]
-    assert "you can find Mirror Talk at" in captured["body"]
+    assert "get a feel for the show" in captured["body"]

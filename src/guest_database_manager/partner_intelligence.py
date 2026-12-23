@@ -2562,7 +2562,22 @@ class PartnerIntelligence:
                 return "listen to a related conversation"
             return "this link"
 
+        def render_link_anchor(href: str, label: str) -> str:
+            tracked = self.tracking_url("click", draft_id, int(outbox_id), target=href)
+            return (
+                f'<a href="{html_escape(tracked, quote=True)}" '
+                'style="color:#1a5fb4;text-decoration:underline;">'
+                f'{html_escape(label)}</a>'
+            )
+
         def render_line(line: str) -> str:
+            stripped = line.strip()
+            # Our closing link lines are already descriptive ("Label — URL"); show only the label as the hyperlink.
+            full_line = re.match(r"^(.*?)\s+—\s+(https?://\S+)$", stripped)
+            if full_line and full_line.group(1).strip():
+                href = full_line.group(2).rstrip(".,;:!?)]}")
+                trailing = full_line.group(2)[len(href):]
+                return render_link_anchor(href, full_line.group(1).strip()) + html_escape(trailing)
             pieces: List[str] = []
             cursor = 0
             for match in link_pattern.finditer(line):
@@ -2570,12 +2585,7 @@ class PartnerIntelligence:
                 href = raw.rstrip(".,;:!?)]}")
                 trailing = raw[len(href):]
                 pieces.append(html_escape(line[cursor:match.start()]))
-                tracked = self.tracking_url("click", draft_id, int(outbox_id), target=href)
-                pieces.append(
-                    f'<a href="{html_escape(tracked, quote=True)}" '
-                    'style="color:#1a5fb4;text-decoration:underline;">'
-                    f'{html_escape(link_label(href, line))}</a>'
-                )
+                pieces.append(render_link_anchor(href, link_label(href, line)))
                 pieces.append(html_escape(trailing))
                 cursor = match.end()
             pieces.append(html_escape(line[cursor:]))
@@ -2631,6 +2641,20 @@ class PartnerIntelligence:
                 break
         return seen
 
+    @staticmethod
+    def _short_episode_title(title: str, limit: int = 140) -> str:
+        text = re.sub(r"\s+", " ", _text(title)).strip()
+        if len(text) <= limit:
+            return text
+        without_guest = re.sub(r"\s*\((?:with|featuring)\s+[^)]*\)\s*$", "", text, flags=re.I).strip()
+        if without_guest and len(without_guest) <= limit:
+            return without_guest
+        source = without_guest or text
+        cut = source[:max(1, limit - 1)]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        return cut.rstrip(" ,.;:-—") + "…"
+
     def _relevant_episode_links(self, prospect: Dict[str, Any], *, limit: int = 2) -> List[tuple[str, str]]:
         try:
             episodes = self.database.list_episodes()
@@ -2682,25 +2706,16 @@ class PartnerIntelligence:
             if key in seen_titles:
                 continue
             seen_titles.add(key)
-            links.append((title[:90], f"{base}/listen/{episode_id}"))
+            links.append((self._short_episode_title(title), f"{base}/listen/{episode_id}"))
         return links
 
     def _pitch_links_block(self, prospect: Dict[str, Any]) -> str:
         base = self.public_base_url()
         episodes = self._relevant_episode_links(prospect)
-        if not episodes:
-            return f"If useful, you can find Mirror Talk at {base}."
-        if len(episodes) == 1:
-            title, url = episodes[0]
-            return (
-                f"If useful, you can find Mirror Talk at {base}. "
-                f"You can also listen to a related conversation, “{title}”, here: {url}."
-            )
-        (title1, url1), (title2, url2) = episodes
-        return (
-            f"If useful, you can find Mirror Talk at {base}. "
-            f"You can also listen to “{title1}” ({url1}) or “{title2}” ({url2})."
-        )
+        lines = ["You can get a feel for the show here:", f"Mirror Talk — {base}"]
+        for title, url in episodes:
+            lines.append(f"Listen to “{title}” — {url}")
+        return "\n".join(lines)
 
     @staticmethod
     def _strip_outline_offers(body: str) -> str:
@@ -2744,7 +2759,11 @@ class PartnerIntelligence:
         paragraphs = []
         for paragraph in clean.split("\n\n"):
             lowered = paragraph.casefold()
-            if "useful links:" in lowered or "you can find mirror talk at" in lowered:
+            if (
+                "useful links:" in lowered
+                or "you can find mirror talk at" in lowered
+                or "get a feel for the show" in lowered
+            ):
                 continue
             if paragraph.strip():
                 paragraphs.append(paragraph.strip())
@@ -2772,7 +2791,8 @@ class PartnerIntelligence:
                 "changed": changed,
                 "removed_outline_offer": "outline" in _text(row["body"]).casefold() and "outline" not in updated_body.casefold(),
                 "added_links": (
-                    "you can find mirror talk at" in updated_body.casefold()
+                    "get a feel for the show" in updated_body.casefold()
+                    and "get a feel for the show" not in _text(row["body"]).casefold()
                     and "you can find mirror talk at" not in _text(row["body"]).casefold()
                     and "useful links:" not in _text(row["body"]).casefold()
                 ),
