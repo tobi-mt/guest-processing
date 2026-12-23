@@ -450,6 +450,9 @@ def test_x_clip_schedules_and_publishes_through_buffer(temp_db, monkeypatch):
     assert published and published[0][0] == "x"
     caption = published[0][1]
     assert "https://go.mirrortalkpodcast.com/l/" in caption
+    assert caption.startswith("“X clip topic” — with Garth Delikan.")
+    assert "Listen: https://" in caption
+    assert caption.count("Garth Delikan") == 1
     assert len(caption) <= 280
     assert published[0][2]["videos"] == [b"fake-mp4-video"]
     with temp_db._connect() as conn:

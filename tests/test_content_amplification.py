@@ -453,9 +453,10 @@ def test_carousel_slides_render_for_every_platform(temp_db):
         assert len(slide["png"]) > 30_000
         assert slide["index"] == index
         assert slide["total"] == 5
-    x_slides = amplifier.carousel_pngs(episode["id"], "x")
-    assert len(x_slides) == 4
-    assert [slide["kind"] for slide in x_slides] == ["cover", "point", "point", "cta"]
+    x_slides = amplifier.publish_slides(episode["id"], "x")
+    assert len(x_slides) == 1
+    assert [slide["kind"] for slide in x_slides] == ["cover"]
+    assert x_slides[0]["total"] == 1
     assert Image.open(BytesIO(x_slides[0]["png"])).size == (1200, 675)
     linkedin_media = amplifier.publish_slides(episode["id"], "linkedin")
     assert len(linkedin_media) == 1

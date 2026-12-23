@@ -257,12 +257,18 @@ class SocialStudio:
                     "Mirror Talk: Soulful Conversations explores faith, resilience, purpose, "
                     "relationships, healing, and personal growth through honest, human conversations."
                 )
-            elif platform in {"bluesky", "x"}:
+            elif platform == "x":
+                suffix = f" Listen: {link.format(platform='x')}"
+                prefix = f"“{topic}” — {guest_line}." if guest else f"“{topic}”."
+                room = max(24, PLATFORM_LIMITS["x"] - len(suffix))
+                if len(prefix) > room:
+                    prefix = prefix[: max(1, room - 1)].rstrip(" ,;:—-") + "…"
+                text = prefix + suffix
+            elif platform == "bluesky":
                 suffix = f" {link.format(platform=platform)}"
                 prefix = f"{topic} {guest_line}"
                 text = (prefix[: max(0, PLATFORM_LIMITS[platform] - len(suffix))].rstrip() + suffix)
-                if platform == "bluesky":
-                    text = (text[: max(0, 300 - 12)].rstrip() + " #MirrorTalk")[:300]
+                text = (text[: max(0, 300 - 12)].rstrip() + " #MirrorTalk")[:300]
             else:
                 text = (
                     f"“{topic}”\n\n"
