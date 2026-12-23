@@ -462,3 +462,153 @@ def test_x_clip_schedules_and_publishes_through_buffer(temp_db, monkeypatch):
         ).fetchone()
     assert tuple(row) == ("posted", "buffer", "buffer-clip-1", "")
     assert not service.social_media.exists(clip_id)
+
+
+def test_instagram_clip_fans_out_to_both_connected_accounts(temp_db, monkeypatch):
+    from io import BytesIO
+
+    from guest_database_manager.social_providers import InstagramPublisher
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "multi-ig-clip-key")
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.com")
+    service = GuestWebService(temp_db.db_path)
+    for label, ig_id, token in (
+        ("@mirrortalk.podcast", "17841400001", "token-one"),
+        ("@thereelconvos", "17841400002", "token-two"),
+    ):
+        service.social_accounts.save(
+            platform="instagram", account_label=label, username=ig_id,
+            credentials={"ig_user_id": ig_id, "page_id": "page", "page_token": token},
+        )
+    episode_id = _episode(temp_db)
+    studio = service.social_studio
+    studio.import_clips(
+        [{
+            "source_filename": "GD - IG Multi.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Multi account clip",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_ig_multi",
+        }],
+        actor="test",
+    )
+    clip_id = studio.library()["clips"][0]["id"]
+    studio.schedule_clip(
+        clip_id, platforms=["instagram"],
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+        actor="test", allow_local_media=True,
+    )
+    service.social_media.store(clip_id, BytesIO(b"fake-mp4-video"), expected_bytes=14)
+    post = studio.claim_due_posts(limit=5)[0]
+    calls = []
+
+    def fake_publish(self, *, video_url, caption):
+        calls.append((self.ig_id, video_url, caption))
+        return {
+            "provider": "instagram",
+            "provider_post_id": f"reel-{len(calls)}",
+            "provider_permalink": f"https://www.instagram.com/reel/{len(calls)}/",
+        }
+
+    monkeypatch.setattr(InstagramPublisher, "publish_reel", fake_publish)
+    assert service._publish_first_party_post(post, attempts=1) is True
+    assert sorted(call[0] for call in calls) == ["17841400001", "17841400002"]
+    assert all(call[1].startswith("https://go.mirrortalkpodcast.com/") for call in calls)
+    assert all("link in bio" in call[2].lower() for call in calls)
+    with temp_db._connect() as conn:
+        row = conn.execute(
+            "SELECT status, provider, provider_post_id FROM social_clip_posts WHERE id=?",
+            (int(post["id"]),),
+        ).fetchone()
+    assert tuple(row) == ("posted", "instagram", "reel-1")
+    deliveries = studio.list_post_deliveries(int(post["id"]))
+    assert {item["account_label"] for item in deliveries} == {"@mirrortalk.podcast", "@thereelconvos"}
+    assert all(item["status"] == "posted" for item in deliveries)
+    assert not service.social_media.exists(clip_id)
+
+
+def test_instagram_clip_partial_failure_retries_only_the_failed_account(temp_db, monkeypatch):
+    from io import BytesIO
+
+    from guest_database_manager.social_providers import InstagramPublisher, PublisherError
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "multi-ig-retry-key")
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.com")
+    service = GuestWebService(temp_db.db_path)
+    for label, ig_id, token in (
+        ("@mirrortalk.podcast", "17841400001", "token-one"),
+        ("@thereelconvos", "17841400002", "token-two"),
+    ):
+        service.social_accounts.save(
+            platform="instagram", account_label=label, username=ig_id,
+            credentials={"ig_user_id": ig_id, "page_id": "page", "page_token": token},
+        )
+    episode_id = _episode(temp_db)
+    studio = service.social_studio
+    studio.import_clips(
+        [{
+            "source_filename": "GD - IG Retry.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Retry clip",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_ig_retry",
+        }],
+        actor="test",
+    )
+    clip_id = studio.library()["clips"][0]["id"]
+    studio.schedule_clip(
+        clip_id, platforms=["instagram"],
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+        actor="test", allow_local_media=True,
+    )
+    service.social_media.store(clip_id, BytesIO(b"fake-mp4-video"), expected_bytes=14)
+    post = studio.claim_due_posts(limit=5)[0]
+    calls = []
+    fail_second = {"enabled": True}
+
+    def fake_publish(self, *, video_url, caption):
+        calls.append(self.ig_id)
+        if self.ig_id == "17841400002" and fail_second["enabled"]:
+            raise PublisherError("Instagram rejected the upload (HTTP 500).")
+        return {
+            "provider": "instagram",
+            "provider_post_id": f"reel-{len(calls)}",
+            "provider_permalink": f"https://www.instagram.com/reel/{len(calls)}/",
+        }
+
+    monkeypatch.setattr(InstagramPublisher, "publish_reel", fake_publish)
+    assert service._publish_first_party_post(post, attempts=1) is True
+    assert calls == ["17841400001", "17841400002"]
+    with temp_db._connect() as conn:
+        row = conn.execute(
+            "SELECT status, provider_post_id FROM social_clip_posts WHERE id=?",
+            (int(post["id"]),),
+        ).fetchone()
+    assert tuple(row) == ("posted", "reel-1")
+    deliveries = studio.list_post_deliveries(int(post["id"]))
+    by_label = {item["account_label"]: item for item in deliveries}
+    assert by_label["@mirrortalk.podcast"]["status"] == "posted"
+    assert by_label["@thereelconvos"]["status"] == "failed"
+    assert by_label["@thereelconvos"]["attempts"] == 1
+    assert service.social_media.exists(clip_id)
+
+    with temp_db._connect() as conn:
+        conn.execute(
+            """UPDATE social_clip_post_deliveries
+               SET next_attempt_at='2000-01-01T00:00:00+00:00'
+               WHERE status='failed'"""
+        )
+        conn.commit()
+    fail_second["enabled"] = False
+    calls.clear()
+    service._retry_failed_clip_deliveries()
+    assert calls == ["17841400002"]
+    deliveries = studio.list_post_deliveries(int(post["id"]))
+    assert all(item["status"] == "posted" for item in deliveries)
+    assert not service.social_media.exists(clip_id)

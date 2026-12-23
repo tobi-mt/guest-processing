@@ -2835,6 +2835,39 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_076_clip_multi_account_deliveries(conn: sqlite3.Connection) -> None:
+        """Track clip deliveries per connected account so multi-account fan-out retries safely."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_clip_post_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                clip_post_id INTEGER NOT NULL,
+                account_id INTEGER,
+                platform TEXT NOT NULL DEFAULT '',
+                account_label TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                provider_post_id TEXT NOT NULL DEFAULT '',
+                provider_permalink TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'posted'
+                    CHECK(status IN ('posted', 'failed', 'skipped')),
+                error TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TIMESTAMP,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(clip_post_id, account_id),
+                FOREIGN KEY (clip_post_id) REFERENCES social_clip_posts(id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_clip_deliveries_post "
+            "ON social_clip_post_deliveries(clip_post_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_social_clip_deliveries_status "
+            "ON social_clip_post_deliveries(status, next_attempt_at)"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2915,6 +2948,7 @@ class SchemaManager:
             (73, "newsletter_automation_lock", SchemaManager._migration_073_newsletter_automation_lock),
             (74, "newsletter_scheduled_sends", SchemaManager._migration_074_newsletter_scheduled_sends),
             (75, "newsletter_analytics_learning", SchemaManager._migration_075_newsletter_analytics_learning),
+            (76, "clip_multi_account_deliveries", SchemaManager._migration_076_clip_multi_account_deliveries),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

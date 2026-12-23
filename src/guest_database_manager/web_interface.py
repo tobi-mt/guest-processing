@@ -2374,6 +2374,11 @@ class GuestWebService:
                                 attempts=attempts,
                             )
                     try:
+                        self._retry_failed_clip_deliveries()
+                    except Exception as exc:
+                        cycle_error = cycle_error or str(exc)
+                        logger.exception("Social Studio delivery retry failed")
+                    try:
                         self._refresh_social_metrics()
                     except Exception as exc:
                         cycle_error = cycle_error or str(exc)
@@ -2647,6 +2652,8 @@ class GuestWebService:
             if platform in {"facebook", "instagram"}:
                 return self._hand_off_to_make(post, attempts=attempts)
             return False
+        if platform == "instagram":
+            return self._publish_instagram_clip_post(post, attempts=attempts)
         accounts = [
             account for account in self.social_accounts.list()
             if account["platform"] == platform and account["status"] == "connected"
@@ -2727,6 +2734,197 @@ class GuestWebService:
         if not self.social_studio.clip_has_pending_posts(clip_id):
             self.social_media.delete(clip_id)
         return True
+
+    def _cleanup_clip_media_after_deliveries(self, post_id: int, clip_id: int) -> None:
+        deliveries = self.social_studio.list_post_deliveries(post_id)
+        pending_retry = any(
+            item.get("status") == "failed" and int(item.get("attempts") or 0) < 3
+            for item in deliveries
+        )
+        if pending_retry:
+            return
+        self.social_media.delete_post(post_id)
+        if not self.social_studio.clip_has_pending_posts(clip_id):
+            self.social_media.delete(clip_id)
+
+    def _publish_instagram_clip_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
+        """Publish one clip Reel to every connected Instagram account."""
+        targets = self._connected_first_party_accounts("instagram")
+        if not targets:
+            return self._hand_off_to_make(post, attempts=attempts)
+        clip_id = int(post["clip_id"])
+        post_id = int(post["id"])
+        has_post_media = self.social_media.post_exists(post_id)
+        if has_post_media:
+            signed = self.social_media.signed_post_path(post_id)
+        elif self.social_media.exists(clip_id):
+            signed = self.social_media.signed_path(clip_id)
+        else:
+            self.social_studio.mark_failed(
+                post_id,
+                error="Waiting for the local agent to stage this clip.",
+                terminal=False,
+                attempts=0,
+            )
+            return True
+        video_url = f"{self._service_public_url()}{signed}"
+        caption = clean_post_text(str(post.get("text") or ""))
+        existing = {
+            int(item["account_id"]): item
+            for item in self.social_studio.list_post_deliveries(post_id)
+            if item.get("account_id") is not None
+        }
+        successes: list[Dict[str, Any]] = []
+        failures: list[Dict[str, Any]] = []
+        new_deliveries: list[Dict[str, Any]] = []
+        for target in targets:
+            account_id = int(target["id"])
+            previous = existing.get(account_id) or {}
+            if previous.get("status") == "posted":
+                successes.append({
+                    "account_id": account_id,
+                    "account_label": str(target.get("account_label") or previous.get("account_label") or ""),
+                    "provider_post_id": str(previous.get("provider_post_id") or ""),
+                    "provider_permalink": str(previous.get("provider_permalink") or ""),
+                })
+                continue
+            delivery_attempts = int(previous.get("attempts") or 0) + 1
+            try:
+                result = InstagramPublisher(target["credentials"]).publish_reel(
+                    video_url=video_url, caption=caption
+                )
+            except PublisherError as exc:
+                delivery = {
+                    "account_id": account_id,
+                    "platform": "instagram",
+                    "account_label": str(target.get("account_label") or ""),
+                    "provider": "instagram",
+                    "provider_post_id": "",
+                    "provider_permalink": "",
+                    "status": "failed",
+                    "error": str(exc)[:500],
+                    "attempts": delivery_attempts,
+                    "next_attempt_at": (
+                        (
+                            datetime.now(timezone.utc) + timedelta(minutes=15 * delivery_attempts)
+                        ).replace(microsecond=0).isoformat()
+                        if delivery_attempts < 3 else None
+                    ),
+                }
+                failures.append(delivery)
+                new_deliveries.append(delivery)
+                continue
+            delivery = {
+                "account_id": account_id,
+                "platform": "instagram",
+                "account_label": str(target.get("account_label") or ""),
+                "provider": "instagram",
+                "provider_post_id": str(result.get("provider_post_id") or ""),
+                "provider_permalink": str(result.get("provider_permalink") or ""),
+                "status": "posted",
+                "error": "",
+                "attempts": delivery_attempts,
+                "next_attempt_at": None,
+            }
+            successes.append(delivery)
+            new_deliveries.append(delivery)
+        if new_deliveries:
+            self.social_studio.record_post_deliveries(post_id, new_deliveries)
+        if not successes:
+            error_text = "; ".join(
+                f"{item['account_label'] or 'Instagram'}: {item['error']}" for item in failures
+            ) or "Instagram could not publish the reel."
+            self.social_studio.mark_failed(
+                int(post["id"]), error=error_text[:500], terminal=attempts >= 3, attempts=attempts
+            )
+            return True
+        primary = successes[0]
+        self.social_studio.mark_posted(
+            int(post["id"]),
+            provider_post_id=str(primary.get("provider_post_id") or ""),
+            provider_permalink=str(primary.get("provider_permalink") or ""),
+            provider="instagram",
+        )
+        if failures and any(int(item.get("attempts") or 0) < 3 for item in failures):
+            logger.warning(
+                "Instagram clip %s delivered to %s of %s accounts; retrying failed accounts: %s",
+                post_id, len(successes), len(targets),
+                ", ".join(str(item.get("account_label") or "") for item in failures),
+            )
+        self._cleanup_clip_media_after_deliveries(post_id, clip_id)
+        return True
+
+    def _retry_failed_clip_deliveries(self) -> None:
+        """Retry failed per-account clip deliveries without duplicating successful accounts."""
+        for delivery in self.social_studio.due_failed_deliveries(limit=10):
+            delivery_id = int(delivery["id"])
+            post_id = int(delivery["clip_post_id"])
+            clip_id = int(delivery["clip_id"])
+            platform = str(delivery.get("platform") or "").lower()
+            account_id = delivery.get("account_id")
+            attempts = int(delivery.get("attempts") or 0) + 1
+            if platform != "instagram" or account_id is None:
+                self.social_studio.finish_delivery(
+                    delivery_id, status="failed",
+                    error=str(delivery.get("error") or "Unsupported delivery retry.")[:500],
+                    attempts=int(delivery.get("attempts") or 0), next_attempt_at=None,
+                )
+                continue
+            target = next(
+                (
+                    item for item in self._connected_first_party_accounts("instagram")
+                    if int(item["id"]) == int(account_id)
+                ),
+                None,
+            )
+            if not target:
+                retry_at = (
+                    datetime.now(timezone.utc) + timedelta(minutes=60)
+                ).replace(microsecond=0).isoformat()
+                self.social_studio.finish_delivery(
+                    delivery_id, status="failed",
+                    error="Waiting for the Instagram account to reconnect.",
+                    attempts=int(delivery.get("attempts") or 0), next_attempt_at=retry_at,
+                )
+                continue
+            has_post_media = self.social_media.post_exists(post_id)
+            if has_post_media:
+                signed = self.social_media.signed_post_path(post_id)
+            elif self.social_media.exists(clip_id):
+                signed = self.social_media.signed_path(clip_id)
+            else:
+                self.social_studio.finish_delivery(
+                    delivery_id, status="failed",
+                    error="The staged clip is no longer available; requeue the post to retry.",
+                    attempts=int(delivery.get("attempts") or 0), next_attempt_at=None,
+                )
+                continue
+            try:
+                result = InstagramPublisher(target["credentials"]).publish_reel(
+                    video_url=f"{self._service_public_url()}{signed}",
+                    caption=clean_post_text(str(delivery.get("post_text") or "")),
+                )
+            except PublisherError as exc:
+                next_at = (
+                    (datetime.now(timezone.utc) + timedelta(minutes=15 * attempts)).replace(microsecond=0).isoformat()
+                    if attempts < 3 else None
+                )
+                self.social_studio.finish_delivery(
+                    delivery_id, status="failed", error=str(exc)[:500],
+                    attempts=attempts, next_attempt_at=next_at,
+                )
+                self._cleanup_clip_media_after_deliveries(post_id, clip_id)
+                continue
+            self.social_studio.finish_delivery(
+                delivery_id,
+                status="posted",
+                error="",
+                attempts=attempts,
+                next_attempt_at=None,
+                provider_post_id=str(result.get("provider_post_id") or ""),
+                provider_permalink=str(result.get("provider_permalink") or ""),
+            )
+            self._cleanup_clip_media_after_deliveries(post_id, clip_id)
 
     def _publish_buffer_clip_post(
         self, post: Dict[str, Any], buffer_client: BufferPublisher, *, attempts: int
