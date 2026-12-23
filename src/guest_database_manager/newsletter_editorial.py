@@ -442,25 +442,28 @@ def _html_card(card: Dict[str, Any], *, quote: bool = False) -> str:
     eyebrow = f"{category.upper()} · WITH {guest.upper()}"
     if quote:
         body = (
-            f'<div style="margin:0 0 14px;padding:2px 0 2px 16px;border-left:3px solid #f0c67c;">'
-            f'<p style="margin:0;font-family:Georgia,\'Times New Roman\',serif;font-size:17px;line-height:1.65;'
-            f'color:#3e2d28;font-style:italic;">“{excerpt}”</p></div>'
+            f'<div style="margin:0 0 14px;padding:2px 0 2px 14px;border-left:3px solid #f0c67c;">'
+            f'<p class="nl-card-body" style="margin:0;font-family:Georgia,\'Times New Roman\',serif;font-size:17px;line-height:1.65;'
+            f'color:#3e2d28;font-style:italic;overflow-wrap:break-word;word-wrap:break-word;">“{excerpt}”</p></div>'
         )
     else:
-        body = f'<p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#58463e;">{excerpt}</p>'
+        body = (
+            f'<p class="nl-card-body" style="margin:0 0 14px;font-size:15px;line-height:1.65;'
+            f'color:#58463e;overflow-wrap:break-word;word-wrap:break-word;">{excerpt}</p>'
+        )
     return f"""
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 18px;background:#fffdf9;border:1px solid #eee3d8;border-radius:18px;">
+    <table role="presentation" class="nl-card" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;table-layout:fixed;margin:0 0 18px;background:#fffdf9;border:1px solid #eee3d8;border-radius:18px;border-collapse:separate;">
       <tr>
-        <td class="nl-card-cell" width="152" valign="top" style="padding:18px 0 18px 18px;">
-          <img src="{image_url}" width="134" height="134" alt="{alt}" style="display:block;width:134px;height:134px;object-fit:cover;border-radius:14px;border:0;background:#211a22;">
+        <td class="nl-card-cell nl-card-image" width="34%" valign="top" style="width:34%;padding:16px 0 16px 16px;">
+          <img src="{image_url}" width="134" height="134" alt="{alt}" style="display:block;width:100%;max-width:134px;height:auto;border-radius:14px;border:0;background:#211a22;">
         </td>
-        <td class="nl-card-cell" valign="top" style="padding:18px 20px 18px 16px;">
-          <p style="margin:0 0 6px;font-size:10px;line-height:1.4;letter-spacing:1.5px;text-transform:uppercase;color:#a85a34;font-weight:700;">{eyebrow}</p>
-          <h3 style="margin:0 0 8px;font-family:Georgia,'Times New Roman',serif;font-size:21px;line-height:1.3;color:#241b18;font-weight:700;">
+        <td class="nl-card-cell nl-card-content" valign="top" style="padding:16px 16px 16px 14px;overflow-wrap:break-word;word-wrap:break-word;">
+          <p class="nl-card-eyebrow" style="margin:0 0 6px;font-size:10px;line-height:1.4;letter-spacing:1.5px;text-transform:uppercase;color:#a85a34;font-weight:700;overflow-wrap:break-word;word-wrap:break-word;">{eyebrow}</p>
+          <h3 class="nl-card-title" style="margin:0 0 8px;font-family:Georgia,'Times New Roman',serif;font-size:21px;line-height:1.3;color:#241b18;font-weight:700;overflow-wrap:break-word;word-wrap:break-word;">
             <a href="{listen_url}" style="color:#241b18;text-decoration:none;">{title}</a>
           </h3>
           {body}
-          <a href="{listen_url}" style="display:inline-block;background:#1f1821;color:#fff8ef;text-decoration:none;font-size:12px;line-height:1;font-weight:700;letter-spacing:0.6px;padding:12px 17px;border-radius:999px;">LISTEN NOW&nbsp;&nbsp;→</a>
+          <a class="nl-cta" href="{listen_url}" style="display:inline-block;background:#1f1821;color:#fff8ef;text-decoration:none;font-size:12px;line-height:1;font-weight:700;letter-spacing:0.6px;padding:12px 17px;border-radius:999px;">LISTEN NOW&nbsp;&nbsp;→</a>
         </td>
       </tr>
     </table>"""
@@ -472,9 +475,9 @@ def _section_html(overline: str, heading: str, cards: list[Dict[str, Any]], *, q
     cards_html = "".join(_html_card(card, quote=quote) for card in cards)
     return f"""
     <tr>
-      <td style="padding:8px 32px 0;">
-        <p style="margin:0 0 5px;font-size:11px;line-height:1.4;letter-spacing:2px;text-transform:uppercase;color:#b65324;font-weight:700;">{html.escape(overline)}</p>
-        <h2 style="margin:0 0 18px;font-family:Georgia,'Times New Roman',serif;font-size:28px;line-height:1.2;color:#241b18;">{html.escape(heading)}</h2>
+      <td class="nl-section" style="padding:8px 28px 0;">
+        <p class="nl-overline" style="margin:0 0 5px;font-size:11px;line-height:1.4;letter-spacing:2px;text-transform:uppercase;color:#b65324;font-weight:700;overflow-wrap:break-word;word-wrap:break-word;">{html.escape(overline)}</p>
+        <h2 class="nl-heading" style="margin:0 0 18px;font-family:Georgia,'Times New Roman',serif;font-size:26px;line-height:1.2;color:#241b18;overflow-wrap:break-word;word-wrap:break-word;">{html.escape(heading)}</h2>
         {cards_html}
       </td>
     </tr>"""
@@ -504,72 +507,87 @@ def render_issue_html(plan: Dict[str, Any], *, base_url: str) -> str:
         loved_overline, "The lines we keep thinking about", plan["loved"], quote=True
     )
     document = f"""<!doctype html>
-<html lang="en">
+<html lang="en" xmlns="http://www.w3.org/1999/xhtml">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light only">
   <title>{html.escape(plan["subject"])}</title>
   <style>
-    @media only screen and (max-width: 640px) {{
-      .nl-shell {{ width:100% !important; }}
-      .nl-pad {{ padding-left:20px !important; padding-right:20px !important; }}
-      .nl-card-cell {{ display:block !important; width:100% !important; padding:18px 18px 0 !important; }}
-      .nl-card-cell img {{ width:100% !important; height:auto !important; max-height:260px !important; }}
-      .nl-card-cell:last-child {{ padding:14px 18px 20px !important; }}
-      .nl-title {{ font-size:31px !important; }}
+    @media screen and (max-width: 600px) {{
+      .nl-page {{ padding:12px 8px 24px !important; }}
+      .nl-shell {{ width:100% !important; max-width:100% !important; border-radius:16px !important; }}
+      .nl-hero {{ border-radius:16px 16px 0 0 !important; }}
+      .nl-pad {{ padding-left:18px !important; padding-right:18px !important; }}
+      .nl-section {{ padding-left:14px !important; padding-right:14px !important; }}
+      .nl-title {{ font-size:29px !important; line-height:1.18 !important; }}
+      .nl-heading {{ font-size:22px !important; line-height:1.25 !important; }}
+      .nl-greeting, .nl-intro {{ font-size:15px !important; line-height:1.65 !important; }}
+      .nl-card {{ border-radius:14px !important; }}
+      .nl-card-image {{ width:34% !important; padding:12px 0 12px 12px !important; }}
+      .nl-card-image img {{ width:100% !important; max-width:134px !important; height:auto !important; }}
+      .nl-card-content {{ padding:12px 12px 12px 10px !important; }}
+      .nl-card-eyebrow {{ font-size:9px !important; letter-spacing:1px !important; }}
+      .nl-card-title {{ font-size:17px !important; line-height:1.3 !important; }}
+      .nl-card-body {{ font-size:14px !important; line-height:1.6 !important; }}
+      .nl-cta {{ display:block !important; text-align:center !important; padding:11px 12px !important; }}
+      .nl-callout {{ padding:16px !important; }}
+      .nl-footer {{ padding:20px 18px !important; border-radius:0 0 16px 16px !important; }}
+      .nl-overline {{ letter-spacing:1.4px !important; }}
     }}
-    @media (prefers-reduced-motion: no-preference) {{
-      .nl-shimmer {{ animation: nlGlow 6s ease-in-out infinite alternate; }}
-    }}
-    @keyframes nlGlow {{ from {{ opacity:.86; }} to {{ opacity:1; }} }}
   </style>
 </head>
-<body style="margin:0;padding:0;background:#f3ece4;color:#241b18;">
+<body style="margin:0;padding:0;width:100%;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;background:#f3ece4;color:#241b18;">
   <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">{preview_text}</div>
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#f3ece4;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;background:#f3ece4;border-collapse:collapse;">
     <tr>
-      <td align="center" style="padding:26px 12px 40px;">
-        <table role="presentation" class="nl-shell" width="640" cellspacing="0" cellpadding="0" border="0" style="width:640px;max-width:640px;background:#fffaf3;border:1px solid #e5d9cd;border-radius:24px;overflow:hidden;box-shadow:0 18px 46px rgba(42,27,22,0.10);">
+      <td class="nl-page" align="center" style="padding:26px 12px 40px;">
+        <!--[if mso]>
+        <table role="presentation" width="640" align="center" cellspacing="0" cellpadding="0" border="0"><tr><td>
+        <![endif]-->
+        <table role="presentation" class="nl-shell" width="100%" align="center" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:640px;margin:0 auto;background:#fffaf3;border:1px solid #e5d9cd;border-radius:24px;box-shadow:0 18px 46px rgba(42,27,22,0.10);border-collapse:separate;">
           <tr>
-            <td style="padding:0;background:#151219;">
-              <img class="nl-shimmer" src="{html.escape(hero_url, quote=True)}" width="640" alt="Mirror Talk animated golden light artwork" style="display:block;width:100%;max-width:640px;height:auto;border:0;">
+            <td style="padding:0;background:#151219;border-radius:24px 24px 0 0;">
+              <img class="nl-hero" src="{html.escape(hero_url, quote=True)}" width="640" alt="Mirror Talk animated golden light artwork" style="display:block;width:100%;max-width:640px;height:auto;border:0;border-radius:24px 24px 0 0;">
             </td>
           </tr>
           <tr>
-            <td class="nl-pad" style="padding:26px 32px 6px;">
+            <td class="nl-pad" style="padding:24px 28px 6px;overflow-wrap:break-word;word-wrap:break-word;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
                 <tr>
-                  <td width="44" valign="middle"><img src="{html.escape(logo_url, quote=True)}" width="38" height="38" alt="Mirror Talk" style="display:block;width:38px;height:38px;border-radius:10px;border:0;"></td>
+                  <td width="44" valign="middle" style="width:44px;"><img src="{html.escape(logo_url, quote=True)}" width="38" height="38" alt="Mirror Talk" style="display:block;width:38px;height:38px;border-radius:10px;border:0;"></td>
                   <td style="font-family:'Lato',Arial,sans-serif;font-size:12px;letter-spacing:2.4px;text-transform:uppercase;color:#372822;font-weight:700;">MIRROR TALK</td>
                 </tr>
               </table>
-              <p style="margin:22px 0 8px;font-size:11px;line-height:1.5;letter-spacing:2px;text-transform:uppercase;color:#b65324;font-weight:700;">{eyebrow}</p>
-              <h1 class="nl-title" style="margin:0 0 16px;font-family:Georgia,'Times New Roman',serif;font-size:40px;line-height:1.12;color:#241b18;letter-spacing:-0.4px;">{headline}</h1>
-              <p style="margin:0 0 12px;font-size:16px;line-height:1.72;color:#4b3a33;">{greeting}</p>
-              <p style="margin:0 0 24px;font-size:16px;line-height:1.72;color:#4b3a33;">{intro}</p>
+              <p class="nl-overline" style="margin:22px 0 8px;font-size:11px;line-height:1.5;letter-spacing:2px;text-transform:uppercase;color:#b65324;font-weight:700;overflow-wrap:break-word;word-wrap:break-word;">{eyebrow}</p>
+              <h1 class="nl-title" style="margin:0 0 16px;font-family:Georgia,'Times New Roman',serif;font-size:36px;line-height:1.14;color:#241b18;letter-spacing:-0.4px;overflow-wrap:break-word;word-wrap:break-word;">{headline}</h1>
+              <p class="nl-greeting" style="margin:0 0 12px;font-size:16px;line-height:1.72;color:#4b3a33;">{greeting}</p>
+              <p class="nl-intro" style="margin:0 0 24px;font-size:16px;line-height:1.72;color:#4b3a33;">{intro}</p>
             </td>
           </tr>
           {fresh_section}
           {recommended_section}
           {loved_section}
           <tr>
-            <td class="nl-pad" style="padding:10px 32px 30px;">
-              <div style="padding:22px 24px;border-radius:18px;background:#f7eee3;border:1px solid #ead9c7;">
+            <td class="nl-pad" style="padding:10px 28px 28px;">
+              <div class="nl-callout" style="padding:20px 22px;border-radius:18px;background:#f7eee3;border:1px solid #ead9c7;">
                 <p style="margin:0 0 8px;font-family:Georgia,'Times New Roman',serif;font-size:20px;line-height:1.35;color:#241b18;">A weekly pause, made with care.</p>
                 <p style="margin:0;font-size:14px;line-height:1.65;color:#5d4a42;">Every conversation on Mirror Talk is chosen for its honesty, depth, and practical humanity. If one line stays with you, pass it on.</p>
               </div>
             </td>
           </tr>
           <tr>
-            <td style="background:#211a22;padding:24px 32px;color:#cbbeb4;font-size:12px;line-height:1.65;">
+            <td class="nl-footer" style="background:#211a22;padding:24px 28px;color:#cbbeb4;font-size:12px;line-height:1.65;border-radius:0 0 24px 24px;overflow-wrap:break-word;word-wrap:break-word;">
               <p style="margin:0 0 8px;color:#fff8ef;font-family:Georgia,'Times New Roman',serif;font-size:17px;">Mirror Talk · Soulful Conversations</p>
               <p style="margin:0 0 10px;">You are receiving this because you subscribed to Mirror Talk updates, opted in for newsletter updates, or shared your email with Mirror Talk through our guest or listener forms. You can unsubscribe at any time.</p>
               <p style="margin:0;"><a href="{{{{unsubscribe_url}}}}" style="color:#ff9a6b;text-decoration:underline;">Unsubscribe</a> · <a href="https://mirrortalkpodcast.com/" style="color:#ff9a6b;text-decoration:underline;">Visit Mirror Talk</a></p>
             </td>
           </tr>
         </table>
-        <p style="margin:16px 0 0;font-size:11px;line-height:1.5;color:#8a776e;">Sent with care from Mirror Talk Podcast.</p>
+        <!--[if mso]>
+        </td></tr></table>
+        <![endif]-->
+        <p style="margin:16px 0 0;font-size:11px;line-height:1.5;color:#8a776e;text-align:center;">Sent with care from Mirror Talk Podcast.</p>
       </td>
     </tr>
   </table>

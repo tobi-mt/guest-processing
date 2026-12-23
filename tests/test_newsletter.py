@@ -671,6 +671,52 @@ def test_seasonal_themed_month_collection_prefers_matching_episodes(temp_db):
     assert late_weekly["subject"].startswith(("This week at Mirror Talk", "The Weekly Edit"))
 
 
+def test_newsletter_html_uses_fluid_mobile_safe_layout(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    for index, release in enumerate((
+        "2026-12-21T04:00:00Z", "2026-12-18T04:00:00Z", "2026-12-15T04:00:00Z",
+    )):
+        _seed_editorial_episode(
+            service, temp_db, n=index, title=f"Responsive Episode {index + 1}",
+            release_date=release, guest=f"Mobile Guest {index + 1}",
+            category=["Health", "Personal Development", "Finance"][index],
+        )
+    for index, category in enumerate(("Business", "Career", "Family")):
+        _seed_editorial_episode(
+            service, temp_db, n=10 + index, title=f"Evergreen Mobile Episode {index + 1}",
+            release_date=f"2024-0{index + 1}-10T09:00:00Z",
+            guest=f"Mobile Evergreen {index + 1}", category=category,
+        )
+
+    html = service.newsletter.preview_issue(
+        "weekly", now=datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    )["body_html"]
+
+    # The shell must stay fluid even in clients that ignore media queries.
+    assert 'class="nl-shell" width="100%"' in html
+    assert "width:100%;max-width:640px" in html
+    assert 'class="nl-shell" width="640"' not in html
+    assert "style=\"width:640px;max-width:640px" not in html
+    assert "<!--[if mso]>" in html
+    # Mobile enhancement uses Gmail-safe lowercase media features only.
+    assert "@media screen and (max-width: 600px)" in html
+    assert "prefers-reduced-motion" not in html
+    assert "letter-spacing:2.4px" in html
+    # Cards use fluid columns and scalable images instead of fixed 134px art.
+    assert 'class="nl-card-cell nl-card-image"' in html
+    assert 'width="34%"' in html
+    assert "table-layout:fixed" in html
+    assert "width:100%;max-width:134px;height:auto" in html
+    assert "width:134px;height:134px;object-fit:cover" not in html
+    assert "display:block !important; width:100% !important" not in html
+    # Long titles, eyebrows, and intros can wrap without clipping their boxes.
+    assert "overflow-wrap:break-word" in html
+    assert "word-wrap:break-word" in html
+
+
 def test_newsletter_dashboard_includes_seasonal_calendar(temp_db):
     from guest_database_manager.web_interface import GuestWebService
 
