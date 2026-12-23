@@ -399,3 +399,63 @@ def test_buffer_publisher_downloads_video_from_public_url(monkeypatch):
         "x", "Short X clip caption", video_urls=["https://go.mirrortalkpodcast.com/media/clip.mp4"]
     )
     assert result["provider_post_id"] == "buffer-x-2"
+
+
+def test_tiktok_amplification_posts_the_animated_short_video(temp_db, monkeypatch):
+    from guest_database_manager import web_interface
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "TikTok Guest",
+        "episode_title": "A Vertical Short Episode",
+        "category": "Healing",
+        "published_description": "A grounded conversation about rebuilding after a hard season.",
+        "release_status": "released",
+        "production_status": "released",
+    })
+    monkeypatch.setattr(
+        service.content_amplification,
+        "publish_slides",
+        lambda *args, **kwargs: [
+            {"index": index, "alt_text": f"Slide {index}", "png": b"png-bytes"}
+            for index in range(5)
+        ],
+    )
+    render_calls = []
+
+    def fake_render_short(slides, *, size=(1080, 1920), **kwargs):
+        render_calls.append((len(slides), tuple(size)))
+        return b"fake-tiktok-short-mp4"
+
+    monkeypatch.setattr(web_interface, "render_pack_short", fake_render_short)
+    buffer_calls = []
+
+    class FakeBuffer:
+        def channel_platforms(self):
+            return {"tiktok": {"id": "chan-tiktok", "name": "Mirror Talk TikTok"}}
+
+        def create_post(self, platform, body, **kwargs):
+            buffer_calls.append((platform, body, kwargs))
+            return {
+                "provider": "buffer",
+                "provider_post_id": "buffer-tiktok-video-1",
+                "provider_permalink": "",
+                "provider_status": "SCHEDULED",
+                "due_at": "2026-12-23T16:00:00.000Z",
+            }
+
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: FakeBuffer())
+    result = service.publish_amplification_draft(
+        int(episode["id"]), "tiktok",
+        "A grounded conversation about rebuilding after a hard season. Full conversation — link in bio.",
+        actor="tester",
+    )
+    assert result["provider"] == "buffer"
+    assert render_calls == [(5, (1080, 1920))]
+    assert len(buffer_calls) == 1
+    platform, body, kwargs = buffer_calls[0]
+    assert platform == "tiktok"
+    assert kwargs["videos"] == [b"fake-tiktok-short-mp4"]
+    assert "images" not in kwargs
+    assert "link in bio" in body.lower()

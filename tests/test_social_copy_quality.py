@@ -185,3 +185,69 @@ def test_sparse_episode_is_enriched_once_and_produces_editorial_captions(temp_db
     assert all("Richard" not in point for point in art["key_points"][:2])
     assert art["quote"].startswith("Approach life with an open heart")
     assert art["reflection_question"] == SAMPLE_CONTEXT["question"]
+
+
+def test_editorial_sentences_continue_past_intro_block_and_linkedin_never_repeats_hook(temp_db):
+    from guest_database_manager.content_amplification import ContentAmplification, _editorial_sentences
+
+    hook = (
+        "What if becoming whole requires you to release some of the identities, "
+        "beliefs and versions of yourself that once made you feel safe?"
+    )
+    description = (
+        f"<p>{hook}</p><p><br></p>"
+        "<p>In this episode of <em>Mirror Talk: Soulful Conversations</em>, Tobi sits down "
+        "with <strong>Cristine Hull</strong>, a writer and teacher whose life has been shaped "
+        "by recovery, faith and personal reinvention.</p><p><br></p>"
+        "<p>Cristine has lived through several profound transitions. At twenty, she experienced "
+        "a dramatic shift from addiction toward Christian faith.</p>"
+    )
+    sentences = _editorial_sentences(description)
+    assert sentences[0] == hook
+    assert any("Cristine has lived through several profound transitions" in item for item in sentences)
+    assert all("In this episode of" not in item for item in sentences)
+
+    service = ContentAmplification(temp_db.db_path)
+    links = {
+        platform: f"https://go.mirrortalkpodcast.com/r/amplify?episode=1&platform={platform}"
+        for platform in (
+            "linkedin", "instagram", "facebook", "threads", "bluesky", "x", "youtube",
+            "pinterest", "tumblr", "mastodon", "reddit", "medium", "substack",
+            "flipboard", "telegram", "discord", "wordpress", "tiktok", "guest",
+        )
+    }
+    episode = {"id": 1, "published_description": description, "guest_name": "Cristine Hull"}
+    drafts = service._drafts(
+        episode,
+        {"summary": f"{hook} In this episode of Mirror Talk: Soulful Conversations, Tobi sits down with Cristine…",
+         "social_caption": "", "quote_pull": ""},
+        title="Spiritual Awakening, Surrender & Ego Management",
+        guest_name="Cristine Hull",
+        category="Spiritual Growth",
+        activity=None,
+        median_activity=0,
+        links=links,
+    )
+    linkedin = drafts["linkedin"]
+    assert linkedin.count("What if becoming whole") == 1
+    assert "In this episode of Mirror Talk" not in linkedin
+    assert "Cristine has lived through several profound transitions" in linkedin
+    assert linkedin.count("Cristine Hull") <= 1
+    for platform, text in drafts.items():
+        assert text, platform
+        if platform != "guest_co_promotion":
+            assert text.casefold().count("what if becoming whole") <= 1, platform
+
+    fallback = service._drafts(
+        {"id": 2, "published_description": f"<p>{hook}</p>", "guest_name": "Cristine Hull"},
+        {"summary": f"{hook} In this episode of Mirror Talk: Soulful Conversations, Tobi sits down with Cristine…",
+         "social_caption": "", "quote_pull": ""},
+        title="Spiritual Awakening, Surrender & Ego Management",
+        guest_name="Cristine Hull",
+        category="Spiritual Growth",
+        activity=None,
+        median_activity=0,
+        links={key: value.replace("episode=1", "episode=2") for key, value in links.items()},
+    )
+    assert fallback["linkedin"].count("What if becoming whole") == 1
+    assert "In this episode of Mirror Talk" not in fallback["linkedin"]

@@ -286,8 +286,12 @@ def _editorial_sentences(raw_description: Any) -> list[str]:
     blocks = [block.strip() for block in re.split(r"\n\s*\n+", cleaned) if block.strip()]
     sentences: list[str] = []
     for block in blocks:
-        if _BOILERPLATE_BLOCK_RE.match(block):
-            break
+        if (
+            _BOILERPLATE_BLOCK_RE.match(block)
+            or block.rstrip().endswith(":")
+            or block.startswith(("•", "- ", "* "))
+        ):
+            continue
         for sentence in _split_sentences(block.replace("\n", " ")):
             if sentence not in sentences:
                 sentences.append(sentence)
@@ -2605,6 +2609,7 @@ class ContentAmplification:
                 break
         body = _polish_sentence(" ".join(chosen_sentences)) if chosen_sentences else ""
         if not body:
+            hook_key = plain_line(hook).strip("“”\"' ").casefold()
             for candidate in (summary_raw, social_raw):
                 value = plain_line(candidate)
                 value = re.sub(r"^new on mirror talk:\s*", "", value, flags=re.IGNORECASE)
@@ -2615,6 +2620,8 @@ class ContentAmplification:
                         value,
                         flags=re.IGNORECASE,
                     )
+                if hook_key and value[: len(hook_key) + 2].casefold().startswith(hook_key):
+                    value = value[len(hook_key):].lstrip(" .;:-—!?")
                 if guest_raw_input:
                     escaped = re.escape(guest_raw_input)
                     value = re.sub(
@@ -2636,14 +2643,29 @@ class ContentAmplification:
                         value,
                         flags=re.IGNORECASE,
                     )
-                value = tidy_sentence(value)
-                value = re.sub(r"^with\s+\S+(?:\s+\S+){0,3}[.:]?\s*", "", value, flags=re.IGNORECASE)
-                if len(value.split()) >= 4 and value.casefold() != hook.casefold():
-                    body = _truncate_words(value, 220)
+                parts: list[str] = []
+                for sentence in _raw_sentences(value):
+                    cleaned_sentence = tidy_sentence(sentence)
+                    lowered = cleaned_sentence.casefold()
+                    if (
+                        not cleaned_sentence
+                        or lowered == hook.casefold()
+                        or (hook_key and lowered.startswith(hook_key[:40]))
+                        or _BOILERPLATE_SENTENCE_RE.search(cleaned_sentence)
+                        or len(cleaned_sentence.split()) < 4
+                    ):
+                        continue
+                    parts.append(cleaned_sentence)
+                    if len(" ".join(parts)) >= 120:
+                        break
+                if parts:
+                    body = _truncate_words(" ".join(parts), 220)
                     break
         if not body or body.casefold() == hook.casefold():
             body = _category_fallback_body(category)
         body = tidy_sentence(body) or _category_fallback_body(category)
+        if hook.casefold() in body.casefold():
+            body = _category_fallback_body(category)
         if guest and contains_any_name(hook, guest) and contains_any_name(body, guest):
             without_name = re.sub(rf"\b{re.escape(guest)}\b", "", body, flags=re.IGNORECASE)
             without_name = re.sub(r"\s+", " ", without_name).strip(" ,;:-–—")

@@ -25,6 +25,9 @@ def test_media_pack_catalog_covers_connected_and_missing_platforms():
             assert profile["format"] in {"single_image", "editorial_hero"}
     assert media_pack("instagram")["size"] == (1080, 1350)
     assert media_pack("tiktok")["size"] == (1080, 1920)
+    assert media_pack("tiktok")["format"] == "short_video"
+    assert media_pack("tiktok")["video_size"] == (1080, 1920)
+    assert media_pack("tiktok")["slide_count"] == 5
     assert media_pack("linkedin")["slide_count"] == 1
     assert media_pack("pinterest")["slide_count"] == 1
     assert media_pack("x")["format"] == "single_image"

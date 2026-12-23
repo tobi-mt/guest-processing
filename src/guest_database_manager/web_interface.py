@@ -1357,6 +1357,12 @@ class GuestWebService:
         """Return decrypted first-party Bluesky credentials when connected."""
         return self._first_party_account_credentials("bluesky")
 
+    @staticmethod
+    def _render_platform_short_video(platform: str, slides: list[Dict[str, Any]]) -> bytes:
+        """Render the same animated vertical short format used for YouTube Shorts."""
+        video_size = tuple(media_pack(platform).get("video_size") or (1080, 1920))
+        return render_pack_short(slides, size=video_size)
+
     def _direct_social_publish(
         self,
         episode_id: int,
@@ -1416,8 +1422,7 @@ class GuestWebService:
         )
         youtube_video = b""
         if platform == "youtube":
-            youtube_video_size = tuple(media_pack("youtube").get("video_size") or (1080, 1920))
-            youtube_video = render_pack_short(slides, size=youtube_video_size)
+            youtube_video = self._render_platform_short_video("youtube", slides)
         youtube_app = self.provider_apps.get("youtube") if platform == "youtube" else None
         youtube_title = ""
         if platform == "youtube":
@@ -1683,11 +1688,15 @@ class GuestWebService:
                     )
                 slides = self.content_amplification.publish_slides(episode_id, normalized)
                 body = validate_publish_payload(normalized, body, slides)
-                result = buffer_client.create_post(
-                    normalized,
-                    body,
-                    images=[slide["png"] for slide in slides],
-                )
+                if normalized == "tiktok":
+                    video = self._render_platform_short_video(normalized, slides)
+                    result = buffer_client.create_post(normalized, body, videos=[video])
+                else:
+                    result = buffer_client.create_post(
+                        normalized,
+                        body,
+                        images=[slide["png"] for slide in slides],
+                    )
             except (PublisherError, ValueError) as exc:
                 raise WebInterfaceError(str(exc)) from exc
             try:
@@ -1967,12 +1976,21 @@ class GuestWebService:
                                         int(post["episode_id"]), platform, experiment=experiment
                                     )
                                     caption = validate_publish_payload(platform, caption, slides)
-                                    result = buffer_client.create_post(
-                                        platform,
-                                        caption,
-                                        images=[slide["png"] for slide in slides],
-                                        scheduled_for=str(post.get("scheduled_for") or ""),
-                                    )
+                                    if platform == "tiktok":
+                                        video = self._render_platform_short_video(platform, slides)
+                                        result = buffer_client.create_post(
+                                            platform,
+                                            caption,
+                                            videos=[video],
+                                            scheduled_for=str(post.get("scheduled_for") or ""),
+                                        )
+                                    else:
+                                        result = buffer_client.create_post(
+                                            platform,
+                                            caption,
+                                            images=[slide["png"] for slide in slides],
+                                            scheduled_for=str(post.get("scheduled_for") or ""),
+                                        )
                                     provider = "buffer"
                                     provider_status = str(result.get("provider_status") or "SCHEDULED")
                                     provider_post_id = str(result.get("provider_post_id") or "")

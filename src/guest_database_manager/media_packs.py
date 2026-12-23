@@ -91,11 +91,11 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         visual_note="16:9 four-image pack with a compact inline link and short caption.",
     ),
     "tiktok": _pack(
-        "TikTok", format="carousel", size=(1080, 1920), slide_count=5,
-        caption_limit=2200, hashtag_count=3, link_strategy="bio",
-        cta_label="Follow & listen",
-        cta_alt="Follow Mirror Talk and listen to the full conversation from the link in bio.",
-        visual_note="9:16 vertical photo carousel with safe lower-third breathing room.",
+        "TikTok", format="short_video", size=(1080, 1920), slide_count=5,
+        video_size=(1080, 1920), caption_limit=2200, hashtag_count=3,
+        link_strategy="bio", cta_label="Watch & follow",
+        cta_alt="Watch the full conversation and follow Mirror Talk for more.",
+        visual_note="Five illustrated beats rendered as an animated 9:16 short with ambient audio, matching YouTube Shorts.",
     ),
     "youtube": _pack(
         "YouTube Shorts", format="short_video", size=(1280, 720), slide_count=5,
