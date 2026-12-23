@@ -769,6 +769,7 @@ def test_weekly_autopilot_catches_up_after_missed_slot_using_scheduled_date(temp
     assert len(manager.sent) == 1
     # The catch-up keeps the scheduled date's seasonal edition.
     assert result["campaign"]["subject"].startswith("Merry Christmas from Mirror Talk: ")
+    assert result["campaign"]["theme_slug"] == "christmas"
 
     repeated = service.run_automation(now=datetime(2026, 12, 23, 10, 5, tzinfo=timezone.utc))
     assert repeated["status"] == "already_processed"
@@ -912,6 +913,7 @@ def test_prepare_christmas_eve_special_creates_rich_idempotent_draft(temp_db):
     assert campaign["status"] == "draft"
     assert campaign["kind"] == "seasonal"
     assert campaign["issue_key"] == "2026-12-24-christmas-eve"
+    assert campaign["theme_slug"] == "christmas_eve"
     assert campaign["subject"].startswith("Merry Christmas Eve from Mirror Talk: ")
     assert "Merry Christmas, {{first_name}}," in campaign["body_html"]
     assert "Merry Christmas, {{first_name}}," in campaign["body_text"]
@@ -949,6 +951,121 @@ def test_prepare_christmas_eve_special_creates_rich_idempotent_draft(temp_db):
         actor="tester", refresh_draft=True,
     )
     assert approved_repeat["status"] == "exists"
+
+
+def test_newsletter_analytics_learning_signals_themes_and_growth_sync(temp_db):
+    from datetime import datetime, timezone
+    from guest_database_manager.growth_intelligence import GrowthIntelligence
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    api = service.newsletter
+    clicked_episode_id = _seed_editorial_episode(
+        service, temp_db, n=0, title="Click Learning Favorite",
+        release_date="2024-01-10T09:00:00Z", guest="Clicked Guest", category="Finance",
+    )
+    other_episode_id = _seed_editorial_episode(
+        service, temp_db, n=1, title="Other Evergreen Episode",
+        release_date="2024-02-10T09:00:00Z", guest="Other Guest", category="Business",
+    )
+    GrowthIntelligence(temp_db.db_path).record_observations(
+        [
+            {
+                "episode_id": episode_id,
+                "provider": "podcast_host",
+                "metric_name": "plays",
+                "metric_value": 100,
+                "traffic_scope": "all",
+                "period_start": "2024-03-01",
+                "period_end": "2024-03-31",
+                "source_reference": "test-metrics",
+            }
+            for episode_id in (clicked_episode_id, other_episode_id)
+        ],
+        actor="tester",
+    )
+    api.import_wordpress_csv(
+        _csv([
+            (f"reader{index}@example.com", f"Reader {index}", "Subscribed")
+            for index in range(40)
+        ]),
+        actor="tester",
+    )
+    clicked_url = f"https://podcast.example/l/{clicked_episode_id}/newsletter"
+    with temp_db._connect() as conn:
+        cursor = conn.execute(
+            """INSERT INTO newsletter_campaigns
+               (name, subject, preview_text, body_text, body_html, status, created_by,
+                total_recipients, sent_count, kind, issue_key, theme_slug)
+               VALUES (?, ?, ?, ?, ?, 'sent', 'tester', 40, 40, 'autonomous', '2026-W01', 'christmas')""",
+            (
+                "Learning campaign", "Learning subject", "Learning preview", "Body",
+                f'<a href="{clicked_url}">Listen</a>',
+            ),
+        )
+        campaign_id = int(cursor.lastrowid)
+        conn.execute(
+            """INSERT INTO newsletter_campaign_recipients
+               (campaign_id, subscriber_id, email, normalized_email, name, status, provider_message_id, sent_at)
+               SELECT ?, id, email, normalized_email, name, 'sent', 'test-message', CURRENT_TIMESTAMP
+               FROM newsletter_subscribers""",
+            (campaign_id,),
+        )
+        recipients = conn.execute(
+            """SELECT r.id, r.subscriber_id FROM newsletter_campaign_recipients r
+               WHERE r.campaign_id = ? ORDER BY r.id""",
+            (campaign_id,),
+        ).fetchall()
+        for index, recipient in enumerate(recipients[:4]):
+            conn.execute(
+                """INSERT INTO newsletter_email_events
+                   (campaign_id, recipient_id, subscriber_id, event_type, target_url, provider_event_id)
+                   VALUES (?, ?, ?, 'click', ?, ?)""",
+                (
+                    campaign_id, int(recipient[0]), int(recipient[1]),
+                    clicked_url, f"evt-learning-click-{index}",
+                ),
+            )
+        conn.commit()
+
+    analytics = api.analytics()
+    signals = {
+        int(item["episode_id"]): item for item in analytics["learning"]["episode_signals"]
+    }
+    signal = signals[clicked_episode_id]
+    assert signal["impressions"] == 40
+    assert signal["unique_clicks"] == 4
+    assert signal["total_clicks"] == 4
+    assert signal["click_through_rate_pct"] == 10.0
+    assert signal["selection_boost_pct"] == 25.0
+    assert analytics["learning"]["top_links"][0]["url"] == clicked_url
+    theme = analytics["campaigns"]["by_theme"][0]
+    assert theme["theme_slug"] == "christmas"
+    assert theme["sent"] == 40
+    assert theme["click_rate_pct"] == 10.0
+    assert analytics["audience"]["unsubscribed_last_30_days"] >= 0
+    assert "unsubscribe_rate_pct" in analytics["audience"]
+
+    preview = api.preview_issue(
+        "monthly", now=datetime(2026, 7, 6, 15, 0, tzinfo=timezone.utc)
+    )
+    assert preview["picks"]["recommended"][0] == clicked_episode_id
+
+    synced = api.sync_learning_metrics(actor="tester")
+    assert synced["status"] == "ok"
+    assert synced["inserted"] >= 1
+    repeated = api.sync_learning_metrics(actor="tester")
+    assert repeated["inserted"] == 0
+    with sqlite3.connect(temp_db.db_path) as conn:
+        metric_value = conn.execute(
+            """SELECT metric_value FROM current_growth_metric_observations
+               WHERE provider = 'newsletter' AND metric_name = 'newsletter_click_rate_pct'
+               ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+    assert metric_value is not None
+    assert float(metric_value[0]) == 10.0
+    growth_dashboard = GrowthIntelligence(temp_db.db_path).dashboard()
+    assert growth_dashboard["owned_audience"]["newsletter"]["newsletter_click_rate_pct"] == 10.0
 
 
 def test_scheduled_campaign_sends_at_due_time_only_once(temp_db):

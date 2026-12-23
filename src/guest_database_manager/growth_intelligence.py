@@ -33,6 +33,14 @@ CANONICAL_METRICS = {
     "guest_newsletter_inclusions": "count",
     "email_subscribers_gained": "count",
     "site_to_podcast_conversion_pct": "percent",
+    "newsletter_emails_sent": "count",
+    "newsletter_delivered": "count",
+    "newsletter_open_rate_pct": "percent",
+    "newsletter_click_rate_pct": "percent",
+    "newsletter_click_to_open_rate_pct": "percent",
+    "newsletter_bounce_rate_pct": "percent",
+    "newsletter_complaint_rate_pct": "percent",
+    "newsletter_unsubscribed_30d": "count",
     "downloads": "count",
     "plays": "count",
     "streams": "count",
@@ -922,6 +930,18 @@ class GrowthIntelligence:
         current_total = lambda metric: sum(row["metric_value"] for row in current_rows if row["metric_name"] == metric)
         paid = sum(row["metric_value"] for row in current_rows if row["metric_name"] == "paid_reach")
         organic = sum(row["metric_value"] for row in current_rows if row["metric_name"] == "organic_reach")
+        newsletter_metrics = {
+            metric: max(
+                (row["metric_value"] for row in current_rows if row["metric_name"] == metric),
+                default=None,
+            )
+            for metric in (
+                "newsletter_emails_sent", "newsletter_delivered",
+                "newsletter_open_rate_pct", "newsletter_click_rate_pct",
+                "newsletter_click_to_open_rate_pct", "newsletter_bounce_rate_pct",
+                "newsletter_complaint_rate_pct", "newsletter_unsubscribed_30d",
+            )
+        }
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "freshness": "no_data" if not latest_period else "current" if (datetime.now(timezone.utc).date() - datetime.fromisoformat(latest_period).date()).days <= 14 else "stale",
@@ -930,7 +950,11 @@ class GrowthIntelligence:
             "reach": {"organic": organic, "paid": paid, "paid_share_pct": round(paid * 100 / (paid + organic), 1) if paid + organic else None},
             "discovery": {"downloads_7d": current_total("downloads_7d"), "spotify_home_impressions": current_total("spotify_home_impressions"), "spotify_search_impressions": current_total("spotify_search_impressions")},
             "distribution": {"guest_shares": current_total("guest_shares"), "guest_newsletter_inclusions": current_total("guest_newsletter_inclusions")},
-            "owned_audience": {"email_subscribers_gained": current_total("email_subscribers_gained"), "site_to_podcast_conversion_pct": max((row["metric_value"] for row in current_rows if row["metric_name"] == "site_to_podcast_conversion_pct"), default=None)},
+            "owned_audience": {
+                "email_subscribers_gained": current_total("email_subscribers_gained"),
+                "site_to_podcast_conversion_pct": max((row["metric_value"] for row in current_rows if row["metric_name"] == "site_to_podcast_conversion_pct"), default=None),
+                "newsletter": newsletter_metrics,
+            },
             "episode_scores": sorted(episode_scores, key=lambda item: (item["mfs"]["score"] is None, -(item["mfs"]["score"] or 0))),
             "editorial_mix": editorial_mix,
             "experiments": experiments,

@@ -5065,6 +5065,29 @@ class GuestWebService:
                 "newsletter_suppressed": suppressed,
                 "newsletter_events_recorded": events_recorded,
             }
+        elif event_type in {
+            "email.sent", "email.delivered", "email.delivery_delayed",
+        } and not result.get("duplicate"):
+            events_recorded = 0
+            for address in recipients:
+                if not _is_valid_email_address(address):
+                    continue
+                try:
+                    event = self.newsletter.record_delivery_event(
+                        event_type=event_type,
+                        email=address,
+                        provider_message_id=provider_message_id,
+                        provider_event_id=provider_event_id,
+                        detail=detail,
+                        event_at=event_at,
+                        broadcast_id=_normalize_text(data.get("broadcast_id")),
+                    )
+                    if event.get("recorded"):
+                        events_recorded += 1
+                except (NewsletterError, ValueError):
+                    continue
+            if events_recorded:
+                result = {**result, "newsletter_events_recorded": events_recorded}
         return result
 
     def _attach_recommendation_feedback(self, episodes: list[Dict[str, Any]]) -> None:

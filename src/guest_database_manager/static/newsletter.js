@@ -138,12 +138,15 @@ function renderAnalytics(analytics) {
 
   const cards = $('nl-analytics-cards');
   cards.replaceChildren(
-    analyticsCard('New subscribers · 30 days', String(audience.new_last_30_days ?? 0), `${audience.new_last_7_days ?? 0} in the last 7 days`),
+    analyticsCard('New subscribers · 30 days', String(audience.new_last_30_days ?? 0), `${audience.unsubscribed_last_30_days ?? 0} unsubscribed · net ${audience.net_subscriber_growth_30d ?? 0}`),
     analyticsCard('Campaign delivery rate', formatPct(campaigns.delivery_rate_pct), `${recipients.sent ?? 0} sent · ${recipients.failed ?? 0} failed`),
+    analyticsCard('Inbox delivery rate', formatPct(engagement.inbox_delivery_rate_pct), `${engagement.delivered ?? 0} delivered via webhooks`),
     analyticsCard('Open rate', formatPct(engagement.open_rate_pct), `${engagement.unique_opens ?? 0} unique opens · ${engagement.total_opens ?? 0} total`),
-    analyticsCard('Click rate', formatPct(engagement.click_rate_pct), `${engagement.unique_clicks ?? 0} unique clicks · ${engagement.total_clicks ?? 0} total`),
+    analyticsCard('Click rate (CTR)', formatPct(engagement.click_rate_pct), `${engagement.unique_clicks ?? 0} unique clicks · ${engagement.total_clicks ?? 0} total`),
+    analyticsCard('Click-to-open rate', formatPct(engagement.click_to_open_rate_pct), 'Unique clicks ÷ unique opens'),
+    analyticsCard('Bounce rate', formatPct(engagement.bounce_rate_pct), `${engagement.bounces ?? 0} bounces · ${formatPct(engagement.complaint_rate_pct)} complaints`),
     analyticsCard('Guest profiles enrolled', String(guests.enrolled_active ?? 0), `${guests.unique_valid_emails ?? 0} unique valid guest emails`),
-    analyticsCard('Unsubscribed', String(audience.unsubscribed_subscribers ?? 0), `${audience.suppressed_total ?? 0} total on do-not-send list`),
+    analyticsCard('Unsubscribed', String(audience.unsubscribed_subscribers ?? 0), `${formatPct(audience.unsubscribe_rate_pct)} of known list · ${audience.suppressed_total ?? 0} suppressed`),
   );
 
   const activeBySource = audience.active_by_source || {};
@@ -178,28 +181,76 @@ function renderAnalytics(analytics) {
     `${recipients.skipped_suppressed ?? 0} skipped as suppressed`,
     `${recipients.pending ?? 0} pending`,
     `failure rate ${formatPct(campaigns.failure_rate_pct)}`,
-    `${engagement.bounces ?? 0} bounces`,
-    `${engagement.complaints ?? 0} complaints`,
+    `${engagement.delivered ?? 0} delivered`,
+    `open rate ${formatPct(engagement.open_rate_pct)}`,
+    `CTR ${formatPct(engagement.click_rate_pct)}`,
+    `CTOR ${formatPct(engagement.click_to_open_rate_pct)}`,
+    `bounce rate ${formatPct(engagement.bounce_rate_pct)}`,
+    `complaint rate ${formatPct(engagement.complaint_rate_pct)}`,
   ];
   $('nl-campaign-summary').textContent = campaignSummary.join(' · ');
   const recentRows = (campaigns.recent || []).map((campaign) => [
     campaign.name || campaign.subject,
-    campaign.kind === 'autonomous' ? `Autonomous · ${campaign.issue_key || 'issue'}` : 'Manual',
+    campaign.theme_slug ? `Theme · ${campaign.theme_slug}` : campaign.kind === 'autonomous' ? `Autonomous · ${campaign.issue_key || 'issue'}` : 'Manual',
     String(campaign.status || '').replaceAll('_', ' '),
     campaign.total_recipients ?? 0,
     campaign.sent_count ?? 0,
     campaign.failed_count ?? 0,
     campaign.skipped_count ?? 0,
     formatPct(campaign.delivery_rate_pct),
+    campaign.delivered ?? 0,
     campaign.unique_opens ?? 0,
     campaign.unique_clicks ?? 0,
+    formatPct(campaign.open_rate_pct),
+    formatPct(campaign.click_rate_pct),
+    formatPct(campaign.click_to_open_rate_pct),
+    formatPct(campaign.bounce_rate_pct),
     shortDate(campaign.updated_at || campaign.created_at),
   ]);
   $('nl-campaign-analytics').replaceChildren(table(
-    ['Campaign', 'Type', 'Status', 'Recipients', 'Sent', 'Failed', 'Skipped', 'Delivery', 'Opens', 'Clicks', 'Updated'],
+    ['Campaign', 'Type', 'Status', 'Recipients', 'Sent', 'Failed', 'Skipped', 'Delivery', 'Delivered', 'Opens', 'Clicks', 'Open rate', 'CTR', 'CTOR', 'Bounce rate', 'Updated'],
     recentRows,
     'No campaigns yet. The first autonomous issue will appear here when sent.',
   ));
+
+  const themeRows = (campaigns.by_theme || []).map((theme) => [
+    theme.theme_slug,
+    theme.campaigns,
+    theme.sent,
+    theme.delivered,
+    formatPct(theme.open_rate_pct),
+    formatPct(theme.click_rate_pct),
+    formatPct(theme.click_to_open_rate_pct),
+    formatPct(theme.bounce_rate_pct),
+    formatPct(theme.complaint_rate_pct),
+  ]);
+  $('nl-theme-analytics').replaceChildren(table(
+    ['Theme', 'Campaigns', 'Sent', 'Delivered', 'Open rate', 'CTR', 'CTOR', 'Bounce rate', 'Complaint rate'],
+    themeRows,
+    'No themed newsletter campaigns yet.',
+  ));
+
+  const learning = analytics.learning || {};
+  const linkRows = (learning.top_links || []).map((link) => [
+    link.url, link.clicks, link.unique_clickers,
+  ]);
+  $('nl-top-links').replaceChildren(table(
+    ['Link', 'Total clicks', 'Unique clickers'], linkRows, 'No newsletter link clicks yet.',
+  ));
+  const learningRows = (learning.episode_signals || []).map((signal) => [
+    signal.episode_id,
+    signal.unique_clicks,
+    signal.total_clicks,
+    signal.impressions,
+    formatPct(signal.click_through_rate_pct),
+    formatPct(signal.selection_boost_pct),
+  ]);
+  $('nl-learning-table').replaceChildren(table(
+    ['Episode ID', 'Unique clicks', 'Total clicks', 'Impressions', 'CTR', 'Selection boost'],
+    learningRows,
+    'No episode click signals yet. Signals appear after newsletter clicks are recorded.',
+  ));
+  $('nl-learning-summary').textContent = `${learning.guardrail_note || ''} Signals are also synced into Growth Intelligence for reporting and experiments.`.trim();
 
   const events = funnel.events || {};
   const eventOrder = ['click', 'landing_view', 'subscribe_click', 'email_signup', 'listen_click', 'follow_click'];

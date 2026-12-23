@@ -496,6 +496,85 @@ def test_broadcast_webhooks_record_open_click_and_contact_unsubscribe(temp_db, m
     assert analytics["audience"]["suppression_reasons"]["resend_unsubscribed"] == 1
 
 
+def test_broadcast_delivery_webhook_feeds_delivery_and_bounce_analytics(temp_db, monkeypatch):
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_NEWSLETTER_SEND_MODE", "broadcasts")
+    broadcast_client = FakeBroadcastsClient()
+    manager = FakeEmailManager()
+    web = GuestWebService(temp_db.db_path)
+    web.newsletter = NewsletterService(
+        temp_db.db_path,
+        email_manager_factory=lambda: manager,
+        public_url=lambda: "https://podcast.example",
+        send_delay_seconds=0,
+        broadcast_client_factory=lambda: broadcast_client,
+    )
+    web.newsletter.import_wordpress_csv(
+        _csv([("alice@example.com", "Alice", "Subscribed")]), actor="tester"
+    )
+    campaign_id = web.newsletter.create_campaign(
+        subject="Delivery analytics", body_text="Hello {{first_name}}", actor="tester"
+    )["campaign"]["id"]
+    web.newsletter.approve_campaign(campaign_id, actor="tester")
+    sent = web.newsletter.send_campaign(campaign_id, actor="tester", confirm=True)
+    broadcast_id = sent["broadcast_id"]
+
+    delivered = web.record_resend_webhook(
+        {
+            "type": "email.delivered",
+            "created_at": "2026-12-23T10:00:00Z",
+            "data": {
+                "broadcast_id": broadcast_id,
+                "email_id": "email-delivery-1",
+                "to": ["alice@example.com"],
+            },
+        },
+        provider_event_id="evt-delivery-1",
+    )
+    duplicate = web.record_resend_webhook(
+        {
+            "type": "email.delivered",
+            "created_at": "2026-12-23T10:00:00Z",
+            "data": {
+                "broadcast_id": broadcast_id,
+                "email_id": "email-delivery-1",
+                "to": ["alice@example.com"],
+            },
+        },
+        provider_event_id="evt-delivery-1",
+    )
+    bounced = web.record_resend_webhook(
+        {
+            "type": "email.bounced",
+            "created_at": "2026-12-23T10:01:00Z",
+            "data": {
+                "broadcast_id": broadcast_id,
+                "email_id": "email-delivery-1",
+                "to": ["alice@example.com"],
+                "bounce": {"message": "Mailbox full", "type": "permanent"},
+            },
+        },
+        provider_event_id="evt-delivery-bounce-1",
+    )
+
+    assert delivered["newsletter_events_recorded"] == 1
+    assert duplicate["duplicate"] is True
+    assert bounced["newsletter_events_recorded"] == 1
+    analytics = web.newsletter.analytics()
+    engagement = analytics["campaigns"]["engagement"]
+    assert engagement["delivered"] == 1
+    assert engagement["bounces"] == 1
+    assert engagement["inbox_delivery_rate_pct"] == 100.0
+    assert engagement["bounce_rate_pct"] == 100.0
+    assert engagement["complaint_rate_pct"] == 0.0
+    recent = analytics["campaigns"]["recent"][0]
+    assert recent["delivered"] == 1
+    assert recent["inbox_delivery_rate_pct"] == 100.0
+    assert recent["bounce_rate_pct"] == 100.0
+    assert recent["complaint_rate_pct"] == 0.0
+
+
 def _failed_retry_campaign(temp_db, broadcast_client, monkeypatch):
     monkeypatch.setenv("MIRROR_TALK_NEWSLETTER_SEND_MODE", "broadcasts")
     service = NewsletterService(

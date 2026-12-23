@@ -54,6 +54,8 @@ SEND_MODE_ENV = "MIRROR_TALK_NEWSLETTER_SEND_MODE"
 AUTOMATION_CATCHUP_HOURS_ENV = "MIRROR_TALK_NEWSLETTER_CATCHUP_HOURS"
 DEFAULT_AUTOMATION_CATCHUP_HOURS = 48.0
 AUTOMATION_LOCK_LEASE_SECONDS = 1800
+NEWSLETTER_LEARNING_MIN_IMPRESSIONS = 20
+NEWSLETTER_LEARNING_MAX_BOOST = 0.25
 BROADCAST_API_KEY_ENV = "MIRROR_TALK_RESEND_BROADCASTS_API_KEY"
 BROADCAST_SEGMENT_ID_ENV = "MIRROR_TALK_RESEND_SEGMENT_ID"
 BROADCAST_SEGMENT_NAME_ENV = "MIRROR_TALK_RESEND_SEGMENT_NAME"
@@ -682,11 +684,70 @@ class NewsletterService:
                 """SELECT id, name, subject, preview_text, status, created_by, created_at,
                           updated_at, approved_by, approved_at, total_recipients,
                           sent_count, failed_count, skipped_count, last_error,
-                          send_provider, broadcast_id, scheduled_at
+                          send_provider, broadcast_id, scheduled_at, theme_slug
                    FROM newsletter_campaigns ORDER BY id DESC LIMIT ?""",
                 (safe_limit,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    @staticmethod
+    def _episode_engagement_stats(conn) -> Dict[int, Dict[str, Any]]:
+        """Aggregate newsletter click signals per episode with bounded learning boost."""
+        conn.row_factory = __import__("sqlite3").Row
+        clicks: Dict[int, Dict[str, Any]] = {}
+        for row in conn.execute(
+            """SELECT target_url, recipient_id, subscriber_id
+               FROM newsletter_email_events
+               WHERE event_type = 'click' AND target_url LIKE '%/l/%/newsletter%'"""
+        ).fetchall():
+            match = re.search(r"/l/(\d+)/newsletter(?:[/?#]|$)", str(row["target_url"] or ""))
+            if not match:
+                continue
+            episode_id = int(match.group(1))
+            item = clicks.setdefault(episode_id, {"total_clicks": 0, "actors": set()})
+            item["total_clicks"] += 1
+            actor = row["recipient_id"] if row["recipient_id"] is not None else row["subscriber_id"]
+            item["actors"].add(int(actor) if actor is not None else 0)
+        impressions: Dict[int, int] = {}
+        for row in conn.execute(
+            """SELECT body_html, sent_count FROM newsletter_campaigns
+               WHERE status IN ('sent', 'completed_with_failures') AND sent_count > 0
+               ORDER BY id DESC LIMIT 50"""
+        ).fetchall():
+            episode_ids = {
+                int(value)
+                for value in re.findall(r"/l/(\d+)/newsletter", str(row["body_html"] or ""))
+            }
+            for episode_id in episode_ids:
+                impressions[episode_id] = (
+                    impressions.get(episode_id, 0) + int(row["sent_count"] or 0)
+                )
+        stats: Dict[int, Dict[str, Any]] = {}
+        for episode_id in sorted(set(clicks) | set(impressions)):
+            click_info = clicks.get(episode_id, {})
+            unique_clicks = len(click_info.get("actors") or ())
+            impression_count = int(impressions.get(episode_id, 0))
+            ctr = (
+                round(unique_clicks * 100.0 / impression_count, 1)
+                if impression_count > 0 else None
+            )
+            if impression_count >= NEWSLETTER_LEARNING_MIN_IMPRESSIONS:
+                boost = min(
+                    NEWSLETTER_LEARNING_MAX_BOOST,
+                    (unique_clicks / impression_count) * 5.0,
+                )
+            else:
+                boost = 0.0
+            stats[episode_id] = {
+                "episode_id": episode_id,
+                "unique_clicks": unique_clicks,
+                "total_clicks": int(click_info.get("total_clicks", 0)),
+                "impressions": impression_count,
+                "click_through_rate_pct": ctr,
+                "selection_boost": round(boost, 4),
+                "selection_boost_pct": round(boost * 100.0, 1),
+            }
+        return stats
 
     def analytics(self) -> Dict[str, Any]:
         """Return aggregate newsletter audience, delivery, and funnel analytics."""
@@ -726,6 +787,9 @@ class NewsletterService:
             ).fetchone()[0])
             new_30_days = int(conn.execute(
                 "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'subscribed' AND created_at >= datetime('now', '-30 days')"
+            ).fetchone()[0])
+            unsubscribed_last_30_days = int(conn.execute(
+                "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'unsubscribed' AND updated_at >= datetime('now', '-30 days')"
             ).fetchone()[0])
             eligible = len(self._eligible_emails_conn(conn))
 
@@ -802,12 +866,42 @@ class NewsletterService:
                     "total": int(row["total"] or 0),
                     "unique": int(row["unique_recipients"] or 0),
                 }
+            campaign_delivery: Dict[int, Dict[str, int]] = {}
+            for row in conn.execute(
+                """SELECT campaign_id, event_type, COUNT(DISTINCT recipient_email) AS unique_recipients
+                   FROM newsletter_delivery_events
+                   WHERE campaign_id IS NOT NULL
+                   GROUP BY campaign_id, event_type"""
+            ):
+                campaign_delivery.setdefault(int(row["campaign_id"]), {})[str(row["event_type"])] = int(
+                    row["unique_recipients"] or 0
+                )
+            delivered_total = sum(
+                values.get("delivered", 0) for values in campaign_delivery.values()
+            )
+            top_links = [
+                {
+                    "url": str(row["target_url"]),
+                    "clicks": int(row["clicks"] or 0),
+                    "unique_clickers": int(row["unique_clickers"] or 0),
+                }
+                for row in conn.execute(
+                    """SELECT target_url, COUNT(*) AS clicks,
+                              COUNT(DISTINCT COALESCE(recipient_id, subscriber_id)) AS unique_clickers
+                       FROM newsletter_email_events
+                       WHERE event_type = 'click' AND TRIM(target_url) != ''
+                       GROUP BY target_url
+                       ORDER BY clicks DESC, target_url
+                       LIMIT 10"""
+                )
+            ]
+            episode_stats = self._episode_engagement_stats(conn)
 
             recent_campaigns = []
             for row in conn.execute(
                 """SELECT id, name, subject, status, kind, issue_key, total_recipients,
                           sent_count, failed_count, skipped_count, created_at, updated_at,
-                          send_provider, broadcast_id, scheduled_at
+                          send_provider, broadcast_id, scheduled_at, theme_slug
                    FROM newsletter_campaigns ORDER BY id DESC LIMIT 10"""
             ).fetchall():
                 item = dict(row)
@@ -817,13 +911,62 @@ class NewsletterService:
                 events = campaign_events.get(int(item["id"]), {})
                 opens_unique = int((events.get("open") or {}).get("unique", 0))
                 clicks_unique = int((events.get("click") or {}).get("unique", 0))
+                opens_total = int((events.get("open") or {}).get("total", 0))
+                clicks_total = int((events.get("click") or {}).get("total", 0))
+                delivered = int((campaign_delivery.get(int(item["id"])) or {}).get("delivered", 0))
+                bounces = int((events.get("bounce") or {}).get("total", 0))
+                complaints = int((events.get("complaint") or {}).get("total", 0))
                 item["unique_opens"] = opens_unique
+                item["total_opens"] = opens_total
                 item["unique_clicks"] = clicks_unique
-                item["bounces"] = int((events.get("bounce") or {}).get("total", 0))
-                item["complaints"] = int((events.get("complaint") or {}).get("total", 0))
+                item["total_clicks"] = clicks_total
+                item["delivered"] = delivered
+                item["bounces"] = bounces
+                item["complaints"] = complaints
+                item["inbox_delivery_rate_pct"] = rate(delivered, sent_count)
                 item["open_rate_pct"] = rate(opens_unique, sent_count)
                 item["click_rate_pct"] = rate(clicks_unique, sent_count)
+                item["click_to_open_rate_pct"] = rate(clicks_unique, opens_unique)
+                item["bounce_rate_pct"] = rate(bounces, sent_count)
+                item["complaint_rate_pct"] = rate(complaints, sent_count)
                 recent_campaigns.append(item)
+
+            theme_buckets: Dict[str, Dict[str, Any]] = {}
+            for row in conn.execute(
+                """SELECT id, theme_slug, sent_count FROM newsletter_campaigns
+                   WHERE theme_slug != '' AND status IN ('sent', 'completed_with_failures')"""
+            ).fetchall():
+                slug = str(row["theme_slug"] or "")
+                if not slug:
+                    continue
+                bucket = theme_buckets.setdefault(slug, {
+                    "theme_slug": slug, "campaigns": 0, "sent": 0, "delivered": 0,
+                    "unique_opens": 0, "unique_clicks": 0, "bounces": 0, "complaints": 0,
+                })
+                campaign_id = int(row["id"])
+                sent = int(row["sent_count"] or 0)
+                bucket["campaigns"] += 1
+                bucket["sent"] += sent
+                events = campaign_events.get(campaign_id, {})
+                bucket["unique_opens"] += int((events.get("open") or {}).get("unique", 0))
+                bucket["unique_clicks"] += int((events.get("click") or {}).get("unique", 0))
+                bucket["bounces"] += int((events.get("bounce") or {}).get("total", 0))
+                bucket["complaints"] += int((events.get("complaint") or {}).get("total", 0))
+                bucket["delivered"] += int(
+                    (campaign_delivery.get(campaign_id) or {}).get("delivered", 0)
+                )
+            for bucket in theme_buckets.values():
+                sent = int(bucket["sent"])
+                bucket["open_rate_pct"] = rate(bucket["unique_opens"], sent)
+                bucket["click_rate_pct"] = rate(bucket["unique_clicks"], sent)
+                bucket["click_to_open_rate_pct"] = rate(bucket["unique_clicks"], bucket["unique_opens"])
+                bucket["inbox_delivery_rate_pct"] = rate(bucket["delivered"], sent)
+                bucket["bounce_rate_pct"] = rate(bucket["bounces"], sent)
+                bucket["complaint_rate_pct"] = rate(bucket["complaints"], sent)
+            by_theme = sorted(
+                theme_buckets.values(),
+                key=lambda item: (-int(item["sent"]), str(item["theme_slug"])),
+            )
 
             issue_by_type: Dict[str, int] = {}
             issue_by_status: Dict[str, int] = {}
@@ -840,6 +983,7 @@ class NewsletterService:
         active_subscribers = int(subscriber_counts.get("subscribed", 0))
         unsubscribed = int(subscriber_counts.get("unsubscribed", 0))
         suppressed_total = len(suppressed_emails)
+        identified_total = active_subscribers + unsubscribed
         return {
             "generated_at": _stamp(),
             "audience": {
@@ -850,6 +994,9 @@ class NewsletterService:
                 "active_by_source": source_counts,
                 "new_last_7_days": new_7_days,
                 "new_last_30_days": new_30_days,
+                "unsubscribed_last_30_days": unsubscribed_last_30_days,
+                "net_subscriber_growth_30d": new_30_days - unsubscribed_last_30_days,
+                "unsubscribe_rate_pct": rate(unsubscribed, identified_total),
                 "suppression_reasons": suppression_reasons,
             },
             "guest_profiles": {
@@ -874,13 +1021,35 @@ class NewsletterService:
                     "total_opens": event_totals["open"]["total"],
                     "unique_clicks": event_totals["click"]["unique"],
                     "total_clicks": event_totals["click"]["total"],
+                    "delivered": delivered_total,
                     "bounces": event_totals["bounce"]["total"],
                     "complaints": event_totals["complaint"]["total"],
+                    "inbox_delivery_rate_pct": rate(delivered_total, recipient_counts["sent"]),
                     "open_rate_pct": rate(event_totals["open"]["unique"], recipient_counts["sent"]),
                     "click_rate_pct": rate(event_totals["click"]["unique"], recipient_counts["sent"]),
                     "click_to_open_rate_pct": rate(event_totals["click"]["unique"], event_totals["open"]["unique"]),
+                    "bounce_rate_pct": rate(event_totals["bounce"]["total"], recipient_counts["sent"]),
+                    "complaint_rate_pct": rate(event_totals["complaint"]["total"], recipient_counts["sent"]),
                 },
+                "by_theme": by_theme,
                 "recent": recent_campaigns,
+            },
+            "learning": {
+                "episode_signals": sorted(
+                    episode_stats.values(),
+                    key=lambda item: (
+                        -int(item["unique_clicks"]), -int(item["total_clicks"]),
+                        int(item["episode_id"]),
+                    ),
+                )[:20],
+                "top_links": top_links,
+                "selection_boost_max_pct": round(NEWSLETTER_LEARNING_MAX_BOOST * 100),
+                "selection_min_impressions": NEWSLETTER_LEARNING_MIN_IMPRESSIONS,
+                "guardrail_note": (
+                    "Newsletter click performance applies at most a 25% ranking boost to "
+                    "non-fresh episode picks; freshness, diversity, and seasonal theme matches "
+                    "still take priority."
+                ),
             },
             "issues": {
                 "total": issue_total,
@@ -897,7 +1066,8 @@ class NewsletterService:
                 "Audience and delivery metrics are aggregate only; no subscriber email addresses are "
                 "included. Funnel events are unique, first-party, and bot-filtered. Newsletter opens "
                 "and clicks are first-party; image-blocking or prefetching clients can affect open counts. "
-                "Bounces and complaints are recorded from verified Resend webhooks."
+                "Delivered, bounced, and complained events are recorded from verified Resend webhooks. "
+                "Newsletter click performance feeds a bounded editorial ranking signal and growth metrics."
             ),
         }
 
@@ -1090,6 +1260,10 @@ class NewsletterService:
     def _build_issue_payload(self, conn, *, issue_type: str, issue_key: str, now: datetime) -> tuple[Dict[str, Any], Dict[str, str]]:
         recent_limit = 4 if issue_type == "weekly" else 2
         recent_ids = self._recent_issue_pick_ids(conn, issue_type, recent_limit)
+        engagement_scores = {
+            int(episode_id): float(item.get("selection_boost") or 0.0)
+            for episode_id, item in self._episode_engagement_stats(conn).items()
+        }
         plan = build_issue_plan(
             conn,
             issue_type=issue_type,
@@ -1097,6 +1271,7 @@ class NewsletterService:
             now=now,
             base_url=self._base_url(),
             recently_featured_ids=recent_ids,
+            engagement_scores=engagement_scores,
         )
         body_text = render_issue_text(plan)
         body_html = render_issue_html(plan, base_url=self._base_url())
@@ -1271,15 +1446,17 @@ class NewsletterService:
             if eligible <= 0:
                 raise NewsletterError("There are no eligible subscribers for the Christmas Eve special.")
             campaign_name = f"Christmas Eve special · {current.date().isoformat()}"
+            theme_slug = str((plan.get("seasonal_theme") or {}).get("slug") or "christmas_eve")[:80]
             if existing_campaign:
                 conn.execute(
                     """UPDATE newsletter_campaigns
                        SET name = ?, subject = ?, preview_text = ?, body_text = ?,
-                           body_html = ?, total_recipients = ?, updated_at = CURRENT_TIMESTAMP
+                           body_html = ?, total_recipients = ?, theme_slug = ?,
+                           updated_at = CURRENT_TIMESTAMP
                        WHERE id = ?""",
                     (
                         campaign_name, plan["subject"], plan["preview_text"], body_text,
-                        body_html, eligible, int(existing_campaign["id"]),
+                        body_html, eligible, theme_slug, int(existing_campaign["id"]),
                     ),
                 )
                 campaign_id = int(existing_campaign["id"])
@@ -1288,11 +1465,11 @@ class NewsletterService:
                 cursor = conn.execute(
                     """INSERT INTO newsletter_campaigns
                        (name, subject, preview_text, body_text, body_html, status,
-                        created_by, total_recipients, kind, issue_key)
-                       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, 'seasonal', ?)""",
+                        created_by, total_recipients, kind, issue_key, theme_slug)
+                       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, 'seasonal', ?, ?)""",
                     (
                         campaign_name, plan["subject"], plan["preview_text"], body_text,
-                        body_html, actor[:120], eligible, issue_key,
+                        body_html, actor[:120], eligible, issue_key, theme_slug,
                     ),
                 )
                 campaign_id = int(cursor.lastrowid)
@@ -1320,18 +1497,19 @@ class NewsletterService:
     ) -> int:
         eligible = len(self._eligible_emails_conn(conn))
         theme_label = str((plan.get("seasonal_theme") or {}).get("label") or "").strip()
+        theme_slug = str((plan.get("seasonal_theme") or {}).get("slug") or "")[:80]
         campaign_name = f"{plan['issue_type'].title()} edit · {plan['issue_key']}"
         if theme_label:
             campaign_name = f"{campaign_name} · {theme_label}"
         cursor = conn.execute(
             """INSERT INTO newsletter_campaigns
                (name, subject, preview_text, body_text, body_html, status,
-                created_by, approved_by, approved_at, total_recipients, kind, issue_key)
-               VALUES (?, ?, ?, ?, ?, 'approved', ?, ?, CURRENT_TIMESTAMP, ?, 'autonomous', ?)""",
+                created_by, approved_by, approved_at, total_recipients, kind, issue_key, theme_slug)
+               VALUES (?, ?, ?, ?, ?, 'approved', ?, ?, CURRENT_TIMESTAMP, ?, 'autonomous', ?, ?)""",
             (
                 campaign_name[:160],
                 plan["subject"], plan["preview_text"], rendered["body_text"], rendered["body_html"],
-                actor[:120], actor[:120], eligible, plan["issue_key"],
+                actor[:120], actor[:120], eligible, plan["issue_key"], theme_slug,
             ),
         )
         campaign_id = int(cursor.lastrowid)
@@ -1477,6 +1655,48 @@ class NewsletterService:
                 })
         return results
 
+    def sync_learning_metrics(self, *, actor: str = "newsletter-learning") -> Dict[str, Any]:
+        """Persist current aggregate newsletter metrics into Growth Intelligence."""
+        analytics = self.analytics()
+        engagement = analytics.get("campaigns", {}).get("engagement", {})
+        recipients = analytics.get("campaigns", {}).get("recipients", {})
+        audience = analytics.get("audience", {})
+        today = datetime.now(timezone.utc).date()
+        period_start = today - timedelta(days=30)
+        metric_values = {
+            "newsletter_emails_sent": recipients.get("sent"),
+            "newsletter_delivered": engagement.get("delivered"),
+            "newsletter_open_rate_pct": engagement.get("open_rate_pct"),
+            "newsletter_click_rate_pct": engagement.get("click_rate_pct"),
+            "newsletter_click_to_open_rate_pct": engagement.get("click_to_open_rate_pct"),
+            "newsletter_bounce_rate_pct": engagement.get("bounce_rate_pct"),
+            "newsletter_complaint_rate_pct": engagement.get("complaint_rate_pct"),
+            "newsletter_unsubscribed_30d": audience.get("unsubscribed_last_30_days"),
+        }
+        rows = []
+        for metric_name, value in metric_values.items():
+            if value is None:
+                continue
+            rows.append({
+                "provider": "newsletter",
+                "metric_name": metric_name,
+                "metric_value": value,
+                "traffic_scope": "all",
+                "period_start": period_start.isoformat(),
+                "period_end": today.isoformat(),
+                "source_reference": "newsletter_analytics",
+                "source_class": "system_derived",
+                "overlap_group": "newsletter_owned_audience",
+            })
+        if not rows:
+            return {"status": "no_data", "submitted": 0, "inserted": 0}
+        from guest_database_manager.growth_intelligence import GrowthIntelligence
+
+        result = GrowthIntelligence(self.db_path).record_observations(
+            rows, actor=actor, correlation_id=f"newsletter:{today.isoformat()}",
+        )
+        return {"status": "ok", **result}
+
     def run_automation(
         self, *, now: Optional[datetime] = None, actor: str = "newsletter-autopilot",
         catchup_hours: Optional[float] = None,
@@ -1486,11 +1706,16 @@ class NewsletterService:
         if not self._acquire_automation_lock(owner):
             return {"status": "busy", "action": "none", "reason": "automation_already_running"}
         try:
-            return self._run_automation_locked(
+            result = self._run_automation_locked(
                 now=now, actor=actor, catchup_hours=catchup_hours,
             )
         finally:
             self._release_automation_lock(owner)
+        try:
+            self.sync_learning_metrics(actor=actor)
+        except Exception:
+            logger.exception("Newsletter learning metric sync failed")
+        return result
 
     def _run_automation_locked(
         self, *, now: Optional[datetime], actor: str,
@@ -2627,9 +2852,14 @@ class NewsletterService:
         provider_event_id: str = "", detail: str = "", event_at: str = "",
         broadcast_id: str = "",
     ) -> Dict[str, Any]:
-        """Attach a verified Resend bounce/complaint to a newsletter campaign when present."""
+        """Attach a verified Resend delivery or bounce/complaint event to a campaign."""
         kind = {"email.bounced": "bounce", "email.complained": "complaint"}.get(event_type)
-        if not kind:
+        delivery_kind = {
+            "email.sent": "sent",
+            "email.delivered": "delivered",
+            "email.delivery_delayed": "delivery_delayed",
+        }.get(event_type)
+        if not kind and not delivery_kind:
             return {"recorded": False}
         address = str(email or "").strip()
         normalized = normalize_email(address)
@@ -2675,28 +2905,54 @@ class NewsletterService:
                 int(recipient["subscriber_id"]) if recipient
                 else (int(subscriber["id"]) if subscriber else None)
             )
-            cursor = conn.execute(
-                """INSERT OR IGNORE INTO newsletter_email_events
-                   (campaign_id, recipient_id, subscriber_id, event_type, target_url,
-                    provider_message_id, provider_event_id, metadata_json)
-                   VALUES (?, ?, ?, ?, '', ?, ?, ?)""",
-                (
-                    int(recipient["campaign_id"]) if recipient else None,
-                    int(recipient["id"]) if recipient else None,
-                    subscriber_id,
-                    kind,
-                    str(provider_message_id or "")[:200],
-                    str(provider_event_id or "")[:200],
-                    json.dumps(
-                        {"detail": str(detail or "")[:300], "event_at": str(event_at or "")[:80]},
-                        ensure_ascii=False,
+            if kind:
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO newsletter_email_events
+                       (campaign_id, recipient_id, subscriber_id, event_type, target_url,
+                        provider_message_id, provider_event_id, metadata_json)
+                       VALUES (?, ?, ?, ?, '', ?, ?, ?)""",
+                    (
+                        int(recipient["campaign_id"]) if recipient else None,
+                        int(recipient["id"]) if recipient else None,
+                        subscriber_id,
+                        kind,
+                        str(provider_message_id or "")[:200],
+                        str(provider_event_id or "")[:200],
+                        json.dumps(
+                            {"detail": str(detail or "")[:300], "event_at": str(event_at or "")[:80]},
+                            ensure_ascii=False,
+                        ),
                     ),
-                ),
-            )
+                )
+            else:
+                if not recipient:
+                    return {"recorded": False}
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO newsletter_delivery_events
+                       (campaign_id, recipient_id, subscriber_id, event_type, recipient_email,
+                        provider_message_id, provider_event_id, broadcast_id, metadata_json, event_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        int(recipient["campaign_id"]),
+                        int(recipient["id"]),
+                        subscriber_id,
+                        delivery_kind,
+                        normalized[:320],
+                        str(provider_message_id or "")[:200],
+                        str(provider_event_id or "")[:200],
+                        str(broadcast_id or "")[:200],
+                        json.dumps(
+                            {"detail": str(detail or "")[:300], "event_at": str(event_at or "")[:80]},
+                            ensure_ascii=False,
+                        ),
+                        str(event_at or "")[:80] or None,
+                    ),
+                )
             conn.commit()
         return {
             "recorded": cursor.rowcount > 0,
             "campaign_id": int(recipient["campaign_id"]) if recipient else None,
+            "event_type": kind or delivery_kind,
         }
 
     def resend_webhook_configured(self) -> bool:

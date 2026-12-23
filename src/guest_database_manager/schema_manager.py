@@ -2799,6 +2799,42 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_075_newsletter_analytics_learning(conn: sqlite3.Connection) -> None:
+        """Track true delivery events and campaign theme attribution for learning."""
+        SchemaManager._add_column_if_missing(
+            conn, "newsletter_campaigns", "theme_slug", "TEXT NOT NULL DEFAULT ''"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_delivery_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER,
+                recipient_id INTEGER,
+                subscriber_id INTEGER,
+                event_type TEXT NOT NULL
+                    CHECK(event_type IN ('sent', 'delivered', 'delivery_delayed')),
+                recipient_email TEXT NOT NULL DEFAULT '',
+                provider_message_id TEXT NOT NULL DEFAULT '',
+                provider_event_id TEXT NOT NULL DEFAULT '',
+                broadcast_id TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                event_at TIMESTAMP,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (campaign_id) REFERENCES newsletter_campaigns(id) ON DELETE CASCADE,
+                FOREIGN KEY (recipient_id) REFERENCES newsletter_campaign_recipients(id) ON DELETE SET NULL,
+                FOREIGN KEY (subscriber_id) REFERENCES newsletter_subscribers(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_newsletter_delivery_events_campaign "
+            "ON newsletter_delivery_events(campaign_id, event_type)"
+        )
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_newsletter_delivery_provider_event
+               ON newsletter_delivery_events(provider_event_id, recipient_email, event_type)
+               WHERE provider_event_id != ''"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -2878,6 +2914,7 @@ class SchemaManager:
             (72, "resend_broadcasts", SchemaManager._migration_072_resend_broadcasts),
             (73, "newsletter_automation_lock", SchemaManager._migration_073_newsletter_automation_lock),
             (74, "newsletter_scheduled_sends", SchemaManager._migration_074_newsletter_scheduled_sends),
+            (75, "newsletter_analytics_learning", SchemaManager._migration_075_newsletter_analytics_learning),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

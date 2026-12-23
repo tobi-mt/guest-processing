@@ -208,6 +208,7 @@ def build_issue_plan(
     now: datetime,
     base_url: str,
     recently_featured_ids: Optional[set[int]] = None,
+    engagement_scores: Optional[Dict[int, float]] = None,
 ) -> Dict[str, Any]:
     """Select fresh, recommended and editorial-loved episodes for one issue."""
     issue_type = str(issue_type or "weekly").strip().casefold()
@@ -239,6 +240,19 @@ def build_issue_plan(
         ]).casefold()
         return 1 if any(keyword in haystack for keyword in theme_keywords) else 0
 
+    # Newsletter click performance gives a bounded, explainable nudge only; base
+    # catalogue metrics remain the primary ranking signal and the boost is capped.
+    engagement_boosts = {
+        int(key): max(0.0, min(0.25, float(value)))
+        for key, value in (engagement_scores or {}).items()
+        if str(key).isdigit()
+    }
+
+    def scored(episode: Dict[str, Any]) -> float:
+        base = _score(episode, metrics)
+        boost = engagement_boosts.get(int(episode["id"]), 0.0)
+        return base * (1.0 + boost)
+
     eligible_fresh = [
         episode for episode in episodes.values()
         if fresh_cutoff <= episode["released_at"] <= now + timedelta(days=1)
@@ -252,7 +266,7 @@ def build_issue_plan(
     others = [episode for episode in episodes.values() if int(episode["id"]) not in used_ids]
     others.sort(
         key=lambda item: (
-            theme_match_rank(item), _score(item, metrics),
+            theme_match_rank(item), scored(item),
             item["released_at"], int(item["id"]),
         ),
         reverse=True,
@@ -277,7 +291,7 @@ def build_issue_plan(
         recommended.extend(_pick_diverse(
             sorted(
                 others,
-                key=lambda item: (theme_match_rank(item), _score(item, metrics)),
+                key=lambda item: (theme_match_rank(item), scored(item)),
                 reverse=True,
             ),
             count=RECOMMENDED_LIMIT[issue_type] - len(recommended),
@@ -287,7 +301,7 @@ def build_issue_plan(
         loved.extend(_pick_diverse(
             sorted(
                 others,
-                key=lambda item: (theme_match_rank(item), _score(item, metrics)),
+                key=lambda item: (theme_match_rank(item), scored(item)),
                 reverse=True,
             ),
             count=LOVED_LIMIT[issue_type] - len(loved),
