@@ -19,7 +19,7 @@ from guest_database_manager.social_copy_quality import clean_episode_title, disp
 from guest_database_manager.social_text import clean_post_text, plain_line
 
 LISTEN_PAGE_CSP = (
-    "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; "
+    "default-src 'none'; img-src https: data:; style-src 'self' 'unsafe-inline'; "
     "script-src 'self'; media-src https:; connect-src 'self'; "
     "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 )
@@ -346,9 +346,9 @@ def canonical_spotify_episode_url(url: str, *, timeout: float = 12.0) -> str:
 
 def render_listen_page(
     record: Dict[str, Any], *, platform_links: Dict[str, str], subscribed: bool = False,
-    cta_arm: str = "", campaign: str = "", episode_url: str = "",
+    cta_arm: str = "", campaign: str = "", episode_url: str = "", share_url: str = "",
 ) -> str:
-    """Render the lightweight owned-audience listen/landing page."""
+    """Render the premium owned-audience listen/share page for one episode."""
     episode_id = int(record.get("id") or 0)
     resolved_cta_arm = plain_line(cta_arm).lower()
     if resolved_cta_arm not in {"listen_only", "subscribe_alerts"}:
@@ -358,25 +358,37 @@ def render_listen_page(
         record.get("published_title") or record.get("episode_title") or "Mirror Talk"
     ) or "Mirror Talk"
     guest_raw = plain_line(record.get("guest_name"))
-    title = clean_episode_title(raw_title, guest_raw) or raw_title
+    title = clean_episode_title(raw_title, guest_raw) or ""
+    if guest_raw:
+        stripped = re.sub(
+            r"\s*\((?:with|featuring)\s+[^)]*\)\s*$", "", raw_title, flags=re.IGNORECASE
+        ).strip()
+        if stripped and (not title or len(stripped) < len(title) <= len(raw_title)):
+            title = clean_episode_title(stripped, guest_raw) or stripped
+    if not title:
+        title = raw_title or "Mirror Talk"
     guest = display_guest_name(guest_raw)
     category = plain_line(record.get("category"))
     description = clean_post_text(record.get("published_description") or "", keep_paragraphs=False)
-    if len(description) > 360:
-        description = description[:357].rsplit(" ", 1)[0] + "…"
+    if len(description) > 420:
+        description = description[:417].rsplit(" ", 1)[0] + "…"
+    meta_description = description or f"Listen to {title} on Mirror Talk: Soulful Conversations."
+    if len(meta_description) > 200:
+        meta_description = meta_description[:197].rsplit(" ", 1)[0] + "…"
     artwork = plain_line(record.get("rss_artwork_url"))
     if not (artwork.startswith("https://") or artwork.startswith("http://")):
         artwork = ""
     audio_url = plain_line(record.get("audio_enclosure_url"))
     if not audio_url.startswith("https://"):
         audio_url = ""
-    duration_label = ""
     try:
         duration_seconds = int(record.get("rss_duration_seconds") or 0)
     except (TypeError, ValueError):
         duration_seconds = 0
-    if duration_seconds > 0:
-        duration_label = f"{max(1, round(duration_seconds / 60))} min listen"
+    duration_label = f"{max(1, round(duration_seconds / 60))} min listen" if duration_seconds > 0 else ""
+    iso_duration = f"PT{duration_seconds}S" if duration_seconds > 0 else ""
+    release_date = plain_line(record.get("release_date"))[:10]
+    canonical_page = plain_line(share_url) or f"https://mirrortalkpodcast.com/listen/{episode_id}"
     primary_params = {
         "event": "listen_click", "episode": episode_id,
         "platform": "landing", "target": "primary",
@@ -387,16 +399,6 @@ def render_listen_page(
     track_url = "/go?" + urlencode({
         **primary_params, "target": "player", "respond": "json",
     })
-    if audio_url:
-        primary_html = (
-            f'<a class="button" href="#episode-player" data-play-episode '
-            f'data-fallback="{html_escape(primary, quote=True)}">Listen to this episode</a>'
-        )
-    else:
-        primary_html = (
-            f'<a class="button" href="{html_escape(primary, quote=True)}">'
-            "Listen to this episode</a>"
-        )
     canonical_episode = plain_line(episode_url)
     spotify_episode = bool(
         re.match(r"^https://open\.spotify\.com/(?:intl-[a-z]{2}/)?episode/", canonical_episode)
@@ -410,9 +412,93 @@ def render_listen_page(
             "event": "follow_click", "episode": episode_id, "platform": key,
             "target": f"{key}_follow",
         })
-        return f'<a class="button secondary" href="{html_escape(href, quote=True)}">{html_escape(label)}</a>'
+        return f'<a class="share-button" href="{html_escape(href, quote=True)}">{html_escape(label)}</a>'
 
-    secondary_buttons = []
+    share_text = title + (f" with {guest}" if guest else "") + " — Mirror Talk"
+    share_title = f"{title} | Mirror Talk"
+    encoded_url = urlencode({"url": canonical_page})
+    share_links = (
+        (
+            "X",
+            "Share on X",
+            "https://twitter.com/intent/tweet?" + urlencode({"text": share_text, "url": canonical_page}),
+        ),
+        (
+            "Facebook",
+            "Share on Facebook",
+            "https://www.facebook.com/sharer/sharer.php?" + encoded_url,
+        ),
+        (
+            "LinkedIn",
+            "Share on LinkedIn",
+            "https://www.linkedin.com/sharing/share-offsite/?" + encoded_url,
+        ),
+        (
+            "WhatsApp",
+            "Share on WhatsApp",
+            "https://wa.me/?" + urlencode({"text": f"{share_text} {canonical_page}"}),
+        ),
+        (
+            "Email",
+            "Share by email",
+            "mailto:?" + urlencode({"subject": share_title, "body": f"{share_text}\n\n{canonical_page}"}),
+        ),
+    )
+    share_buttons = "".join(
+        f'<a class="share-button" href="{html_escape(href, quote=True)}"'
+        + (' target="_blank" rel="noopener noreferrer"' if href.startswith("http") else "")
+        + f">{html_escape(label)}</a>"
+        for label, _aria, href in share_links
+    )
+    copy_block = (
+        '<button class="share-button" type="button" data-copy-url="'
+        + html_escape(canonical_page, quote=True)
+        + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9h10v11H9V9Zm-4 2V4h10v2H7v5H5Z"/></svg><span>Copy link</span></button>'
+    )
+    native_share = (
+        f'<button class="share-button" type="button" data-native-share hidden '
+        f'data-share-url="{html_escape(canonical_page, quote=True)}" '
+        f'data-share-title="{html_escape(share_title, quote=True)}" '
+        f'data-share-text="{html_escape(share_text, quote=True)}">'
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 7 8h3v7h4V8h3l-5-5Zm-7 13v4h14v-4h-2v2H7v-2H5Z"/></svg>'
+        "<span>Share…</span></button>"
+    )
+    platform_buttons = "".join(
+        item for item in (
+            follow("Follow on Spotify", "spotify"),
+            follow("Apple Podcasts", "apple_podcasts"),
+            follow("Subscribe on YouTube", "youtube"),
+            follow("RSS", "rss"),
+        ) if item
+    )
+    if artwork:
+        image_html = (
+            f'<img class="cover" src="{html_escape(artwork, quote=True)}" '
+            f'alt="{html_escape(title, quote=True)} episode artwork" width="600" height="600" '
+            'loading="eager" decoding="async" fetchpriority="high" itemprop="image">'
+        )
+    else:
+        image_html = (
+            '<div class="cover placeholder" aria-hidden="true">'
+            '<img src="/static/mirror-talk-logo.png" alt="" width="108" height="108">'
+            "<span>Mirror Talk</span></div>"
+        )
+    ambient_html = (
+        f'<div class="ambient" aria-hidden="true"><img src="{html_escape(artwork, quote=True)}" alt=""></div>'
+        if artwork else '<div class="ambient" aria-hidden="true"></div>'
+    )
+    primary_inner = (
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>'
+        "Listen to this episode"
+    )
+    if audio_url:
+        primary_html = (
+            f'<a class="button" href="#episode-player" data-play-episode '
+            f'data-fallback="{html_escape(primary, quote=True)}">{primary_inner}</a>'
+        )
+    else:
+        primary_html = f'<a class="button" href="{html_escape(primary, quote=True)}">{primary_inner}</a>'
+    spotify_primary = ""
     if spotify_episode:
         spotify_params = {
             "event": "listen_click", "episode": episode_id,
@@ -420,37 +506,73 @@ def render_listen_page(
         }
         if resolved_campaign:
             spotify_params["campaign"] = resolved_campaign
-        secondary_buttons.append(
-            f'<a class="button secondary" href="{html_escape("/go?" + urlencode(spotify_params), quote=True)}">Listen on Spotify</a>'
+        spotify_primary = (
+            f'<a class="button secondary" href="{html_escape("/go?" + urlencode(spotify_params), quote=True)}">'
+            "Listen on Spotify</a>"
         )
-    secondary_buttons.extend((
-        follow("Follow on Spotify", "spotify"),
-        follow("Apple Podcasts", "apple_podcasts"),
-        follow("Subscribe on YouTube", "youtube"),
-        follow("RSS", "rss"),
-    ))
-    buttons = "".join(item for item in secondary_buttons if item)
-    image_html = (
-        f'<img class="cover" src="{html_escape(artwork, quote=True)}" alt="{html_escape(title, quote=True)} episode artwork" loading="eager">'
-        if artwork else '<div class="cover placeholder" aria-hidden="true">MIRROR TALK</div>'
-    )
     player_html = ""
     if audio_url:
         duration_html = (
-            f'<span class="player-duration">{html_escape(duration_label)}</span>'
-            if duration_label else ""
+            f'<span class="player-duration" data-player-duration>{html_escape(duration_label)}</span>'
+            if duration_label else '<span class="player-duration" data-player-duration></span>'
         )
         player_html = f"""
-      <section class="player-card" id="episode-player" aria-label="Episode audio player">
-        <div class="player-head"><span class="player-label">Listen on this page</span>{duration_html}</div>
-        <audio class="episode-audio" data-episode-audio controls preload="metadata" src="{html_escape(audio_url, quote=True)}" data-track="{html_escape(track_url, quote=True)}">
+      <div class="player-wrap">
+        <audio class="native-audio" data-episode-audio controls preload="metadata" src="{html_escape(audio_url, quote=True)}" data-track="{html_escape(track_url, quote=True)}">
           Your browser cannot play audio here. <a href="{html_escape(primary, quote=True)}">Listen to this episode</a>.
         </audio>
-      </section>"""
+        <div class="player-card" data-player hidden>
+          <button type="button" class="player-play" data-player-toggle aria-label="Play episode">
+            <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+            <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.5v14H7V5Zm6.5 0H17v14h-3.5V5Z"/></svg>
+          </button>
+          <div class="player-body">
+            <div class="player-top">
+              <span class="player-label">Listen on this page</span>
+              <span class="player-time" data-player-time>{html_escape(duration_label or "Episode audio")}</span>
+            </div>
+            <input class="player-seek" type="range" min="0" max="100" step="0.1" value="0" data-player-seek aria-label="Seek in episode" disabled>
+            <div class="player-bottom">
+              <span class="player-current" data-player-current>0:00</span>
+              <div class="player-tools">
+                <button type="button" class="player-tool" data-skip="-15" aria-label="Back 15 seconds">−15s</button>
+                <button type="button" class="player-tool" data-skip="15" aria-label="Forward 15 seconds">+15s</button>
+                <button type="button" class="player-tool" data-speed aria-label="Playback speed">1×</button>
+              </div>
+              {duration_html}
+            </div>
+          </div>
+        </div>
+      </div>"""
+    og_image = (
+        f'<meta property="og:image" content="{html_escape(artwork, quote=True)}">'
+        f'<meta name="twitter:image" content="{html_escape(artwork, quote=True)}">'
+        if artwork else ""
+    )
+    twitter_card = "summary_large_image" if artwork else "summary"
+    category_chip = (
+        f'<span class="chip">{html_escape(category[:40])}</span>' if category else ""
+    )
+    guest_html = (
+        f'<p class="guest-line" itemprop="actor">{html_escape("with " + guest)}</p>' if guest else ""
+    )
+    description_html = (
+        f'<p class="lede" itemprop="description">{html_escape(description)}</p>' if description else ""
+    )
+    duration_meta = (
+        f'<meta itemprop="duration" content="{html_escape(iso_duration, quote=True)}">' if iso_duration else ""
+    )
+    date_meta = (
+        f'<meta itemprop="datePublished" content="{html_escape(release_date, quote=True)}">' if release_date else ""
+    )
     notice = (
-        '<p class="notice" role="status">You are subscribed. Look out for the next Mirror Talk episode.</p>'
+        '<p class="notice subscribe-notice" role="status">You are subscribed. Look out for the next Mirror Talk episode.</p>'
         if subscribed else ""
     )
+    channel_bits = ["Mirror Talk"]
+    if duration_label:
+        channel_bits.append(duration_label)
+    channel_chip = " · ".join(channel_bits)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -458,68 +580,95 @@ def render_listen_page(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,follow">
 <title>{html_escape(title)} | Mirror Talk</title>
-<style>
-:root {{ color-scheme: dark; --ink:#100c14; --card:#1b1421; --cream:#fff6ec; --soft:#e4d4c8; --accent:#ff7846; --gold:#efc27a; }}
-* {{ box-sizing:border-box; }}
-body {{ margin:0; background:radial-gradient(circle at 20% 0%,#3a1b31 0,#100c14 46%); color:var(--cream); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; line-height:1.55; }}
-main {{ max-width:920px; margin:0 auto; padding:40px 20px 64px; }}
-.brand {{ letter-spacing:.2em; font-size:12px; text-transform:uppercase; color:var(--gold); font-weight:700; }}
-.hero {{ display:grid; gap:28px; grid-template-columns:minmax(0,1fr); align-items:center; }}
-@media (min-width:720px) {{ .hero {{ grid-template-columns:260px minmax(0,1fr); }} }}
-.cover {{ width:100%; max-width:280px; aspect-ratio:1/1; object-fit:cover; border-radius:16px; border:1px solid rgba(255,246,236,.16); box-shadow:0 22px 60px rgba(0,0,0,.45); }}
-.cover.placeholder {{ display:flex; align-items:center; justify-content:center; background:linear-gradient(145deg,#4a2539,#1c1322); color:var(--gold); font-weight:800; letter-spacing:.16em; }}
-h1 {{ font-family:Georgia,"Times New Roman",serif; font-size:clamp(30px,5vw,46px); line-height:1.08; margin:10px 0 12px; }}
-.meta {{ color:var(--accent); font-weight:700; font-size:14px; letter-spacing:.08em; text-transform:uppercase; }}
-.desc {{ color:var(--soft); font-size:17px; margin:15px 0 20px; }}
-.player-card {{ margin:0 0 18px; padding:16px; background:rgba(27,20,33,.9); border:1px solid rgba(255,246,236,.16); border-radius:16px; }}
-.player-head {{ display:flex; justify-content:space-between; gap:12px; align-items:center; margin-bottom:10px; }}
-.player-label {{ color:var(--gold); font-size:12px; font-weight:800; letter-spacing:.14em; text-transform:uppercase; }}
-.player-duration {{ color:var(--soft); font-size:13px; }}
-.episode-audio {{ width:100%; display:block; }}
-.actions {{ display:flex; flex-wrap:wrap; gap:10px; margin:0 0 26px; }}
-.button {{ display:inline-flex; min-height:46px; align-items:center; justify-content:center; padding:0 20px; border-radius:999px; background:var(--accent); color:#1a0d12; font-weight:800; text-decoration:none; }}
-.button.secondary {{ background:transparent; color:var(--cream); border:1px solid rgba(255,246,236,.26); }}
-.panel {{ margin-top:34px; padding:24px; background:rgba(27,20,33,.82); border:1px solid rgba(255,246,236,.12); border-radius:18px; }}
-.panel h2 {{ margin:0 0 8px; font-family:Georgia,serif; font-size:26px; }}
-.panel p {{ color:var(--soft); margin:0 0 16px; }}
-form {{ display:grid; gap:10px; }}
-input {{ width:100%; min-height:48px; border-radius:10px; border:1px solid rgba(255,246,236,.22); background:#120d17; color:var(--cream); padding:0 14px; font-size:16px; }}
-.notice {{ background:rgba(255,120,70,.15); border:1px solid rgba(255,120,70,.42); padding:12px 14px; border-radius:10px; margin-bottom:18px; }}
-footer {{ margin-top:32px; color:#b9a9a0; font-size:13px; }}
-</style>
+<meta name="description" content="{html_escape(meta_description, quote=True)}">
+<meta name="theme-color" content="#120c19">
+<link rel="canonical" href="{html_escape(canonical_page, quote=True)}">
+<link rel="icon" type="image/png" href="/static/mirror-talk-logo.png">
+<meta property="og:site_name" content="Mirror Talk: Soulful Conversations">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{html_escape(share_title, quote=True)}">
+<meta property="og:description" content="{html_escape(meta_description, quote=True)}">
+<meta property="og:url" content="{html_escape(canonical_page, quote=True)}">
+<meta name="twitter:card" content="{twitter_card}">
+<meta name="twitter:title" content="{html_escape(share_title, quote=True)}">
+<meta name="twitter:description" content="{html_escape(meta_description, quote=True)}">
+{og_image}
+<link rel="stylesheet" href="/static/listen.css?v=20261223.1">
 </head>
-<body>
-<main>
-  <div class="brand">Mirror Talk · Soulful Conversations</div>
-  <section class="hero">
-    <div>{image_html}</div>
-    <div>
-      <div class="meta">{html_escape(category or "New episode")}</div>
-      <h1>{html_escape(title)}</h1>
-      {f'<div class="meta" style="color:#e4d4c8">with {html_escape(guest)}</div>' if guest else ''}
-      {f'<p class="desc">{html_escape(description)}</p>' if description else ''}
-      {player_html}
-      <div class="actions">
-        {primary_html}
-        {buttons}
-      </div>
+<body class="listen-page" data-episode-id="{episode_id}">
+{ambient_html}
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <a class="brand" href="https://mirrortalkpodcast.com/" target="_blank" rel="noopener">
+    <img src="/static/mirror-talk-logo.png" alt="" width="42" height="42">
+    <span class="brand-copy"><strong>Mirror Talk</strong><small>Soulful Conversations</small></span>
+  </a>
+  <span class="header-chip">{html_escape(channel_chip)}</span>
+</header>
+<main id="main" class="page-shell">
+  <article class="episode-card" itemscope itemtype="https://schema.org/PodcastEpisode">
+    <div class="cover-column">
+      <figure class="cover-frame">{image_html}</figure>
     </div>
-  </section>
-  <section class="panel" aria-labelledby="subscribe-title">
-    {notice}
-    <h2 id="subscribe-title">Never miss a conversation</h2>
-    <p>Get new Mirror Talk episodes and thoughtful notes by email. No spam; unsubscribe any time.</p>
-    <form method="post" action="/api/newsletter/subscribe">
+    <div class="episode-content">
+      <div class="eyebrow-row">
+        <span class="eyebrow">Mirror Talk episode</span>
+        {category_chip}
+      </div>
+      <h1 itemprop="name">{html_escape(title)}</h1>
+      {guest_html}
+      {description_html}
+      {duration_meta}{date_meta}
+      {player_html}
+      <div class="primary-actions">
+        {primary_html}
+        {spotify_primary}
+      </div>
+      <section class="content-block" aria-labelledby="share-heading">
+        <div class="block-heading">
+          <h2 id="share-heading">Share this episode</h2>
+          <span class="field-note">Pass it on to someone who needs it</span>
+        </div>
+        <div class="share-actions">
+          {native_share}
+          {copy_block}
+          {share_buttons}
+        </div>
+        <p class="copy-status" data-copy-status role="status" aria-live="polite"></p>
+      </section>
+      <section class="content-block" aria-labelledby="platforms-heading">
+        <div class="block-heading">
+          <h2 id="platforms-heading">Follow the show</h2>
+        </div>
+        <div class="platforms-actions">
+          {platform_buttons}
+        </div>
+      </section>
+    </div>
+  </article>
+  <section class="subscribe-card" id="subscribe" aria-labelledby="subscribe-title">
+    <div class="subscribe-copy">
+      <span class="eyebrow">Stay close</span>
+      <h2 id="subscribe-title">Never miss a conversation</h2>
+      <p>Get new Mirror Talk episodes and thoughtful notes by email. No spam; unsubscribe any time.</p>
+    </div>
+    <form class="subscribe-form" method="post" action="/api/newsletter/subscribe">
       <input type="hidden" name="episode_id" value="{episode_id}">
       <input type="hidden" name="source" value="listen-page">
       {f'<input type="hidden" name="cta_arm" value="{html_escape(resolved_cta_arm, quote=True)}">' if resolved_cta_arm else ''}
       {f'<input type="hidden" name="campaign" value="{html_escape(resolved_campaign, quote=True)}">' if resolved_campaign else ''}
-      <input type="text" name="name" placeholder="First name (optional)" autocomplete="given-name" maxlength="160">
-      <input type="email" name="email" placeholder="Your email address" autocomplete="email" required maxlength="254">
+      <label class="sr-only" for="subscriber-name">First name</label>
+      <input id="subscriber-name" type="text" name="name" placeholder="First name (optional)" autocomplete="given-name" maxlength="160">
+      <label class="sr-only" for="subscriber-email">Email address</label>
+      <input id="subscriber-email" type="email" name="email" placeholder="Your email address" autocomplete="email" required maxlength="254">
       <button class="button" type="submit">Subscribe by email</button>
     </form>
+    {notice}
   </section>
-  <footer>Mirror Talk: Soulful Conversations · mirrortalkpodcast.com</footer>
+  <footer class="site-footer">
+    <span>Mirror Talk: Soulful Conversations</span>
+    <a href="https://mirrortalkpodcast.com/" target="_blank" rel="noopener">mirrortalkpodcast.com</a>
+  </footer>
 </main>
 <script src="/static/listen.js?v=20261223.1" defer></script>
 </body>

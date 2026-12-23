@@ -11809,7 +11809,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found"})
                 return
             episode_id = int(episode_text)
-            record = self.service.content_amplification.episode_record(episode_id)
+            record = self.service.content_amplification.public_episode_record(episode_id)
             if not record:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Episode not found"})
                 return
@@ -11839,6 +11839,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 cta_arm=listen_cta_arm,
                 campaign=_normalize_text(query.get("utm_campaign"))[:120],
                 episode_url=episode_url,
+                share_url=f"{self.service._public_base_url()}/listen/{episode_id}",
             )
             self._send_html(
                 HTTPStatus.OK, html_payload, visitor_cookie=new_cookie,

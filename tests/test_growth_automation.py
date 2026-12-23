@@ -698,3 +698,66 @@ def test_listen_page_embeds_webplayer_and_redirects_directly_to_spotify(temp_db,
             "SELECT public_episode_url FROM episodes WHERE id=?", (episode["id"],)
         ).fetchone()[0]
     assert stored == canonical
+
+
+def test_listen_page_uses_rss_cover_audio_fallback_and_share_metadata(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "Richard G. Riccardi",
+        "episode_title": "When “They” Become “We”: Faith, Belonging & 33 Places of Worship (with Richard G. Riccardi)",
+        "category": "Faith",
+        "release_status": "released",
+        "production_status": "released",
+    })
+    canonical = "https://open.spotify.com/episode/5eELRFVURCjmwJ6WQQKKPI"
+    artwork = "https://example.com/rss-cover.jpg"
+    audio = "https://anchor.fm/s/261b1464/podcast/play/127618409/episode.mp3"
+    with temp_db._connect() as conn:
+        conn.execute(
+            "UPDATE episodes SET public_episode_url=? WHERE id=?",
+            (canonical, episode["id"]),
+        )
+        conn.execute(
+            """INSERT INTO rss_feed_items
+               (feed_url, item_key, guid, title, normalized_title, published_at, link,
+                enclosure_url, artwork_url, duration_seconds, description, content_hash,
+                first_seen_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+            (
+                "https://anchor.fm/s/test/podcast/rss", "fallback-key", "fallback-guid",
+                "When “They” Become “We”: Faith, Belonging & 33 Places of Worship",
+                "when they become we faith belonging 33 places of worship",
+                "2026-10-20T03:00:00Z", canonical, audio, artwork, 3082,
+                "A journey through 33 places of worship and what belonging really means.",
+                "fallback-hash",
+            ),
+        )
+        conn.commit()
+    browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36"
+    with running_server(temp_db.db_path) as base_url:
+        response = requests.get(
+            f"{base_url}/listen/{episode['id']}",
+            headers={"User-Agent": browser},
+            timeout=10,
+        )
+    assert response.status_code == 200
+    html = response.text
+    assert f'<img class="cover" src="{artwork}"' in html
+    assert f'<audio class="native-audio" data-episode-audio controls preload="metadata" src="{audio}"' in html
+    assert '<link rel="stylesheet" href="/static/listen.css?v=' in html
+    assert '<meta property="og:image" content="https://example.com/rss-cover.jpg">' in html
+    assert '<meta name="twitter:card" content="summary_large_image">' in html
+    assert '<meta property="og:title"' in html
+    assert '<link rel="canonical" href="' in html and f"/listen/{episode['id']}" in html
+    assert "data-player-toggle" in html and "data-player-seek" in html
+    assert 'data-skip="-15"' in html and 'data-speed' in html
+    assert "data-copy-url" in html
+    assert "https://twitter.com/intent/tweet?" in html
+    assert "https://www.facebook.com/sharer/sharer.php?" in html
+    assert "https://www.linkedin.com/sharing/share-offsite/?" in html
+    assert "https://wa.me/?" in html
+    assert "mailto:?" in html
+    assert "A journey through 33 places of worship" in html
+    assert "with Richard G. Riccardi" in html
+    csp = response.headers["Content-Security-Policy"]
+    assert "style-src 'self' 'unsafe-inline'" in csp

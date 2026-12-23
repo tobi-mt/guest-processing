@@ -559,6 +559,42 @@ class ContentAmplification:
     def episode_record(self, episode_id: int) -> Optional[Dict[str, Any]]:
         return self._episode_records([int(episode_id)]).get(int(episode_id))
 
+    def public_episode_record(self, episode_id: int) -> Optional[Dict[str, Any]]:
+        """Episode record with any missing RSS artwork/audio filled from the feed cache."""
+        record = self.episode_record(episode_id)
+        if not record:
+            return None
+        if (
+            record.get("audio_enclosure_url")
+            and record.get("rss_artwork_url")
+            and record.get("published_description")
+        ):
+            return record
+        link = _text(record.get("public_episode_url")) or _text(record.get("show_notes_url"))
+        if not link:
+            return record
+        try:
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    """SELECT enclosure_url, artwork_url, description, duration_seconds
+                       FROM rss_feed_items WHERE link = ? LIMIT 1""",
+                    (link,),
+                ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if not row:
+            return record
+        if not record.get("audio_enclosure_url") and row["enclosure_url"]:
+            record["audio_enclosure_url"] = str(row["enclosure_url"])
+        if not record.get("rss_artwork_url") and row["artwork_url"]:
+            record["rss_artwork_url"] = str(row["artwork_url"])
+        if not record.get("published_description") and row["description"]:
+            record["published_description"] = str(row["description"])
+        if not record.get("rss_duration_seconds") and row["duration_seconds"]:
+            record["rss_duration_seconds"] = row["duration_seconds"]
+        return record
+
     PAGE_CONTEXT_TTL_SECONDS = 7 * 24 * 60 * 60
     PAGE_CONTEXT_ERROR_TTL_SECONDS = 2 * 60 * 60
 
