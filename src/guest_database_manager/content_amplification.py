@@ -2725,14 +2725,25 @@ class ContentAmplification:
 
         def compact_post(cta: str, tag_text: str, limit: int) -> str:
             body_sentences = _raw_sentences(body) if body else []
-            first_sentence = body_sentences[0].strip() if body_sentences else ""
             fixed = " ".join(part for part in (cta, tag_text) if part)
             available = limit - len(hook) - 1 - len(fixed) - (1 if fixed else 0)
             candidates = []
-            if first_sentence and available >= 35:
-                fitted = _fit_sentence_to_limit(first_sentence, available)
-                if fitted:
-                    candidates.append(" ".join([hook, fitted, fixed]).strip())
+            if available >= 35:
+                hook_key = plain_line(hook).casefold().rstrip(" .!?…")
+                for sentence in body_sentences:
+                    key = plain_line(sentence).casefold().rstrip(" .!?…")
+                    if (
+                        not key
+                        or key == hook_key
+                        or key.startswith(hook_key)
+                        or hook_key.startswith(key)
+                        or key in fixed.casefold()
+                    ):
+                        continue
+                    fitted = _fit_sentence_to_limit(sentence, available)
+                    if fitted:
+                        candidates.append(" ".join([hook, fitted, fixed]).strip())
+                        break
             if credit:
                 candidates.append(" ".join(part for part in (hook, credit, cta, tag_text) if part))
             candidates.append(" ".join(part for part in (hook, cta, tag_text) if part))
@@ -2747,10 +2758,7 @@ class ContentAmplification:
         )
         bluesky = compact_post(bluesky_cta, tags("bluesky"), caption_limit("bluesky"))
 
-        x_cta = (
-            f"Listen + subscribe for episode alerts: {link_x}"
-            if subscribe_cta else f"Listen: {link_x}"
-        )
+        x_cta = f"Listen: {link_x}"
         x_thread = compact_post(x_cta, "", caption_limit("x"))
 
         youtube_cta = (

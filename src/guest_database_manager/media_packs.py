@@ -77,11 +77,11 @@ MEDIA_PACKS: Dict[str, Dict[str, Any]] = {
         visual_note="Single 1.91:1 cover card for the Company Page feed; one clear link.",
     ),
     "x": _pack(
-        "X", format="carousel", size=(1200, 675), slide_count=4,
-        caption_limit=280, hashtag_count=1, link_strategy="inline",
+        "X", format="single_image", size=(1200, 675), slide_count=1,
+        caption_limit=280, hashtag_count=0, link_strategy="inline",
         cta_label="Listen now",
         cta_alt="Listen to the full Mirror Talk conversation.",
-        visual_note="16:9 four-image pack kept inside the 280-character post budget.",
+        visual_note="Single 16:9 editorial cover card; no carousel, swipe cues or extra action slides.",
     ),
     "bluesky": _pack(
         "Bluesky", format="carousel", size=(1200, 675), slide_count=4,

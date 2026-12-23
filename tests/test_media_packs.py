@@ -27,6 +27,9 @@ def test_media_pack_catalog_covers_connected_and_missing_platforms():
     assert media_pack("tiktok")["size"] == (1080, 1920)
     assert media_pack("linkedin")["slide_count"] == 1
     assert media_pack("pinterest")["slide_count"] == 1
+    assert media_pack("x")["format"] == "single_image"
+    assert media_pack("x")["slide_count"] == 1
+    assert media_pack("x")["hashtag_count"] == 0
     assert media_pack("reddit")["hashtag_count"] == 0
     assert media_pack("missing-platform")["label"] == "Instagram"
     brief = media_pack_brief("mastodon")
@@ -87,6 +90,50 @@ def test_missing_platform_drafts_are_tailored_and_within_limits(temp_db):
     assert "Tumblr" not in drafts["tumblr"]
 
 
+def test_x_draft_does_not_repeat_the_hook_as_its_own_follow_up(temp_db):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    hook = (
+        "What if becoming whole requires you to release some of the identities, "
+        "beliefs and versions of yourself that once made you feel safe?"
+    )
+    description = (
+        f"{hook} Ego can hide inside spiritual certainty, making the need to be "
+        "right worth examining. Cristine Hull invites listeners to return to neutrality."
+    )
+    episode = service.create_episode({
+        "guest_name": "Cristine Hull",
+        "episode_title": hook,
+        "published_title": hook,
+        "category": "Spiritual Growth",
+        "published_description": description,
+        "release_status": "released",
+        "production_status": "released",
+    })
+    drafts = service.content_amplification._drafts(
+        {"id": episode["id"], "published_description": description},
+        {"summary": "A conversation about spiritual awakening and surrender."},
+        title=hook,
+        guest_name="Cristine Hull",
+        category="Spiritual Growth",
+        activity=None,
+        median_activity=0.0,
+        links={
+            "x": (
+                "https://go.mirrortalkpodcast.com/r/amplify?"
+                f"episode={episode['id']}&platform=x"
+            )
+        },
+    )
+    draft = drafts["x"]
+    assert draft.count("What if becoming whole") == 1
+    assert len(draft) <= media_pack("x")["caption_limit"]
+    assert "http" not in draft.split("Listen:", 1)[0]
+    assert draft.index("Listen:") < draft.index("https://")
+    assert "#" not in draft
+
+
 def test_media_pack_manifest_and_single_vs_carousel_rendering(temp_db):
     from guest_database_manager.web_interface import GuestWebService
 
@@ -105,6 +152,14 @@ def test_media_pack_manifest_and_single_vs_carousel_rendering(temp_db):
     assert mastodon["media_pack"]["size"] == [1200, 675]
     assert mastodon["slides"][0]["kind"] == "cover"
     assert mastodon["slides"][-1]["label"] == "Boost & listen"
+
+    x_manifest = service.content_amplification.carousel_manifest(episode["id"], "x")
+    assert x_manifest["slide_count"] == 1
+    assert x_manifest["slides"][0]["kind"] == "cover"
+    assert "swipe" not in x_manifest["slides"][0]["alt_text"].casefold()
+    x_slides = service.content_amplification.publish_slides(episode["id"], "x")
+    assert len(x_slides) == 1
+    assert Image.open(BytesIO(x_slides[0]["png"])).size == (1200, 675)
 
     reddit = service.content_amplification.carousel_manifest(episode["id"], "reddit")
     assert reddit["slide_count"] == 1
