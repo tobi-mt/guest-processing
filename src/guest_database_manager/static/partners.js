@@ -33,6 +33,75 @@
     const reasons = (item.recommendation || {}).reasons || [];
     return reasons.length ? `<ul class="partner-reason-list">${reasons.map((reason) => `<li>${escape(reason)}</li>`).join('')}</ul>` : '';
   };
+  let workflowStatusTimer = null;
+  function setWorkflowStatus(message, state = 'busy') {
+    const target = $('#partner-workflow-status');
+    const label = $('#partner-workflow-status-text');
+    if (!target || !label) return;
+    if (workflowStatusTimer) clearTimeout(workflowStatusTimer);
+    label.textContent = message || '';
+    target.dataset.state = state;
+    target.hidden = !message;
+    target.setAttribute('aria-busy', String(state === 'busy'));
+    if (state !== 'busy' && message) {
+      workflowStatusTimer = setTimeout(() => {
+        if (target.dataset.state === state) target.hidden = true;
+      }, state === 'error' ? 12000 : 6000);
+    }
+  }
+  function setButtonBusy(button, busy, busyLabel = '') {
+    if (!button) return;
+    if (busy) {
+      if (!button.dataset.originalLabel) button.dataset.originalLabel = button.textContent.trim();
+      button.disabled = true;
+      button.classList.add('is-busy');
+      button.setAttribute('aria-busy', 'true');
+      if (busyLabel) button.textContent = busyLabel;
+    } else {
+      button.disabled = false;
+      button.classList.remove('is-busy');
+      button.removeAttribute('aria-busy');
+      if (button.dataset.originalLabel) {
+        button.textContent = button.dataset.originalLabel;
+        delete button.dataset.originalLabel;
+      }
+    }
+  }
+  function setCardBusy(card, busy) {
+    card?.classList.toggle('is-working', Boolean(busy));
+    if (card) card.setAttribute('aria-busy', String(Boolean(busy)));
+  }
+  const nextStepMessages = {
+    'select-best-contact': {button: 'Selecting recipient…', status: 'Saving the best recipient candidate and refreshing the fit score…', success: 'Recipient selected and fit refreshed.'},
+    automate: {button: 'Researching…', status: 'Finding public sources and recipient candidates… this can take a few seconds.', success: 'Research complete — sources, candidates, and fit refreshed.'},
+    'research-contact': {button: 'Verifying recipient…', status: 'Researching the recipient’s public profile from public sources…', success: 'Recipient research saved.'},
+    draft: {button: 'Generating variants…', status: 'Generating three pitch variants from the verified evidence…', success: 'Three pitch variants are ready — compare and select one.', focusSelector: '.pitch-variant'},
+  };
+  function clickActionFor(button) {
+    if (button.dataset.review) return {url: `/api/partner-pitches/${button.dataset.review}/review`, body: JSON.stringify({decision: button.dataset.decision}), busy: 'Saving…', status: 'Saving the review decision…', success: 'Review decision saved.'};
+    if (button.dataset.researchContact) return {url: `/api/partners/${button.dataset.researchContact}/research-contact`, body: '{}', busy: 'Verifying…', status: 'Researching the recipient’s public profile…', success: 'Recipient research saved.'};
+    if (button.dataset.automate) return {url: `/api/partners/${button.dataset.automate}/automate`, body: '{}', busy: 'Researching…', status: 'Enriching public sources and finding recipients… this can take a few seconds.', success: 'Research complete — sources and candidates refreshed.'};
+    if (button.dataset.analyze) return {url: `/api/partners/${button.dataset.analyze}/analyze`, body: '{}', busy: 'Refreshing fit…', status: 'Refreshing the fit score and strategy from current evidence…', success: 'Fit score refreshed.'};
+    if (button.dataset.selectContact) return {url: `/api/partners/${button.dataset.selectContact}/select-contact`, body: JSON.stringify({candidate_id: Number(button.dataset.candidate)}), busy: 'Choosing…', status: 'Saving this recipient and refreshing the fit score…', success: 'Recipient saved and fit refreshed.'};
+    if (button.dataset.selectBestContact) return {url: `/api/partners/${button.dataset.selectBestContact}/select-best-contact`, body: '{}', busy: 'Choosing…', status: 'Saving the best recipient candidate and refreshing the fit score…', success: 'Recipient saved and fit refreshed.'};
+    if (button.dataset.selectDraft) return {url: `/api/partner-pitches/${button.dataset.selectDraft}/select`, body: '{}', busy: 'Selecting…', status: 'Selecting this variant and preparing the final send preview…', success: 'Variant selected — the final send preview is ready below.', focusSelector: '.final-pitch-preview'};
+    if (button.dataset.approveHandoff) return {url: `/api/partner-pitches/${button.dataset.approveHandoff}/approve-handoff`, body: '{}', busy: 'Approving…', status: 'Approving this pitch and queueing the email in the outbox…', success: 'Email approved and queued in the reliable outbox.', focusSelector: '.final-pitch-preview'};
+    if (button.dataset.handoff) return {url: `/api/partner-pitches/${button.dataset.handoff}/handoff`, body: '{}', busy: 'Queueing…', status: 'Queueing the approved email in the outbox…', success: 'Approved email queued in the reliable outbox.'};
+    if (button.dataset.outcome) {
+      const select = document.querySelector(`[data-outcome-select="${button.dataset.outcome}"]`);
+      return {url: `/api/partners/${button.dataset.outcome}/outcomes`, body: JSON.stringify({outcome: select?.value || 'contacted', pitch_draft_id: Number(button.dataset.pitch)}), busy: 'Saving…', status: 'Saving the outreach outcome…', success: 'Outreach outcome saved.'};
+    }
+    return null;
+  }
+  function formActionFor(form) {
+    if (form.dataset.draftEditForm) return {url: `/api/partner-pitches/${form.dataset.draftEditForm}/edit`, busy: 'Saving edits…', status: 'Saving your draft edits…', success: 'Draft edits saved.'};
+    if (form.dataset.pitchGenerateForm) return {url: `/api/partners/${form.dataset.pitchGenerateForm}/draft`, busy: 'Generating variants…', status: 'Generating three pitch variants from the verified evidence…', success: 'Three pitch variants are ready — compare and select one.', focusSelector: '.pitch-variant'};
+    const id = form.dataset.contactForm || form.dataset.contactResearchForm || form.dataset.evidenceForm;
+    if (!id) return null;
+    if (form.dataset.contactForm) return {url: `/api/partners/${id}/contact`, busy: 'Saving recipient…', status: 'Saving the recipient and refreshing the fit score…', success: 'Recipient saved and fit refreshed.'};
+    if (form.dataset.contactResearchForm) return {url: `/api/partners/${id}/contact-research`, busy: 'Saving research…', status: 'Saving recipient research and refreshing the fit score…', success: 'Recipient research saved.'};
+    return {url: `/api/partners/${id}/evidence`, busy: 'Adding source…', status: 'Adding the independent source and refreshing the fit score…', success: 'Independent source saved and fit refreshed.'};
+  }
   function setActiveStage(stage) {
     activeStage = stage;
     document.querySelectorAll('[data-stage-filter]').forEach((button) => {
@@ -114,7 +183,6 @@
     const card = document.querySelector(`[data-prospect-id="${id}"]`);
     if (!card) return;
     card.querySelector('.partner-workflow').open = true;
-    card.scrollIntoView({block:'start', behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
   }
   function renderNextAction(prospects) {
     const target = $('#partner-next-action');
@@ -145,10 +213,14 @@
     target.innerHTML = `<div><p class="eyebrow">Next best action · ${escape(stageLabel[stage])}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(why)}</p><p class="field-hint">${escape(fit)}${escape(item.research_summary || 'Research is still being gathered.')}</p></div><div class="partner-next-actions"><button class="primary-button" type="button" data-next-step="${item.id}" data-next-action="${step.action}">${escape(step.label)}</button><button class="ghost-button" type="button" data-skip-next="${item.id}">Skip for now</button></div>`;
   }
   async function runNextStep(button, prospectId, action) {
-    const originalLabel = button.textContent;
+    if (action === 'open') { revealProspect(prospectId); return; }
+    if (button?.disabled) return;
+    const config = nextStepMessages[action] || {button: 'Working…', status: 'Working on this partner…', success: 'Next step completed.'};
+    const card = button?.closest('.partner-card') || document.querySelector(`[data-prospect-id="${prospectId}"]`);
+    setButtonBusy(button, true, config.button);
+    setCardBusy(card, true);
+    setWorkflowStatus(config.status, 'busy');
     try {
-      button.disabled = true;
-      button.textContent = 'Working…';
       if (action === 'select-best-contact') await request(`/api/partners/${prospectId}/select-best-contact`, {method:'POST', body:'{}'});
       else if (action === 'automate') await request(`/api/partners/${prospectId}/automate`, {method:'POST', body:'{}'});
       else if (action === 'research-contact') await request(`/api/partners/${prospectId}/research-contact`, {method:'POST', body:'{}'});
@@ -157,20 +229,61 @@
         if (!templateId) { revealProspect(prospectId); return; }
         await request(`/api/partners/${prospectId}/draft`, {method:'POST', body:JSON.stringify({template_id: templateId, tone:'warm'})});
       } else { revealProspect(prospectId); return; }
-      $('#message').textContent = 'Next step completed.';
-      await load();
-      revealProspect(prospectId);
+      $('#message').textContent = config.success;
+      setWorkflowStatus(config.success, 'success');
+      await reloadAndReveal(prospectId, {clearFilters:false, focusSelector: config.focusSelector || ''});
     } catch (error) {
       $('#message').textContent = error.message;
+      setWorkflowStatus(error.message, 'error');
     } finally {
-      button.disabled = false;
-      button.textContent = originalLabel;
+      setCardBusy(card, false);
+      if (button?.isConnected) setButtonBusy(button, false);
     }
   }
-  async function reloadAndReveal(prospectId, {clearFilters = false} = {}) {
-    if (clearFilters) showAllPartners();
+  async function reloadAndReveal(prospectId, {clearFilters = false, focusSelector = ''} = {}) {
+    const anchorBefore = prospectId ? document.querySelector(`[data-prospect-id="${prospectId}"]`) : null;
+    const anchorTopBefore = anchorBefore ? anchorBefore.getBoundingClientRect().top : null;
+    const scrollY = window.scrollY;
+    const scrollX = window.scrollX;
+    if (clearFilters && !prospectId) showAllPartners();
     await load();
+    let card = prospectId ? document.querySelector(`[data-prospect-id="${prospectId}"]`) : null;
+    if (card && card.hidden && clearFilters) {
+      // Keep search/type filters if possible; only clear the stage/recipient view that hides the active card.
+      setActiveStage('all');
+      if ($('#partner-recipient-filter')) $('#partner-recipient-filter').value = '';
+      filterProspects();
+      card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
+      if (card && card.hidden) {
+        showAllPartners();
+        card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
+      }
+    }
     if (prospectId) revealProspect(prospectId);
+    if (card && !card.hidden && anchorTopBefore !== null) {
+      const delta = card.getBoundingClientRect().top - anchorTopBefore;
+      if (Math.abs(delta) <= 600) {
+        // Keep the active card anchored on screen even if panels above change height.
+        window.scrollBy(0, delta);
+      } else {
+        window.scrollTo({top: scrollY, left: scrollX, behavior: 'auto'});
+        const rect = card.getBoundingClientRect();
+        if (rect.bottom <= 80 || rect.top >= window.innerHeight - 80) {
+          card.scrollIntoView({block: 'nearest', behavior: 'auto'});
+        }
+      }
+    } else {
+      window.scrollTo({top: scrollY, left: scrollX, behavior: 'auto'});
+    }
+    if (focusSelector && card && !card.hidden) {
+      const focusTarget = card.querySelector(focusSelector);
+      if (focusTarget) {
+        const rect = focusTarget.getBoundingClientRect();
+        if (rect.top < 80 || rect.top > window.innerHeight - 100) {
+          focusTarget.scrollIntoView({block: 'nearest', behavior: 'auto'});
+        }
+      }
+    }
   }
   async function request(url, options = {}) {
     const response = await fetch(url, {...options, headers: {'Content-Type':'application/json','X-CSRF-Token':csrf(), ...(options.headers || {})}});
@@ -327,35 +440,158 @@
     if (!button) return;
     await runNextStep(button, button.dataset.nextStep, button.dataset.nextAction);
   });
-  $('#suggestions').addEventListener('click', async (event) => { const button = event.target.closest('[data-import]'); if (!button) return; try { button.disabled = true; const result = await request(`/api/partners/suggestions/${button.dataset.import}/import`, {method:'POST', body:'{}'}); $('#message').textContent = 'Suggestion imported for review.'; await reloadAndReveal(result.id, {clearFilters:true}); } catch (error) { $('#message').textContent = error.message; button.disabled = false; } });
-  $('#prospects').addEventListener('submit', async (event) => { const form = event.target; const id = form.dataset.contactForm || form.dataset.contactResearchForm || form.dataset.evidenceForm; const draftId = form.dataset.draftEditForm; const generateId = form.dataset.pitchGenerateForm; if (!id && !draftId && !generateId) return; event.preventDefault(); const prospectId = form.closest('.partner-card')?.dataset.prospectId; try { if (draftId) await request(`/api/partner-pitches/${draftId}/edit`, {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))}); else if (generateId) await request(`/api/partners/${generateId}/draft`, {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))}); else { const suffix = form.dataset.contactForm ? 'contact' : form.dataset.contactResearchForm ? 'contact-research' : 'evidence'; await request(`/api/partners/${id}/${suffix}`, {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))}); } $('#message').textContent = 'Partner workflow saved.'; await reloadAndReveal(prospectId, {clearFilters:true}); } catch (error) { $('#message').textContent = error.message; } });
-  $('#prospects').addEventListener('click', async (event) => { const button = event.target.closest('[data-next-step], [data-review], [data-outcome], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-best-contact], [data-select-draft], [data-approve-handoff], [data-handoff]'); if (!button) return; const prospectId = button.closest('.partner-card')?.dataset.prospectId; if (button.dataset.nextStep) { await runNextStep(button, button.dataset.nextStep, button.dataset.nextAction); return; } try { button.disabled = true; if (button.dataset.review) await request(`/api/partner-pitches/${button.dataset.review}/review`, {method:'POST', body:JSON.stringify({decision:button.dataset.decision})}); else if (button.dataset.researchContact) await request(`/api/partners/${button.dataset.researchContact}/research-contact`, {method:'POST', body:'{}'}); else if (button.dataset.automate) await request(`/api/partners/${button.dataset.automate}/automate`, {method:'POST', body:'{}'}); else if (button.dataset.analyze) await request(`/api/partners/${button.dataset.analyze}/analyze`, {method:'POST', body:'{}'}); else if (button.dataset.selectContact) await request(`/api/partners/${button.dataset.selectContact}/select-contact`, {method:'POST', body:JSON.stringify({candidate_id:Number(button.dataset.candidate)})}); else if (button.dataset.selectBestContact) await request(`/api/partners/${button.dataset.selectBestContact}/select-best-contact`, {method:'POST', body:'{}'}); else if (button.dataset.selectDraft) await request(`/api/partner-pitches/${button.dataset.selectDraft}/select`, {method:'POST', body:'{}'}); else if (button.dataset.approveHandoff) await request(`/api/partner-pitches/${button.dataset.approveHandoff}/approve-handoff`, {method:'POST', body:'{}'}); else if (button.dataset.handoff) await request(`/api/partner-pitches/${button.dataset.handoff}/handoff`, {method:'POST', body:'{}'}); else { const outcome = $(`[data-outcome-select="${button.dataset.outcome}"]`).value; await request(`/api/partners/${button.dataset.outcome}/outcomes`, {method:'POST', body:JSON.stringify({outcome, pitch_draft_id:Number(button.dataset.pitch)})}); } $('#message').textContent = 'Partner workflow updated.'; const changesStage = button.dataset.selectContact || button.dataset.selectBestContact || button.dataset.researchContact || button.dataset.selectDraft || button.dataset.approveHandoff || button.dataset.handoff; await reloadAndReveal(prospectId, {clearFilters:Boolean(changesStage)}); } catch (error) { $('#message').textContent = error.message; button.disabled = false; } });
-  $('#prospect-form').addEventListener('submit', async (event) => { event.preventDefault(); const target = event.currentTarget; const form = new FormData(target); try { const result = await request('/api/partners', {method:'POST', body:JSON.stringify(Object.fromEntries(form))}); $('#message').textContent = 'Research record created.'; target.reset(); await reloadAndReveal(result.id, {clearFilters:true}); } catch (error) { $('#message').textContent = error.message; } });
+  $('#suggestions').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-import]');
+    if (!button || button.disabled) return;
+    setButtonBusy(button, true, 'Importing…');
+    setWorkflowStatus('Importing the research suggestion for review…', 'busy');
+    try {
+      const result = await request(`/api/partners/suggestions/${button.dataset.import}/import`, {method:'POST', body:'{}'});
+      $('#message').textContent = 'Suggestion imported for review.';
+      setWorkflowStatus('Suggestion imported for review.', 'success');
+      await reloadAndReveal(result.id, {clearFilters:true});
+    } catch (error) {
+      $('#message').textContent = error.message;
+      setWorkflowStatus(error.message, 'error');
+    } finally {
+      if (button.isConnected) setButtonBusy(button, false);
+    }
+  });
+  $('#prospects').addEventListener('submit', async (event) => {
+    const form = event.target;
+    const id = form.dataset.contactForm || form.dataset.contactResearchForm || form.dataset.evidenceForm;
+    const draftId = form.dataset.draftEditForm;
+    const generateId = form.dataset.pitchGenerateForm;
+    if (!id && !draftId && !generateId) return;
+    event.preventDefault();
+    if (form.dataset.submitting === 'true') return;
+    const action = formActionFor(form);
+    if (!action) return;
+    const prospectId = form.closest('.partner-card')?.dataset.prospectId;
+    const submitButton = form.querySelector('button');
+    const card = form.closest('.partner-card');
+    form.dataset.submitting = 'true';
+    setButtonBusy(submitButton, true, action.busy);
+    setCardBusy(card, true);
+    setWorkflowStatus(action.status, 'busy');
+    try {
+      await request(action.url, {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))});
+      $('#message').textContent = action.success;
+      setWorkflowStatus(action.success, 'success');
+      await reloadAndReveal(prospectId, {clearFilters:false, focusSelector: action.focusSelector || ''});
+    } catch (error) {
+      $('#message').textContent = error.message;
+      setWorkflowStatus(error.message, 'error');
+      setCardBusy(card, false);
+      if (submitButton?.isConnected) setButtonBusy(submitButton, false);
+    } finally {
+      delete form.dataset.submitting;
+    }
+  });
+  $('#prospects').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-next-step], [data-review], [data-outcome], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-best-contact], [data-select-draft], [data-approve-handoff], [data-handoff]');
+    if (!button || button.disabled) return;
+    const prospectId = button.closest('.partner-card')?.dataset.prospectId;
+    if (button.dataset.nextStep) {
+      await runNextStep(button, button.dataset.nextStep, button.dataset.nextAction);
+      return;
+    }
+    const action = clickActionFor(button);
+    if (!action) return;
+    const card = button.closest('.partner-card');
+    setButtonBusy(button, true, action.busy);
+    setCardBusy(card, true);
+    setWorkflowStatus(action.status, 'busy');
+    try {
+      await request(action.url, {method:'POST', body:action.body});
+      $('#message').textContent = action.success;
+      setWorkflowStatus(action.success, 'success');
+      const changesStage = button.dataset.selectContact || button.dataset.selectBestContact || button.dataset.researchContact || button.dataset.selectDraft || button.dataset.approveHandoff || button.dataset.handoff;
+      await reloadAndReveal(prospectId, {clearFilters:Boolean(changesStage), focusSelector: action.focusSelector || ''});
+    } catch (error) {
+      $('#message').textContent = error.message;
+      setWorkflowStatus(error.message, 'error');
+      setCardBusy(card, false);
+      if (button.isConnected) setButtonBusy(button, false);
+    }
+  });
+  $('#prospect-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const target = event.currentTarget;
+    const form = new FormData(target);
+    const submitButton = target.querySelector('button');
+    setButtonBusy(submitButton, true, 'Creating record…');
+    setWorkflowStatus('Creating the partner research record…', 'busy');
+    try {
+      const result = await request('/api/partners', {method:'POST', body:JSON.stringify(Object.fromEntries(form))});
+      $('#message').textContent = 'Research record created.';
+      setWorkflowStatus('Research record created — opening it in the review queue.', 'success');
+      target.reset();
+      await reloadAndReveal(result.id, {clearFilters:true});
+    } catch (error) {
+      $('#message').textContent = error.message;
+      setWorkflowStatus(error.message, 'error');
+      if (submitButton?.isConnected) setButtonBusy(submitButton, false);
+    }
+  });
   $('#partner-search').addEventListener('input', filterProspects);
   $('#partner-sort')?.addEventListener('change', () => filterProspects());
   $('#partner-type-filter')?.addEventListener('change', () => filterProspects());
   $('#partner-recipient-filter')?.addEventListener('change', () => filterProspects());
   $('#partner-engine-run')?.addEventListener('click', async () => {
     const button = $('#partner-engine-run');
-    button.disabled = true;
-    button.textContent = 'Autopilot running…';
+    setButtonBusy(button, true, 'Autopilot running…');
     $('#message').textContent = 'Autopilot started. Researching sources and preparing review items…';
+    setWorkflowStatus('Autopilot is researching sources and preparing review items… this can take a moment.', 'busy');
     try {
       const result = await request('/api/partners/engine/run', {method:'POST', body:'{}'});
       if (result.status === 'running') {
         $('#message').textContent = 'Autopilot is already running.';
+        setWorkflowStatus('Autopilot is already running — waiting for the current cycle to finish…', 'busy');
       }
       await pollEngine();
       $('#message').textContent = 'Autopilot finished. Review the new evidence, recipients, and drafts below.';
+      setWorkflowStatus('Autopilot finished — review the updated evidence, recipients, and drafts.', 'success');
     } catch (error) {
       $('#message').textContent = error.message;
+      setWorkflowStatus(error.message, 'error');
     } finally {
-      button.disabled = false;
-      button.textContent = 'Run autopilot now';
+      if (button?.isConnected) setButtonBusy(button, false);
     }
   });
-  $('#partner-stage-filters').addEventListener('click', (event) => { const button = event.target.closest('[data-stage-filter]'); if (!button) return; setActiveStage(button.dataset.stageFilter); filterProspects({revealStage:true}); $('#partner-review-queue').scrollIntoView({block:'start'}); });
+  $('#partner-stage-filters').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-stage-filter]');
+    if (!button) return;
+    setActiveStage(button.dataset.stageFilter);
+    filterProspects({revealStage:true});
+    $('#partner-review-queue').scrollIntoView({block:'start'});
+  });
   $('#clear-partner-filters').addEventListener('click', showAllPartners);
-  $('#apollo-import-form').addEventListener('submit', async (event) => { event.preventDefault(); const target = event.currentTarget; const file = target.elements.apollo_csv.files[0]; if (!file) return; const summary = $('#apollo-import-summary'); try { const csvText = await file.text(); const preview = await request('/api/partners/apollo-import/preview', {method:'POST', body:JSON.stringify({csv_text:csvText})}); summary.textContent = `${preview.usable_contacts} usable contacts across ${preview.organisations} organisations; ${preview.high_confidence} high-confidence and ${preview.catch_all} catch-all addresses.`; if (!window.confirm(`Import Apollo contacts?\n\n${preview.usable_contacts} candidates across ${preview.organisations} organisations.\n${preview.catch_all} catch-all addresses will be marked medium confidence.\nNo recipient will be selected and no email will be sent.`)) return; const result = await request('/api/partners/apollo-import', {method:'POST', body:JSON.stringify({csv_text:csvText})}); summary.textContent = `Imported ${result.added_candidates} candidates and created ${result.created_prospects} research records; ${result.skipped} duplicates or suppressed contacts skipped.`; target.reset(); await load(); } catch (error) { summary.textContent = error.message; } });
+  $('#apollo-import-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const target = event.currentTarget;
+    const file = target.elements.apollo_csv.files[0];
+    if (!file) return;
+    const summary = $('#apollo-import-summary');
+    const submitButton = target.querySelector('button');
+    try {
+      const csvText = await file.text();
+      const preview = await request('/api/partners/apollo-import/preview', {method:'POST', body:JSON.stringify({csv_text:csvText})});
+      summary.textContent = `${preview.usable_contacts} usable contacts across ${preview.organisations} organisations; ${preview.high_confidence} high-confidence and ${preview.catch_all} catch-all addresses.`;
+      if (!window.confirm(`Import Apollo contacts?\n\n${preview.usable_contacts} candidates across ${preview.organisations} organisations.\n${preview.catch_all} catch-all addresses will be marked medium confidence.\nNo recipient will be selected and no email will be sent.`)) return;
+      setButtonBusy(submitButton, true, 'Importing…');
+      setWorkflowStatus('Importing Apollo candidates for review…', 'busy');
+      const result = await request('/api/partners/apollo-import', {method:'POST', body:JSON.stringify({csv_text:csvText})});
+      summary.textContent = `Imported ${result.added_candidates} candidates and created ${result.created_prospects} research records; ${result.skipped} duplicates or suppressed contacts skipped.`;
+      setWorkflowStatus('Apollo contacts imported for review.', 'success');
+      target.reset();
+      await load();
+    } catch (error) {
+      summary.textContent = error.message;
+      setWorkflowStatus(error.message, 'error');
+    } finally {
+      if (submitButton?.isConnected) setButtonBusy(submitButton, false);
+    }
+  });
   load().catch((error) => { $('#suggestions').textContent = `Could not load research suggestions: ${error.message}`; $('#prospects').textContent = `Could not load prospects: ${error.message}`; });
 })();
