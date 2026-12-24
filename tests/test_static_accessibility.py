@@ -120,7 +120,7 @@ def test_partner_async_submit_handlers_retain_the_form_reference() -> None:
 
     assert javascript.count("const target = event.currentTarget;") == 2
     assert "event.currentTarget.reset()" not in javascript
-    assert 'partners.js?v=20261224.5' in html
+    assert 'partners.js?v=20261225.1' in html
 
 
 def test_intake_continue_uses_immediate_browser_validation_feedback() -> None:
@@ -560,8 +560,8 @@ def test_partner_recipient_filter_reveals_actions_and_preserves_selected_recipie
     assert "setButtonBusy" in javascript
     assert "button.is-busy" in (STATIC_ROOT / "partners.css").read_text(encoding="utf-8")
     assert "card.scrollIntoView({block:'start', behavior:window.matchMedia" not in javascript
-    assert "partners.css?v=20261224.4" in html
-    assert "partners.js?v=20261224.5" in html
+    assert "partners.css?v=20261225.1" in html
+    assert "partners.js?v=20261225.1" in html
     assert 'role="tablist"' in html
     assert 'id="partner-overview-stats"' in html
     assert "activateTab" in javascript

@@ -184,3 +184,25 @@ test('sent pitches without a reply move to the follow-up stage until followed up
   assert.equal(stageFor(followedUp), 'outreach');
   assert.equal(matchesFilters(followedUp, '', 'follow_up'), false);
 });
+
+
+test('unfinished drafts for another recipient stay actionable after one recipient is sent', () => {
+  const multi = {
+    ...base,
+    contact_name: 'Ava Stone',
+    contact_email: 'ava.stone@hope.example',
+    contact_research: [{}],
+    readiness: {needs_independent_source: false},
+    outreach: {is_outreach: true, follow_up: {due: false}},
+    drafts: [
+      {id: 1, status: 'approved', outbox_id: 10, recipient_email: 'ava.stone@hope.example'},
+      {id: 2, status: 'draft', outbox_id: null, recipient_email: 'noah.reed@hope.example'},
+    ],
+  };
+  assert.equal(stageFor(multi), 'pitch');
+  assert.deepEqual(nextStepFor(multi, {hasTemplates: true}), {action: 'open', label: 'Review pitch'});
+  assert.equal(stageFor({...multi, drafts: [
+    {id: 1, status: 'approved', outbox_id: 10},
+    {id: 3, status: 'draft', outbox_id: null, follow_up_of_draft_id: 1},
+  ]}), 'outreach');
+});

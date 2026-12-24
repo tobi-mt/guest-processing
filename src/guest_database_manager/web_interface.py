@@ -4265,6 +4265,15 @@ class GuestWebService:
         self.analyze_partner_fit(prospect_id, actor=actor, pitch_preferences=preferences)
         return self.partner_intelligence.draft_pitch(prospect_id, actor=actor, preferences=preferences)
 
+    def draft_partner_pitches_for_recipients(
+        self, prospect_id: int, *, actor: str, candidate_ids: list[Any], preferences: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        preferences = preferences or {}
+        self.analyze_partner_fit(prospect_id, actor=actor, pitch_preferences=preferences)
+        return self.partner_intelligence.draft_pitch_for_recipients(
+            prospect_id, actor=actor, candidate_ids=candidate_ids, preferences=preferences
+        )
+
     def review_partner_pitch(self, draft_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
         return self.partner_intelligence.review_draft(
             draft_id, _normalize_text(payload.get("decision")), actor=actor, reason=_normalize_text(payload.get("reason"))
@@ -15640,6 +15649,28 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 result = self.service.draft_partner_pitch(
                     prospect_id, actor=str((self._session_claims() or {}).get("sub") or "operator"),
                     preferences=self._read_json_payload(),
+                )
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path.startswith("/api/partners/") and self.path.endswith("/draft-recipients"):
+            prospect_id = self._extract_record_id(self.path.removesuffix("/draft-recipients"), "/api/partners/")
+            if prospect_id is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid prospect id"})
+                return
+            payload = self._read_json_payload()
+            candidate_ids = payload.get("candidate_ids") if isinstance(payload.get("candidate_ids"), list) else []
+            preferences = {
+                "template_id": payload.get("template_id"),
+                "tone": payload.get("tone"),
+            }
+            try:
+                result = self.service.draft_partner_pitches_for_recipients(
+                    prospect_id, actor=str((self._session_claims() or {}).get("sub") or "operator"),
+                    candidate_ids=candidate_ids, preferences=preferences,
                 )
             except PartnerIntelligenceError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

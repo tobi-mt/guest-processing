@@ -3102,6 +3102,38 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_083_partner_multi_recipient_drafts(conn: sqlite3.Connection) -> None:
+        """Store the intended recipient on each partner pitch draft for multi-recipient outreach."""
+        SchemaManager._add_column_if_missing(
+            conn, "partner_pitch_drafts", "recipient_name", "TEXT NOT NULL DEFAULT ''"
+        )
+        SchemaManager._add_column_if_missing(
+            conn, "partner_pitch_drafts", "recipient_email", "TEXT NOT NULL DEFAULT ''"
+        )
+        SchemaManager._add_column_if_missing(
+            conn, "partner_pitch_drafts", "recipient_role", "TEXT NOT NULL DEFAULT ''"
+        )
+        SchemaManager._add_column_if_missing(
+            conn, "partner_pitch_drafts", "recipient_candidate_id", "INTEGER"
+        )
+        # Backfill legacy drafts from the prospect's primary contact so existing records keep a
+        # stable recipient even if the primary recipient is changed later.
+        conn.execute(
+            """UPDATE partner_pitch_drafts
+               SET recipient_name = COALESCE((
+                       SELECT p.contact_name FROM partner_prospects p WHERE p.id = partner_pitch_drafts.prospect_id
+                   ), ''),
+                   recipient_email = COALESCE((
+                       SELECT p.contact_email FROM partner_prospects p WHERE p.id = partner_pitch_drafts.prospect_id
+                   ), '')
+               WHERE TRIM(COALESCE(recipient_email, '')) = ''"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_partner_pitch_drafts_recipient "
+            "ON partner_pitch_drafts(prospect_id, recipient_email)"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3189,6 +3221,7 @@ class SchemaManager:
             (80, "social_intelligence_learning", SchemaManager._migration_080_social_intelligence_learning),
             (81, "social_metrics_retry_state", SchemaManager._migration_081_social_metrics_retry_state),
             (82, "partner_region_discovery", SchemaManager._migration_082_partner_region_discovery),
+            (83, "partner_multi_recipient_drafts", SchemaManager._migration_083_partner_multi_recipient_drafts),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

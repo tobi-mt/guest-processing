@@ -1006,9 +1006,11 @@ class PartnerIntelligence:
                 "SELECT outcome, notes, created_at FROM partner_outreach_outcomes WHERE prospect_id = ? ORDER BY id DESC LIMIT 1",
                 (prospect_id,),
             ).fetchone()
-            outcome_values = [row["outcome"] for row in conn.execute(
-                "SELECT outcome FROM partner_outreach_outcomes WHERE prospect_id = ?", (prospect_id,)
+            outcome_rows = [dict(row) for row in conn.execute(
+                "SELECT pitch_draft_id, outcome, notes, created_at FROM partner_outreach_outcomes WHERE prospect_id = ? ORDER BY id DESC",
+                (prospect_id,),
             ).fetchall()]
+            outcome_values = [row["outcome"] for row in outcome_rows]
             if _text(prospect.get("status")).lower() in outreach_statuses or latest_queued:
                 outbox = None
                 if latest_queued:
@@ -1066,6 +1068,75 @@ class PartnerIntelligence:
                 }
             else:
                 prospect["outreach"] = {"is_outreach": False, "follow_up": {"due": False}}
+
+            # Per-recipient outreach state keeps multiple gathered recipients independent.
+            drafts_by_recipient: Dict[str, List[Dict[str, Any]]] = {}
+            for draft in prospect["drafts"]:
+                if draft.get("status") == "retired" and not draft.get("outbox_id"):
+                    continue
+                _, draft_email, _ = self._draft_recipient_fields(draft, prospect)
+                key = _normalise_contact(draft_email) or "primary"
+                drafts_by_recipient.setdefault(key, []).append(draft)
+            recipient_outreach: List[Dict[str, Any]] = []
+            for recipient_key, group in drafts_by_recipient.items():
+                group.sort(key=lambda item: (int(item.get("version") or 0), int(item.get("id") or 0)), reverse=True)
+                with_outbox = [item for item in group if item.get("outbox_id")]
+                approved = [item for item in group if item.get("status") == "approved"]
+                representative = (with_outbox or approved or group)[0]
+                rep_name, rep_email, rep_role = self._draft_recipient_fields(representative, prospect)
+                rep_outbox = outbox_by_draft.get(int(representative["id"])) if representative.get("outbox_id") else None
+                rep_tracking = {"opens": 0, "clicks": 0, "last_open_at": None, "last_click_at": None, "clicked_urls": []}
+                if representative.get("outbox_id"):
+                    for event in conn.execute(
+                        """SELECT event_type, COUNT(*) AS n, MAX(created_at) AS last_at
+                           FROM partner_outreach_events WHERE pitch_draft_id = ? GROUP BY event_type""",
+                        (int(representative["id"]),),
+                    ).fetchall():
+                        if event["event_type"] == "open":
+                            rep_tracking["opens"] = int(event["n"] or 0)
+                            rep_tracking["last_open_at"] = event["last_at"]
+                        elif event["event_type"] == "click":
+                            rep_tracking["clicks"] = int(event["n"] or 0)
+                            rep_tracking["last_click_at"] = event["last_at"]
+                group_ids = {int(item["id"]) for item in group}
+                rep_outcome = next((
+                    row for row in outcome_rows
+                    if row.get("pitch_draft_id") is not None and int(row["pitch_draft_id"]) in group_ids
+                ), None)
+                group_outcomes = [
+                    row["outcome"] for row in outcome_rows
+                    if row.get("pitch_draft_id") is None or int(row["pitch_draft_id"]) in group_ids
+                ]
+                group_outbox_map = {
+                    int(item["id"]): outbox_by_draft[int(item["id"])]
+                    for item in group if int(item["id"]) in outbox_by_draft
+                }
+                recipient_outreach.append({
+                    "recipient_key": recipient_key,
+                    "recipient_name": rep_name,
+                    "recipient_email": rep_email,
+                    "recipient_role": rep_role,
+                    "draft_id": int(representative["id"]),
+                    "draft_status": _text(representative.get("status")),
+                    "subject": _text(representative.get("subject")),
+                    "approved_at": representative.get("approved_at"),
+                    "outbox": (
+                        {key: rep_outbox.get(key) for key in (
+                            "id", "status", "attempts", "max_attempts", "last_error",
+                            "created_at", "updated_at", "sent_at", "delivery_status",
+                            "provider_message_id", "sent_to", "subject",
+                        )} if rep_outbox else None
+                    ),
+                    "tracking": rep_tracking,
+                    "latest_outcome": dict(rep_outcome) if rep_outcome else None,
+                    "follow_up": self._follow_up_state(
+                        drafts=group,
+                        outbox_by_draft=group_outbox_map,
+                        outcomes=group_outcomes,
+                    ),
+                    "draft_count": len(group),
+                })
+            prospect["outreach_recipients"] = recipient_outreach
             prospect["recipient_conflicts"] = self._recipient_conflicts(
                 conn, prospect.get("contact_email"), exclude_prospect_id=prospect_id
             )
@@ -3103,6 +3174,33 @@ class PartnerIntelligence:
             raise PartnerIntelligenceError("Contact research did not produce a usable public factual summary.")
         return self.add_contact_research(prospect_id, {"contact_name": prospect["contact_name"], "source_url": source["url"], "source_title": source.get("title") or source["url"], "fact_text": fact}, actor=actor)
 
+    @staticmethod
+    def _sanitize_recipient_hook(value: Any) -> str:
+        """Keep recipient context concise and never repeat the recipient's email in the body."""
+        text = _text(value)
+        if not text:
+            return ""
+        text = re.sub(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", "", text)
+        text = re.sub(r"\(\s*[,;:\-–—]*\s*\)", "", text)
+        text = re.sub(r"\s+([,.;:])", r"\1", text)
+        text = re.sub(r"\s+", " ", text).strip(" ,.;:-–—")
+        return text[:280]
+
+    @staticmethod
+    def _draft_recipient_fields(
+        draft: Optional[Dict[str, Any]], prospect: Optional[Dict[str, Any]] = None
+    ) -> tuple[str, str, str]:
+        """Return the recipient stored on a draft, falling back for legacy rows."""
+        name = _text((draft or {}).get("recipient_name"))
+        email = _text((draft or {}).get("recipient_email"))
+        role = _text((draft or {}).get("recipient_role"))
+        if prospect:
+            if not name:
+                name = _text(prospect.get("contact_name"))
+            if not email:
+                email = _text(prospect.get("contact_email"))
+        return name, email, role
+
     def draft_pitch(self, prospect_id: int, *, actor: str, preferences: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         prospect = self.get_prospect(prospect_id)
         if not prospect:
@@ -3113,8 +3211,41 @@ class PartnerIntelligence:
             raise PartnerIntelligenceError("At least two independent public sources with fresh verification are required before drafting a pitch.")
         if prospect["fit_score"] < 50:
             raise PartnerIntelligenceError("This prospect needs a stronger, source-backed fit before drafting.")
-        contact_name = _text(prospect.get("contact_name"))
-        contact_email = _text(prospect.get("contact_email"))
+        preferences = preferences or {}
+        candidate: Optional[Dict[str, Any]] = None
+        candidate_id_value = preferences.get("candidate_id")
+        if candidate_id_value not in (None, ""):
+            try:
+                requested_candidate_id = int(candidate_id_value)
+            except (TypeError, ValueError) as exc:
+                raise PartnerIntelligenceError("Invalid recipient candidate id.") from exc
+            with self.database._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT * FROM partner_contact_candidates WHERE id = ? AND prospect_id = ?",
+                    (requested_candidate_id, prospect_id),
+                ).fetchone()
+            if not row:
+                raise PartnerIntelligenceError("Recipient candidate not found for this prospect.")
+            candidate = dict(row)
+        requested_email = _normalise_contact(preferences.get("recipient_email"))
+        if candidate is None and requested_email:
+            with self.database._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                for row in conn.execute(
+                    "SELECT * FROM partner_contact_candidates WHERE prospect_id = ?", (prospect_id,)
+                ).fetchall():
+                    if _normalise_contact(row["contact_email"]) == requested_email:
+                        candidate = dict(row)
+                        break
+        if candidate is not None:
+            contact_email = _text(candidate.get("contact_email"))
+            contact_name = _text(candidate.get("contact_name")) or _text(candidate.get("role_title")) or "Partnerships team"
+        else:
+            contact_email = _text(preferences.get("recipient_email")) or _text(prospect.get("contact_email"))
+            contact_name = _text(preferences.get("recipient_name")) or _text(prospect.get("contact_name"))
+            if contact_email and not contact_name:
+                pass
         contact_research = prospect["contact_research"]
         if not contact_email or not is_plausible_contact_email(contact_email):
             raise PartnerIntelligenceError("A verified recipient email is required before drafting.")
@@ -3127,9 +3258,10 @@ class PartnerIntelligence:
                     f"A team inbox is only a fallback for a strong-fit prospect (fit {ROLE_INBOX_FALLBACK_MIN_FIT}+). "
                     "Find a named decision-maker before drafting."
                 )
-        elif not contact_research and contact_name != "Partnerships team":
+        elif not contact_research and not (candidate and _text(candidate.get("evidence_text"))) and contact_name != "Partnerships team":
             raise PartnerIntelligenceError("Add source-backed public research about the named contact before personalizing a pitch.")
-        preferences = preferences or {}
+        recipient_role = _text((candidate or {}).get("role_title")) or _text(preferences.get("recipient_role")) or ("Team inbox" if recipient_kind == "role_inbox" else "Named recipient")
+        candidate_evidence_text = _text((candidate or {}).get("evidence_text"))
         requested_template = _text(preferences.get("template_id"))
         template = get_pitch_template(requested_template)
         learning_note = ""
@@ -3154,7 +3286,22 @@ class PartnerIntelligence:
         if tone not in {"warm", "conversational", "concise", "bold"}:
             raise PartnerIntelligenceError("Choose a supported pitch tone.")
         factual_hook = _text(fit_evidence[0]["fact_text"]).rstrip(".")
-        recipient_hook = _text(contact_research[0]["fact_text"]).rstrip(".") if contact_research else ""
+        recipient_hook_source = ""
+        if candidate_evidence_text:
+            if recipient_kind == "named_person" and _text(candidate.get("contact_name")):
+                recipient_hook_source = candidate_evidence_text
+        if not recipient_hook_source and contact_research:
+            matching_research = [
+                item for item in contact_research
+                if _text(item.get("contact_name")).casefold() in {
+                    contact_name.casefold(), _text((candidate or {}).get("contact_name")).casefold()
+                }
+            ]
+            if not matching_research and candidate is None and _normalise_contact(contact_email) == _normalise_contact(prospect.get("contact_email")):
+                matching_research = contact_research
+            if matching_research:
+                recipient_hook_source = _text(matching_research[0].get("fact_text"))
+        recipient_hook = self._sanitize_recipient_hook(recipient_hook_source).rstrip(".")
         themes = "faith, resilience, purpose, relationships, healing, and personal growth"
         reach = self.reach_proof()
         proof_line = ""
@@ -3244,25 +3391,75 @@ class PartnerIntelligence:
             )
             for variant_subject, variant_body, angle_title, angle_rationale in variants
         ]
+        recipient_email_key = _normalise_contact(contact_email)
         with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
             version = int(conn.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM partner_pitch_drafts WHERE prospect_id = ?", (prospect_id,)).fetchone()[0])
-            conn.execute("UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status = 'draft'", (prospect_id,))
+            for existing_draft in conn.execute(
+                "SELECT id, recipient_email FROM partner_pitch_drafts WHERE prospect_id = ? AND status = 'draft'",
+                (prospect_id,),
+            ).fetchall():
+                existing_email = _normalise_contact(existing_draft["recipient_email"]) or _normalise_contact(prospect.get("contact_email"))
+                if existing_email == recipient_email_key:
+                    conn.execute("UPDATE partner_pitch_drafts SET status = 'retired' WHERE id = ?", (int(existing_draft["id"]),))
             draft_ids = []
+            candidate_id = int(candidate["id"]) if candidate and candidate.get("id") is not None else None
             for offset, (variant_subject, variant_body, angle_title, angle_rationale) in enumerate(variants):
                 cursor = conn.execute("""INSERT INTO partner_pitch_drafts
                     (prospect_id, version, subject, body, evidence_ids_json, generated_by, angle_title,
-                     angle_rationale, template_id, tone, objective)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     angle_rationale, template_id, tone, objective, recipient_name, recipient_email,
+                     recipient_role, recipient_candidate_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (prospect_id, version + offset, variant_subject, variant_body,
                      json.dumps([item["id"] for item in fit_evidence]), actor, angle_title, angle_rationale,
-                     template["id"], tone, template["objective"]))
+                     template["id"], tone, template["objective"], contact_name, contact_email,
+                     recipient_role, candidate_id))
                 draft_ids.append(int(cursor.lastrowid))
             conn.execute("UPDATE partner_prospects SET status = 'draft', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?", (prospect_id,))
             self.database._append_audit_event_conn(conn, entity_type="partner_pitch", entity_id=draft_ids[0],
                 event_type="pitch_drafted", actor=actor, source="partner_intelligence", before=None,
-                after={"prospect_id": prospect_id, "draft_ids": draft_ids, "evidence_ids": [item["id"] for item in fit_evidence], "contact_research_ids": [item["id"] for item in contact_research]})
+                after={"prospect_id": prospect_id, "draft_ids": draft_ids, "recipient_name": contact_name,
+                       "recipient_email": contact_email, "evidence_ids": [item["id"] for item in fit_evidence],
+                       "contact_research_ids": [item["id"] for item in contact_research]})
             conn.commit()
         return self.get_prospect(prospect_id) or {}
+
+    def draft_pitch_for_recipients(
+        self, prospect_id: int, *, actor: str, candidate_ids: List[Any],
+        preferences: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Create separate, personalised draft variants for several gathered recipients."""
+        prospect = self.get_prospect(prospect_id)
+        if not prospect:
+            raise PartnerIntelligenceError("Prospect not found.")
+        ids: List[int] = []
+        for value in candidate_ids or []:
+            try:
+                candidate_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if candidate_id > 0 and candidate_id not in ids:
+                ids.append(candidate_id)
+        if not ids:
+            raise PartnerIntelligenceError("Select at least one verified recipient candidate.")
+        ids = ids[:12]
+        drafted: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        for candidate_id in ids:
+            try:
+                updated = self.draft_pitch(
+                    prospect_id, actor=actor,
+                    preferences={**(preferences or {}), "candidate_id": candidate_id},
+                )
+                drafted.append({"candidate_id": candidate_id, "draft_count": 3})
+                prospect = updated or self.get_prospect(prospect_id) or prospect
+            except PartnerIntelligenceError as exc:
+                errors.append(f"Candidate {candidate_id}: {exc}")
+        if not drafted:
+            raise PartnerIntelligenceError("No recipient drafts could be created. " + " ".join(errors[:3]))
+        result = self.get_prospect(prospect_id) or prospect
+        result["recipient_draft_batch"] = {"drafted": drafted, "errors": errors[:12]}
+        return result
 
     def select_draft(self, draft_id: int, *, actor: str) -> Dict[str, Any]:
         """Select one comparison variant and retire its unapproved alternatives."""
@@ -3272,7 +3469,17 @@ class PartnerIntelligence:
             if not draft or draft["status"] != "draft":
                 raise PartnerIntelligenceError("Only an active draft can be selected.")
             prospect_id = int(draft["prospect_id"])
-            conn.execute("UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status = 'draft' AND id != ?", (prospect_id, draft_id))
+            recipient_email = _normalise_contact(draft["recipient_email"])
+            if not recipient_email:
+                prospect_row = conn.execute("SELECT contact_email FROM partner_prospects WHERE id = ?", (prospect_id,)).fetchone()
+                recipient_email = _normalise_contact(prospect_row["contact_email"] if prospect_row else "")
+            conn.execute(
+                """UPDATE partner_pitch_drafts SET status = 'retired'
+                   WHERE prospect_id = ? AND status = 'draft' AND id != ?
+                     AND lower(trim(COALESCE(NULLIF(TRIM(recipient_email), ''),
+                         (SELECT COALESCE(contact_email, '') FROM partner_prospects WHERE id = ?), ''))) = ?""",
+                (prospect_id, draft_id, prospect_id, recipient_email),
+            )
             conn.execute("UPDATE partner_pitch_drafts SET selected_at = CURRENT_TIMESTAMP, selected_by = ? WHERE id = ?", (actor, draft_id))
             self.database._append_audit_event_conn(conn, entity_type="partner_pitch", entity_id=draft_id,
                 event_type="pitch_selected", actor=actor, source="partner_intelligence", before=dict(draft), after={"selected": True})
@@ -3325,41 +3532,59 @@ class PartnerIntelligence:
         return self.get_prospect(int(draft["prospect_id"])) or {}
 
     def queue_approved_draft(self, draft_id: int, *, actor: str) -> Dict[str, Any]:
-        """Hand an approved email to the reliable outbox exactly once."""
+        """Hand one approved recipient draft to the reliable outbox exactly once."""
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
             draft = conn.execute("SELECT * FROM partner_pitch_drafts WHERE id = ?", (draft_id,)).fetchone()
             if not draft or draft["status"] != "approved":
                 raise PartnerIntelligenceError("Approve this draft before handing it to email.")
             prospect = conn.execute("SELECT * FROM partner_prospects WHERE id = ?", (draft["prospect_id"],)).fetchone()
-        if not prospect or not _text(prospect["contact_email"]) or not is_plausible_contact_email(_text(prospect["contact_email"])):
+        draft_dict = dict(draft) if draft else {}
+        prospect_dict = dict(prospect) if prospect else {}
+        recipient_name, recipient_email, recipient_role = self._draft_recipient_fields(draft_dict, prospect_dict)
+        if not prospect or not recipient_email or not is_plausible_contact_email(recipient_email):
             raise PartnerIntelligenceError("A verified recipient email is required for handoff.")
+        recipient_norm = _normalise_contact(recipient_email)
         with self.database._connect() as conn:
-            conflicts = self._recipient_conflicts(
-                conn, prospect["contact_email"], exclude_prospect_id=int(prospect["id"])
-            )
-            active_conflicts = [item for item in conflicts if item["has_active_outreach"]]
+            active_rows = conn.execute(
+                """SELECT d.id, p.organisation_name
+                   FROM partner_pitch_drafts d
+                   JOIN email_outbox o ON o.id = d.outbox_id
+                   JOIN partner_prospects p ON p.id = d.prospect_id
+                   WHERE d.id != ?
+                     AND lower(trim(COALESCE(NULLIF(TRIM(d.recipient_email), ''), p.contact_email, ''))) = ?
+                     AND o.status IN ('pending', 'sending', 'retrying', 'sent')
+                     AND lower(COALESCE(p.status, '')) NOT IN ('rejected', 'suppressed')
+                   LIMIT 8""",
+                (int(draft_id), recipient_norm),
+            ).fetchall()
+            allowed_original_id = int(draft_dict.get("follow_up_of_draft_id") or 0)
+            active_conflicts = [
+                row for row in active_rows
+                if not (allowed_original_id and int(row[0]) == allowed_original_id)
+            ]
             if active_conflicts:
-                names = ", ".join(item["organisation_name"] for item in active_conflicts[:3])
+                names = ", ".join(_text(row[1]) for row in active_conflicts[:3])
                 raise PartnerIntelligenceError(
                     "This recipient already has active outreach from "
                     f"{names}. Close that outreach or use a different contact before sending another email."
                 )
             if conn.execute(
                 "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",
-                (_normalise_contact(prospect["contact_email"]),),
+                (recipient_norm,),
             ).fetchone():
                 raise PartnerIntelligenceError("This contact has opted out and cannot be handed off.")
         key = f"partner-pitch:{draft_id}:v1"
         outbox_id = self.database.enqueue_email_outbox(
-            interview_id=None, email_type="partner_outreach", sent_to=prospect["contact_email"],
+            interview_id=None, email_type="partner_outreach", sent_to=recipient_email,
             subject=draft["subject"], body=draft["body"], idempotency_key=key,
             correlation_id=f"partner:{prospect['id']}:draft:{draft_id}",
         )
         with self.database._connect() as conn:
             conn.execute("UPDATE partner_pitch_drafts SET outbox_id = ? WHERE id = ?", (outbox_id, draft_id))
             self.database._append_audit_event_conn(conn, entity_type="partner_pitch", entity_id=draft_id,
-                event_type="pitch_handed_off", actor=actor, source="partner_intelligence", after={"outbox_id": outbox_id})
+                event_type="pitch_handed_off", actor=actor, source="partner_intelligence",
+                after={"outbox_id": outbox_id, "recipient_email": recipient_email})
             conn.commit()
         self.record_outcome(int(prospect["id"]), {"outcome": "handed_off", "pitch_draft_id": draft_id}, actor=actor)
         return self.get_prospect(int(prospect["id"])) or {}
@@ -3373,8 +3598,18 @@ class PartnerIntelligence:
             if not draft:
                 raise PartnerIntelligenceError("Pitch draft not found.")
             prospect_id = int(draft["prospect_id"])
+            recipient_email = _normalise_contact(draft["recipient_email"])
+            if not recipient_email:
+                prospect_row = conn.execute("SELECT contact_email FROM partner_prospects WHERE id = ?", (prospect_id,)).fetchone()
+                recipient_email = _normalise_contact(prospect_row["contact_email"] if prospect_row else "")
             if decision == "approved":
-                conn.execute("UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status = 'approved'", (prospect_id,))
+                conn.execute(
+                    """UPDATE partner_pitch_drafts SET status = 'retired'
+                       WHERE prospect_id = ? AND status = 'approved' AND id != ?
+                         AND lower(trim(COALESCE(NULLIF(TRIM(recipient_email), ''),
+                             (SELECT COALESCE(contact_email, '') FROM partner_prospects WHERE id = ?), ''))) = ?""",
+                    (prospect_id, draft_id, prospect_id, recipient_email),
+                )
             conn.execute("UPDATE partner_pitch_drafts SET status = ?, review_reason = ?, approved_by = ?, approved_at = CASE WHEN ? = 'approved' THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id = ?",
                          (decision, _text(reason), actor if decision == "approved" else None, decision, draft_id))
             conn.execute("UPDATE partner_prospects SET status = ?, updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
@@ -3393,16 +3628,26 @@ class PartnerIntelligence:
             raise PartnerIntelligenceError("Prospect not found.")
         if outcome in {"handed_off", "contacted", "bounced", "complained"} and not any(draft["status"] == "approved" for draft in prospect["drafts"]):
             raise PartnerIntelligenceError("A human-approved pitch is required before a handoff or contact outcome.")
+        draft_id = payload.get("pitch_draft_id")
+        primary_email = _normalise_contact(prospect.get("contact_email"))
+        target_email = primary_email
+        if draft_id not in (None, ""):
+            matching = next((item for item in prospect.get("drafts", []) if int(item.get("id") or 0) == int(draft_id)), None)
+            if matching:
+                _, draft_email, _ = self._draft_recipient_fields(matching, prospect)
+                target_email = _normalise_contact(draft_email) or primary_email
         status = "suppressed" if outcome in SUPPRESSING_OUTCOMES else ({
             "handed_off": "approved", "replied": "responded", "meeting": "responded",
             "booked": "booked", "declined": "rejected",
         }.get(outcome, outcome))
+        if outcome in SUPPRESSING_OUTCOMES and target_email and primary_email and target_email != primary_email:
+            status = _text(prospect.get("status")) or "research"
         notes = _text(payload.get("notes"))
         with self.database._connect() as conn:
             cursor = conn.execute("INSERT INTO partner_outreach_outcomes (prospect_id, pitch_draft_id, outcome, notes, actor) VALUES (?, ?, ?, ?, ?)",
-                                  (prospect_id, payload.get("pitch_draft_id"), outcome, notes, actor))
+                                  (prospect_id, draft_id, outcome, notes, actor))
             if outcome in SUPPRESSING_OUTCOMES:
-                contact = _normalise_contact(prospect.get("contact_email")) or _normalise_contact(prospect.get("website"))
+                contact = target_email or _normalise_contact(prospect.get("website"))
                 if contact:
                     reason = {
                         "opted_out": notes or "opted out",
@@ -3417,8 +3662,8 @@ class PartnerIntelligence:
         return self.get_prospect(prospect_id) or {}
 
     @staticmethod
-    def _follow_up_body(prospect: Dict[str, Any]) -> str:
-        salutation = _salutation_name(prospect.get("contact_name"))
+    def _follow_up_body(prospect: Dict[str, Any], recipient_name: str = "") -> str:
+        salutation = _salutation_name(recipient_name or prospect.get("contact_name"))
         organisation = _text(prospect.get("organisation_name")) or "your work"
         return (
             f"Hi {salutation},\n\n"
@@ -3449,10 +3694,31 @@ class PartnerIntelligence:
                     "A follow-up can only be drafted after the original email has been sent."
                 )
             prospect_id = int(original["prospect_id"])
+            prospect = conn.execute(
+                "SELECT * FROM partner_prospects WHERE id = ?", (prospect_id,)
+            ).fetchone()
+            if not prospect:
+                raise PartnerIntelligenceError("Prospect not found.")
+            recipient_name, recipient_email, recipient_role = self._draft_recipient_fields(
+                dict(original), dict(prospect)
+            )
+            recipient_norm = _normalise_contact(recipient_email)
+            same_recipient_drafts = []
+            for candidate_draft in conn.execute(
+                "SELECT * FROM partner_pitch_drafts WHERE prospect_id = ?", (prospect_id,)
+            ).fetchall():
+                candidate_dict = dict(candidate_draft)
+                _, candidate_email, _ = self._draft_recipient_fields(candidate_dict, dict(prospect))
+                if _normalise_contact(candidate_email) == recipient_norm:
+                    same_recipient_drafts.append(candidate_dict)
+            same_recipient_draft_ids = [int(item["id"]) for item in same_recipient_drafts]
+            outcome_rows = conn.execute(
+                "SELECT outcome, pitch_draft_id FROM partner_outreach_outcomes WHERE prospect_id = ?",
+                (prospect_id,),
+            ).fetchall()
             outcomes = [
-                row["outcome"] for row in conn.execute(
-                    "SELECT outcome FROM partner_outreach_outcomes WHERE prospect_id = ?", (prospect_id,)
-                ).fetchall()
+                row["outcome"] for row in outcome_rows
+                if row["pitch_draft_id"] is None or int(row["pitch_draft_id"]) in same_recipient_draft_ids
             ]
             if any(outcome in TERMINAL_OUTCOMES for outcome in outcomes):
                 raise PartnerIntelligenceError(
@@ -3465,29 +3731,28 @@ class PartnerIntelligence:
                      AND d.status != 'retired' AND d.outbox_id IS NOT NULL
                      AND o.status IN ('pending', 'sending', 'retrying', 'sent')""",
                 (prospect_id,),
-            ).fetchall()]
+            ).fetchall() if _normalise_contact(self._draft_recipient_fields(dict(row), dict(prospect))[1]) == recipient_norm]
             if follow_ups:
                 raise PartnerIntelligenceError(
                     "A follow-up has already been queued or sent for this outreach."
                 )
-            pending = conn.execute(
+            pending_rows = conn.execute(
                 """SELECT * FROM partner_pitch_drafts
                    WHERE prospect_id = ? AND follow_up_of_draft_id IS NOT NULL
                      AND status != 'retired' AND outbox_id IS NULL
                      AND status IN ('draft', 'approved')
-                   ORDER BY id DESC LIMIT 1""",
+                   ORDER BY id DESC""",
                 (prospect_id,),
-            ).fetchone()
+            ).fetchall()
+            pending = next((
+                row for row in pending_rows
+                if _normalise_contact(self._draft_recipient_fields(dict(row), dict(prospect))[1]) == recipient_norm
+            ), None)
             if pending and not force:
                 return self.get_prospect(prospect_id) or {}
-            prospect = conn.execute(
-                "SELECT * FROM partner_prospects WHERE id = ?", (prospect_id,)
-            ).fetchone()
-            if not prospect:
-                raise PartnerIntelligenceError("Prospect not found.")
-            if _text(prospect["status"]).lower() == "suppressed" or conn.execute(
+            if conn.execute(
                 "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",
-                (_normalise_contact(prospect["contact_email"]),),
+                (recipient_norm,),
             ).fetchone():
                 raise PartnerIntelligenceError("This contact is suppressed and cannot receive a follow-up.")
             sent_at = _parse_date(
@@ -3503,7 +3768,7 @@ class PartnerIntelligence:
             subject = _text(original["subject"])
             follow_subject = subject if subject.lower().startswith("re:") else f"Re: {subject}"
             body = self._finalize_pitch_body(
-                self._follow_up_body(dict(prospect)), None
+                self._follow_up_body(dict(prospect), recipient_name), None
             )
             version = int(conn.execute(
                 "SELECT COALESCE(MAX(version), 0) + 1 FROM partner_pitch_drafts WHERE prospect_id = ?",
@@ -3518,8 +3783,9 @@ class PartnerIntelligence:
                 """INSERT INTO partner_pitch_drafts
                    (prospect_id, version, subject, body, evidence_ids_json, generated_by,
                     angle_title, angle_rationale, template_id, tone, objective,
-                    selected_at, selected_by, follow_up_of_draft_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?)""",
+                    selected_at, selected_by, follow_up_of_draft_id,
+                    recipient_name, recipient_email, recipient_role, recipient_candidate_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?)""",
                 (
                     prospect_id, version, follow_subject, body,
                     _text(original["evidence_ids_json"]) or "[]", actor,
@@ -3528,6 +3794,7 @@ class PartnerIntelligence:
                     _text(original["template_id"]) or "editorial_conversation",
                     _text(original["tone"]) or "warm",
                     "Polite follow-up to the earlier conversation", actor, int(original["id"]),
+                    recipient_name, recipient_email, recipient_role, original["recipient_candidate_id"],
                 ),
             )
             new_id = int(cursor.lastrowid)
@@ -3569,13 +3836,15 @@ class PartnerIntelligence:
             ).fetchone()
             if not prospect:
                 return {"partner_matched": False}
-            prospect_email = _normalise_contact(prospect["contact_email"])
+            _, recipient_email, _ = self._draft_recipient_fields(dict(draft), dict(prospect))
+            recipient_email_norm = _normalise_contact(recipient_email)
+            primary_email = _normalise_contact(prospect["contact_email"])
             given_email = _sender_address(recipient)
-            if given_email and prospect_email and given_email != prospect_email:
+            if given_email and recipient_email_norm and given_email != recipient_email_norm:
                 return {"partner_matched": False}
             existing = conn.execute(
-                "SELECT 1 FROM partner_outreach_outcomes WHERE prospect_id = ? AND outcome = ? LIMIT 1",
-                (int(prospect["id"]), outcome),
+                "SELECT 1 FROM partner_outreach_outcomes WHERE pitch_draft_id = ? AND outcome = ? LIMIT 1",
+                (int(draft["id"]), outcome),
             ).fetchone()
             if existing:
                 return {
@@ -3590,24 +3859,27 @@ class PartnerIntelligence:
                    (prospect_id, pitch_draft_id, outcome, notes, actor) VALUES (?, ?, ?, ?, ?)""",
                 (int(prospect["id"]), int(draft["id"]), outcome, notes, actor),
             )
-            address = prospect_email or given_email
+            address = recipient_email_norm or primary_email or given_email
             if address:
                 conn.execute(
                     "INSERT OR IGNORE INTO partner_suppressions (normalized_contact, reason, actor) VALUES (?, ?, ?)",
                     (address, f"resend_{outcome}", actor),
                 )
+            if address == primary_email or not primary_email:
+                conn.execute(
+                    "UPDATE partner_prospects SET status = 'suppressed', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
+                    (int(prospect["id"]),),
+                )
             conn.execute(
-                "UPDATE partner_prospects SET status = 'suppressed', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
-                (int(prospect["id"]),),
-            )
-            conn.execute(
-                "UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status IN ('draft', 'approved') AND outbox_id IS NULL",
-                (int(prospect["id"]),),
+                """UPDATE partner_pitch_drafts SET status = 'retired'
+                   WHERE prospect_id = ? AND status IN ('draft', 'approved') AND outbox_id IS NULL
+                     AND lower(trim(COALESCE(NULLIF(TRIM(recipient_email), ''), ?))) = ?""",
+                (int(prospect["id"]), _text(prospect["contact_email"]), address),
             )
             self.database._append_audit_event_conn(
                 conn, entity_type="partner_prospect", entity_id=int(prospect["id"]),
                 event_type=f"outcome_{outcome}", actor=actor, source="resend-webhook",
-                after={"outcome": outcome, "outbox_id": int(outbox["id"])},
+                after={"outcome": outcome, "outbox_id": int(outbox["id"]), "recipient_email": recipient_email},
             )
             conn.commit()
         return {
@@ -3618,7 +3890,7 @@ class PartnerIntelligence:
     def record_opt_out(
         self, draft_id: int, outbox_id: int, *, actor: str = "partner-email-optout"
     ) -> Dict[str, Any]:
-        """Record a recipient's one-click opt-out and permanently suppress the contact."""
+        """Record one recipient's opt-out; suppress only that recipient address."""
         draft_id, outbox_id = int(draft_id or 0), int(outbox_id or 0)
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
@@ -3633,35 +3905,39 @@ class PartnerIntelligence:
             if not draft or not prospect:
                 raise PartnerIntelligenceError("Invalid opt-out link.")
             existing = conn.execute(
-                "SELECT 1 FROM partner_outreach_outcomes WHERE prospect_id = ? AND outcome = 'opted_out' LIMIT 1",
-                (int(prospect["id"]),),
+                "SELECT 1 FROM partner_outreach_outcomes WHERE pitch_draft_id = ? AND outcome = 'opted_out' LIMIT 1",
+                (draft_id,),
             ).fetchone()
             if existing:
                 return {"recorded": False, "already_opted_out": True}
+            _, recipient_email, _ = self._draft_recipient_fields(dict(draft), dict(prospect))
+            address = _normalise_contact(recipient_email) or _normalise_contact(prospect["contact_email"])
             conn.execute(
                 """INSERT INTO partner_outreach_outcomes
                    (prospect_id, pitch_draft_id, outcome, notes, actor)
                    VALUES (?, ?, 'opted_out', ?, ?)""",
                 (int(prospect["id"]), draft_id, "One-click opt-out from partner email", actor),
             )
-            address = _normalise_contact(prospect["contact_email"])
             if address:
                 conn.execute(
                     "INSERT OR IGNORE INTO partner_suppressions (normalized_contact, reason, actor) VALUES (?, 'one_click_opt_out', ?)",
                     (address, actor),
                 )
+            if address and address == _normalise_contact(prospect["contact_email"]):
+                conn.execute(
+                    "UPDATE partner_prospects SET status = 'suppressed', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
+                    (int(prospect["id"]),),
+                )
             conn.execute(
-                "UPDATE partner_prospects SET status = 'suppressed', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
-                (int(prospect["id"]),),
-            )
-            conn.execute(
-                "UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status IN ('draft', 'approved') AND outbox_id IS NULL",
-                (int(prospect["id"]),),
+                """UPDATE partner_pitch_drafts SET status = 'retired'
+                   WHERE prospect_id = ? AND status IN ('draft', 'approved') AND outbox_id IS NULL
+                     AND lower(trim(COALESCE(NULLIF(TRIM(recipient_email), ''), ?))) = ?""",
+                (int(prospect["id"]), _text(prospect["contact_email"]), address),
             )
             self.database._append_audit_event_conn(
                 conn, entity_type="partner_prospect", entity_id=int(prospect["id"]),
                 event_type="outcome_opted_out", actor=actor, source="partner-email-optout",
-                after={"outcome": "opted_out", "draft_id": draft_id},
+                after={"outcome": "opted_out", "draft_id": draft_id, "recipient_email": recipient_email},
             )
             conn.commit()
         return {"recorded": True, "already_opted_out": False}
@@ -3703,6 +3979,7 @@ class PartnerIntelligence:
                 }
             rows = conn.execute(
                 """SELECT p.id AS prospect_id, p.organisation_name, p.contact_email,
+                          COALESCE(NULLIF(TRIM(d.recipient_email), ''), p.contact_email) AS recipient_email,
                           d.id AS draft_id, d.follow_up_of_draft_id, o.sent_at
                    FROM partner_prospects p
                    JOIN partner_pitch_drafts d ON d.prospect_id = p.id
@@ -3710,7 +3987,7 @@ class PartnerIntelligence:
                    WHERE o.status = 'sent'"""
             ).fetchall()
             candidates = [
-                row for row in rows if _sender_address(row["contact_email"]) == sender
+                row for row in rows if _sender_address(row["recipient_email"]) == sender
             ]
             if not candidates:
                 return {"matched": False, "reason": "no_sent_outreach_to_sender", "kind": "auto_reply" if auto else "reply"}
@@ -3729,8 +4006,8 @@ class PartnerIntelligence:
             outcome = None
             if kind == "reply":
                 already_replied = conn.execute(
-                    "SELECT 1 FROM partner_outreach_outcomes WHERE prospect_id = ? AND outcome = 'replied' LIMIT 1",
-                    (prospect_id,),
+                    "SELECT 1 FROM partner_outreach_outcomes WHERE pitch_draft_id = ? AND outcome = 'replied' LIMIT 1",
+                    (draft_id,),
                 ).fetchone()
                 if not already_replied:
                     notes = f"Reply received: {subject}"[:240] if subject else "Reply received"
@@ -4806,7 +5083,10 @@ class PartnerIntelligence:
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
             draft = conn.execute(
-                """SELECT d.*, p.organisation_name, p.contact_name, p.contact_email
+                """SELECT d.*, p.organisation_name,
+                          COALESCE(NULLIF(TRIM(d.recipient_name), ''), p.contact_name) AS contact_name,
+                          COALESCE(NULLIF(TRIM(d.recipient_email), ''), p.contact_email) AS contact_email,
+                          COALESCE(NULLIF(TRIM(d.recipient_role), ''), '') AS resolved_recipient_role
                    FROM partner_pitch_drafts d JOIN partner_prospects p ON p.id = d.prospect_id
                    WHERE d.id = ?""",
                 (int(draft_id or 0),),
@@ -4820,6 +5100,9 @@ class PartnerIntelligence:
             "organisation_name": _text(draft["organisation_name"]),
             "contact_name": _text(draft["contact_name"]),
             "contact_email": _text(draft["contact_email"]),
+            "recipient_name": _text(draft["contact_name"]),
+            "recipient_email": _text(draft["contact_email"]),
+            "recipient_role": _text(draft["resolved_recipient_role"]),
             "subject": _text(draft["subject"]),
             "body": body,
             "html": self._render_outreach_html(
@@ -5125,7 +5408,10 @@ class PartnerIntelligence:
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
             drafts = [dict(row) for row in conn.execute(
-                """SELECT p.id AS prospect_id, p.organisation_name, p.contact_name, p.contact_email,
+                """SELECT p.id AS prospect_id, p.organisation_name,
+                          COALESCE(NULLIF(TRIM(d.recipient_name), ''), p.contact_name) AS contact_name,
+                          COALESCE(NULLIF(TRIM(d.recipient_email), ''), p.contact_email) AS contact_email,
+                          d.recipient_role,
                           p.status AS prospect_status, d.id AS draft_id, d.subject, d.body,
                           d.approved_at, d.outbox_id, o.status AS outbox_status, o.attempts,
                           o.created_at AS queued_at, o.sent_at, o.last_error, o.delivery_status

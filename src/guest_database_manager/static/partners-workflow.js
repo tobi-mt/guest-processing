@@ -1,5 +1,10 @@
 (function exposePartnerWorkflow(root) {
   const stageFor = (item) => {
+    const pendingRecipientDrafts = (item.drafts || []).filter((draft) => (
+      !draft.outbox_id && !draft.follow_up_of_draft_id
+      && ['draft', 'approved'].includes(String(draft.status || ''))
+    ));
+    if (pendingRecipientDrafts.length) return 'pitch';
     if (item.outreach?.is_outreach) {
       return item.outreach?.follow_up?.due ? 'follow_up' : 'outreach';
     }

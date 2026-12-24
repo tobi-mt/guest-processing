@@ -227,7 +227,7 @@ def test_partner_page_serves_recommendation_styles(monkeypatch, temp_db):
         session, _headers = authenticated_session(monkeypatch, base_url)
         page = session.get(f"{base_url}/partners", timeout=5)
         assert page.status_code == 200
-        assert 'partners.css?v=20261224.4' in page.text
+        assert 'partners.css?v=20261225.1' in page.text
         assert 'id="partner-recommended"' in page.text
         assert 'data-stage-filter="recommended"' in page.text
         styles = session.get(f"{base_url}/static/partners.css", timeout=5)
@@ -624,3 +624,65 @@ def test_partner_preview_follow_up_inbound_and_opt_out_routes(monkeypatch, temp_
         sync_without_config = post(session, base_url, "/api/partners/replies/sync", {}, headers)
         assert sync_without_config.status_code == 400
         assert "not configured" in sync_without_config.json()["error"].lower()
+
+
+def test_http_draft_recipients_creates_individual_personalised_drafts(monkeypatch, temp_db):
+    import sqlite3
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv(OPENAI_API_KEY_ENV_VAR, raising=False)
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    with running_server(temp_db.db_path) as base_url:
+        session, headers = authenticated_session(monkeypatch, base_url)
+        created = post(session, base_url, "/api/partners", {
+            "organisation_name": "HTTP Multi Hope Press",
+            "website": "https://hope.example",
+            "partner_type": "author_publisher",
+            "research_summary": "Hope Press publishes resilience, purpose, faith and family resources for communities.",
+        }, headers)
+        assert created.status_code == 201
+        prospect_id = created.json()["id"]
+        for source_url, title, fact in (
+            ("https://hope.example/news", "Launch", "Hope Press announced a new resilience and purpose book launch."),
+            ("https://publisher.example/releases", "Release", "The publisher confirmed a new programme supporting personal growth, wellbeing and faith community."),
+        ):
+            evidence = post(session, base_url, f"/api/partners/{prospect_id}/evidence", {
+                "source_url": source_url, "source_title": title, "fact_text": fact,
+            }, headers)
+            assert evidence.status_code == 200
+        with sqlite3.connect(temp_db.db_path) as conn:
+            conn.execute(
+                """INSERT INTO partner_contact_candidates
+                   (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                    evidence_text, provider, verification_status)
+                   VALUES (?, 'Ava Stone', 'ava.stone@hope.example', 'Head of Partnerships', 'high',
+                           'https://hope.example/team', 'The organisation publicly lists Ava Stone as Head of Partnerships on this page.',
+                           'public_web', 'published')""",
+                (prospect_id,),
+            )
+            first_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+            conn.execute(
+                """INSERT INTO partner_contact_candidates
+                   (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                    evidence_text, provider, verification_status)
+                   VALUES (?, 'Noah Reed', 'noah.reed@hope.example', 'Communications Director', 'high',
+                           'https://hope.example/team', 'The organisation publicly lists Noah Reed as Communications Director on this page.',
+                           'public_web', 'published')""",
+                (prospect_id,),
+            )
+            second_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+            conn.commit()
+        analyzed = post(session, base_url, f"/api/partners/{prospect_id}/analyze", {}, headers)
+        assert analyzed.status_code == 200
+        drafted = post(session, base_url, f"/api/partners/{prospect_id}/draft-recipients", {
+            "candidate_ids": [first_id, second_id],
+            "template_id": "editorial_conversation", "tone": "warm",
+        }, headers)
+        assert drafted.status_code == 200, drafted.text
+        active = [item for item in drafted.json()["drafts"] if item["status"] == "draft"]
+        assert {item["recipient_email"] for item in active} == {"ava.stone@hope.example", "noah.reed@hope.example"}
+        assert any("Hello Ava Stone," in item["body"] for item in active)
+        assert any("Hello Noah Reed," in item["body"] for item in active)
