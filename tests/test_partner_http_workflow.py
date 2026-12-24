@@ -227,7 +227,7 @@ def test_partner_page_serves_recommendation_styles(monkeypatch, temp_db):
         session, _headers = authenticated_session(monkeypatch, base_url)
         page = session.get(f"{base_url}/partners", timeout=5)
         assert page.status_code == 200
-        assert 'partners.css?v=20261224.2' in page.text
+        assert 'partners.css?v=20261224.3' in page.text
         assert 'id="partner-recommended"' in page.text
         assert 'data-stage-filter="recommended"' in page.text
         styles = session.get(f"{base_url}/static/partners.css", timeout=5)
