@@ -54,7 +54,14 @@ ALLOWED_PARTNER_TYPES = {
     "other",
 }
 BLOCKED_TERMS = {"casino", "gambling", "betting", "payday loan", "adult", "crypto scam"}
-OUTCOMES = {"handed_off", "contacted", "replied", "meeting", "booked", "declined", "opted_out"}
+OUTCOMES = {
+    "handed_off", "contacted", "replied", "meeting", "booked", "declined",
+    "opted_out", "bounced", "complained",
+}
+TERMINAL_OUTCOMES = {"replied", "meeting", "booked", "declined", "opted_out", "bounced", "complained"}
+SUPPRESSING_OUTCOMES = {"opted_out", "bounced", "complained"}
+ACTIVE_OUTBOX_STATUSES = {"pending", "sending", "retrying", "sent"}
+FOLLOW_UP_DEFAULT_DAYS = 6
 RECOMMENDED_MIN_FIT = 70
 ROLE_INBOX_FALLBACK_MIN_FIT = 75
 STRETCH_PARTNER_TYPES = ("public_figure", "brand")
@@ -404,6 +411,63 @@ def _parse_date(value: Any) -> Optional[datetime]:
     return None
 
 
+def _follow_up_after_days() -> int:
+    raw = os.environ.get("MIRROR_TALK_PARTNER_FOLLOWUP_AFTER_DAYS", "").strip()
+    if not raw:
+        return FOLLOW_UP_DEFAULT_DAYS
+    try:
+        return max(2, min(60, int(float(raw))))
+    except (TypeError, ValueError):
+        return FOLLOW_UP_DEFAULT_DAYS
+
+
+def _salutation_name(contact_name: Any) -> str:
+    name = re.sub(r"\s+", " ", _text(contact_name)).strip(" ,")
+    if not name or _is_generic_contact_name(name):
+        return "there"
+    return name.split(" ")[0].strip(" ,.") or "there"
+
+
+def _sender_address(value: Any) -> str:
+    from email.utils import parseaddr
+
+    raw = _text(value)
+    if not raw:
+        return ""
+    address = parseaddr(raw)[1] or raw
+    address = address.strip().strip("<>").strip().casefold()
+    return address if is_plausible_contact_email(address) else ""
+
+
+_AUTO_REPLY_SUBJECTS = (
+    "automatic reply", "auto reply", "auto-reply", "autoreply", "out of office",
+    "out of the office", "away from the office", "on vacation", "on annual leave",
+    "automatic response", "auto response", "auto-response", "delivery status notification",
+    "undeliverable", "mail delivery failed", "mail delivery subsystem", "failure notice",
+)
+_AUTO_REPLY_HEADER_VALUES = {"auto_replied", "auto-reply", "auto-reply-all", "auto_notification"}
+
+
+def _looks_like_auto_reply(subject: str, headers: Optional[Dict[str, Any]] = None) -> bool:
+    """Detect vacation/auto-responder/bulk mail so it never counts as a human reply."""
+    lowered_subject = _text(subject).casefold()
+    if any(marker in lowered_subject for marker in _AUTO_REPLY_SUBJECTS):
+        return True
+    normalized = {str(key).strip().casefold(): _text(value).casefold() for key, value in (headers or {}).items()}
+    auto_submitted = normalized.get("auto-submitted", "")
+    if auto_submitted and auto_submitted not in {"no", ""}:
+        return True
+    if normalized.get("x-autoreply") or normalized.get("x-autorespond") or normalized.get("x-auto-response-suppress"):
+        return True
+    if normalized.get("x-autoresponse", "") == "yes":
+        return True
+    if normalized.get("precedence", "") in {"bulk", "junk", "auto_reply", "list"}:
+        return True
+    if normalized.get("x-precedence", "") in {"bulk", "junk", "auto_reply", "list"}:
+        return True
+    return False
+
+
 class PartnerIntelligence:
     """Transactional partner research, scoring, drafting, and review operations."""
 
@@ -649,6 +713,121 @@ class PartnerIntelligence:
             conn.commit()
         return self.get_prospect(prospect_id) or {}
 
+    @staticmethod
+    def _follow_up_state(
+        *, drafts: List[Dict[str, Any]], outbox_by_draft: Dict[int, Dict[str, Any]],
+        outcomes: List[str],
+    ) -> Dict[str, Any]:
+        """Describe whether a sent pitch is due for one polite follow-up."""
+        threshold = _follow_up_after_days()
+        state: Dict[str, Any] = {
+            "due": False,
+            "eligible": False,
+            "awaiting_approval": False,
+            "draft_id": None,
+            "original_draft_id": None,
+            "has_follow_up": False,
+            "days_since_sent": None,
+            "threshold_days": threshold,
+            "next_due_at": None,
+        }
+        originals = [
+            draft for draft in drafts
+            if draft.get("outbox_id") and not draft.get("follow_up_of_draft_id")
+        ]
+        originals.sort(key=lambda draft: (
+            str((outbox_by_draft.get(int(draft["id"])) or {}).get("sent_at") or ""),
+            int(draft.get("id") or 0),
+        ))
+        original = originals[-1] if originals else None
+        if not original:
+            return state
+        original_outbox = outbox_by_draft.get(int(original["id"])) or {}
+        if _text(original_outbox.get("status")).lower() != "sent":
+            return state
+        state["original_draft_id"] = int(original["id"])
+        if any(outcome in TERMINAL_OUTCOMES for outcome in outcomes):
+            return state
+        follow_ups = [
+            draft for draft in drafts
+            if draft.get("follow_up_of_draft_id") and str(draft.get("status")) != "retired"
+        ]
+        if any(
+            draft.get("outbox_id")
+            and _text((outbox_by_draft.get(int(draft["id"])) or {}).get("status")).lower()
+            in ACTIVE_OUTBOX_STATUSES
+            for draft in follow_ups
+        ):
+            state["has_follow_up"] = True
+            return state
+        pending = next(
+            (
+                draft for draft in follow_ups
+                if not draft.get("outbox_id") and str(draft.get("status")) in {"draft", "approved"}
+            ),
+            None,
+        )
+        sent_at = _parse_date(
+            original_outbox.get("sent_at") or original_outbox.get("updated_at")
+            or original_outbox.get("created_at")
+        )
+        days = max(0, (datetime.now(timezone.utc) - sent_at).days) if sent_at else 0
+        state["days_since_sent"] = days
+        if sent_at:
+            state["next_due_at"] = (
+                sent_at + timedelta(days=threshold)
+            ).isoformat().replace("+00:00", "Z")
+        if pending:
+            state["awaiting_approval"] = True
+            state["draft_id"] = int(pending["id"])
+            state["has_follow_up"] = True
+            state["due"] = True
+            return state
+        if days >= threshold:
+            state["due"] = True
+            state["eligible"] = True
+        return state
+
+    @staticmethod
+    def _recipient_conflicts(
+        conn: sqlite3.Connection, contact_email: Any, *, exclude_prospect_id: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Return other open prospects sharing this recipient email."""
+        key = _normalise_contact(contact_email)
+        if not key:
+            return []
+        previous_factory = conn.row_factory
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """SELECT id, organisation_name, contact_email, status
+                   FROM partner_prospects
+                   WHERE id != ? AND TRIM(COALESCE(contact_email, '')) != ''""",
+                (int(exclude_prospect_id or 0),),
+            ).fetchall()
+            conflicts: List[Dict[str, Any]] = []
+            for row in rows:
+                if _normalise_contact(row["contact_email"]) != key:
+                    continue
+                if _text(row["status"]).lower() in {"rejected", "suppressed"}:
+                    continue
+                active = conn.execute(
+                    """SELECT 1 FROM partner_pitch_drafts d
+                       JOIN email_outbox o ON o.id = d.outbox_id
+                       WHERE d.prospect_id = ? AND o.status IN ('pending', 'sending', 'retrying', 'sent')
+                       LIMIT 1""",
+                    (int(row["id"]),),
+                ).fetchone()
+                conflicts.append({
+                    "prospect_id": int(row["id"]),
+                    "organisation_name": _text(row["organisation_name"]),
+                    "status": _text(row["status"]).lower(),
+                    "has_active_outreach": bool(active),
+                })
+            return conflicts
+        finally:
+            conn.row_factory = previous_factory
+
     def get_prospect(self, prospect_id: int) -> Optional[Dict[str, Any]]:
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
@@ -673,6 +852,17 @@ class PartnerIntelligence:
             ).fetchall()]
             outreach_statuses = {"approved", "contacted", "responded", "booked", "rejected", "suppressed"}
             queued_drafts = [draft for draft in prospect["drafts"] if draft.get("outbox_id")]
+            outbox_by_draft: Dict[int, Dict[str, Any]] = {}
+            if queued_drafts:
+                for row in conn.execute(
+                    """SELECT d.id AS draft_id, o.id, o.status, o.attempts, o.max_attempts,
+                              o.last_error, o.created_at, o.updated_at, o.sent_at,
+                              o.delivery_status, o.provider_message_id, o.sent_to, o.subject
+                       FROM partner_pitch_drafts d JOIN email_outbox o ON o.id = d.outbox_id
+                       WHERE d.prospect_id = ?""",
+                    (prospect_id,),
+                ).fetchall():
+                    outbox_by_draft[int(row["draft_id"])] = dict(row)
             latest_queued = sorted(
                 queued_drafts,
                 key=lambda draft: (str(draft.get("approved_at") or ""), int(draft.get("id") or 0)),
@@ -681,16 +871,22 @@ class PartnerIntelligence:
                 "SELECT outcome, notes, created_at FROM partner_outreach_outcomes WHERE prospect_id = ? ORDER BY id DESC LIMIT 1",
                 (prospect_id,),
             ).fetchone()
+            outcome_values = [row["outcome"] for row in conn.execute(
+                "SELECT outcome FROM partner_outreach_outcomes WHERE prospect_id = ?", (prospect_id,)
+            ).fetchall()]
             if _text(prospect.get("status")).lower() in outreach_statuses or latest_queued:
                 outbox = None
                 if latest_queued:
-                    row = conn.execute(
-                        """SELECT id, status, attempts, max_attempts, last_error, created_at, updated_at,
-                                  sent_at, delivery_status, provider_message_id, sent_to, subject
-                           FROM email_outbox WHERE id = ?""",
-                        (int(latest_queued["outbox_id"]),),
-                    ).fetchone()
-                    outbox = dict(row) if row else None
+                    raw_outbox = outbox_by_draft.get(int(latest_queued["id"]))
+                    if raw_outbox:
+                        outbox = {
+                            key: raw_outbox.get(key)
+                            for key in (
+                                "id", "status", "attempts", "max_attempts", "last_error",
+                                "created_at", "updated_at", "sent_at", "delivery_status",
+                                "provider_message_id", "sent_to", "subject",
+                            )
+                        }
                 tracking = {
                     "opens": 0, "clicks": 0, "last_open_at": None,
                     "last_click_at": None, "clicked_urls": [],
@@ -727,9 +923,17 @@ class PartnerIntelligence:
                     "outbox": outbox,
                     "latest_outcome": dict(latest_outcome) if latest_outcome else None,
                     "tracking": tracking,
+                    "follow_up": self._follow_up_state(
+                        drafts=prospect["drafts"],
+                        outbox_by_draft=outbox_by_draft,
+                        outcomes=outcome_values,
+                    ),
                 }
             else:
-                prospect["outreach"] = {"is_outreach": False}
+                prospect["outreach"] = {"is_outreach": False, "follow_up": {"due": False}}
+            prospect["recipient_conflicts"] = self._recipient_conflicts(
+                conn, prospect.get("contact_email"), exclude_prospect_id=prospect_id
+            )
             prospect["contact_candidates"] = [candidate for item in conn.execute(
                 "SELECT * FROM partner_contact_candidates WHERE prospect_id = ? ORDER BY CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC, id DESC", (prospect_id,)
             ).fetchall() if not (candidate := dict(item)).get("contact_email") or is_plausible_contact_email(candidate["contact_email"])]
@@ -1998,6 +2202,16 @@ class PartnerIntelligence:
         if not prospect or not _text(prospect["contact_email"]) or not is_plausible_contact_email(_text(prospect["contact_email"])):
             raise PartnerIntelligenceError("A verified recipient email is required for handoff.")
         with self.database._connect() as conn:
+            conflicts = self._recipient_conflicts(
+                conn, prospect["contact_email"], exclude_prospect_id=int(prospect["id"])
+            )
+            active_conflicts = [item for item in conflicts if item["has_active_outreach"]]
+            if active_conflicts:
+                names = ", ".join(item["organisation_name"] for item in active_conflicts[:3])
+                raise PartnerIntelligenceError(
+                    "This recipient already has active outreach from "
+                    f"{names}. Close that outreach or use a different contact before sending another email."
+                )
             if conn.execute(
                 "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",
                 (_normalise_contact(prospect["contact_email"]),),
@@ -2044,24 +2258,480 @@ class PartnerIntelligence:
         prospect = self.get_prospect(prospect_id)
         if not prospect:
             raise PartnerIntelligenceError("Prospect not found.")
-        if outcome in {"handed_off", "contacted"} and not any(draft["status"] == "approved" for draft in prospect["drafts"]):
+        if outcome in {"handed_off", "contacted", "bounced", "complained"} and not any(draft["status"] == "approved" for draft in prospect["drafts"]):
             raise PartnerIntelligenceError("A human-approved pitch is required before a handoff or contact outcome.")
-        status = "suppressed" if outcome == "opted_out" else ({
+        status = "suppressed" if outcome in SUPPRESSING_OUTCOMES else ({
             "handed_off": "approved", "replied": "responded", "meeting": "responded",
             "booked": "booked", "declined": "rejected",
         }.get(outcome, outcome))
+        notes = _text(payload.get("notes"))
         with self.database._connect() as conn:
             cursor = conn.execute("INSERT INTO partner_outreach_outcomes (prospect_id, pitch_draft_id, outcome, notes, actor) VALUES (?, ?, ?, ?, ?)",
-                                  (prospect_id, payload.get("pitch_draft_id"), outcome, _text(payload.get("notes")), actor))
-            if outcome == "opted_out":
+                                  (prospect_id, payload.get("pitch_draft_id"), outcome, notes, actor))
+            if outcome in SUPPRESSING_OUTCOMES:
                 contact = _normalise_contact(prospect.get("contact_email")) or _normalise_contact(prospect.get("website"))
                 if contact:
-                    conn.execute("INSERT OR IGNORE INTO partner_suppressions (normalized_contact, reason, actor) VALUES (?, ?, ?)", (contact, _text(payload.get("notes")) or "opted out", actor))
+                    reason = {
+                        "opted_out": notes or "opted out",
+                        "bounced": notes or "bounced",
+                        "complained": notes or "complained",
+                    }[outcome]
+                    conn.execute("INSERT OR IGNORE INTO partner_suppressions (normalized_contact, reason, actor) VALUES (?, ?, ?)", (contact, reason[:240], actor))
             conn.execute("UPDATE partner_prospects SET status = ?, updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?", (status, prospect_id))
             self.database._append_audit_event_conn(conn, entity_type="partner_prospect", entity_id=prospect_id,
                 event_type=f"outcome_{outcome}", actor=actor, source="partner_intelligence", after={"outcome_id": int(cursor.lastrowid)})
             conn.commit()
         return self.get_prospect(prospect_id) or {}
+
+    @staticmethod
+    def _follow_up_body(prospect: Dict[str, Any]) -> str:
+        salutation = _salutation_name(prospect.get("contact_name"))
+        organisation = _text(prospect.get("organisation_name")) or "your work"
+        return (
+            f"Hi {salutation},\n\n"
+            "I wanted to gently bring this back to the top of your inbox in case it slipped through during a busy week.\n\n"
+            "I still think there’s a thoughtful conversation here between Mirror Talk’s listeners and "
+            f"{organisation}’s work, and I’d be glad to explore it whenever the timing is right.\n\n"
+            "If it isn’t a fit right now, just let me know and I’ll close the loop.\n\n"
+            "Warm regards,\nTobi\nMirror Talk: Soulful Conversations"
+        )
+
+    def draft_follow_up(self, draft_id: int, *, actor: str, force: bool = False) -> Dict[str, Any]:
+        """Draft one short, grounded follow-up for a sent pitch with no recorded reply."""
+        draft_id = int(draft_id or 0)
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            original = conn.execute(
+                "SELECT * FROM partner_pitch_drafts WHERE id = ?", (draft_id,)
+            ).fetchone()
+            if not original:
+                raise PartnerIntelligenceError("Pitch draft not found.")
+            if original["follow_up_of_draft_id"]:
+                raise PartnerIntelligenceError("Follow-ups can only be drafted from the original pitch.")
+            outbox_row = conn.execute(
+                "SELECT * FROM email_outbox WHERE id = ?", (int(original["outbox_id"] or 0),)
+            ).fetchone() if original["outbox_id"] else None
+            if not outbox_row or outbox_row["status"] != "sent":
+                raise PartnerIntelligenceError(
+                    "A follow-up can only be drafted after the original email has been sent."
+                )
+            prospect_id = int(original["prospect_id"])
+            outcomes = [
+                row["outcome"] for row in conn.execute(
+                    "SELECT outcome FROM partner_outreach_outcomes WHERE prospect_id = ?", (prospect_id,)
+                ).fetchall()
+            ]
+            if any(outcome in TERMINAL_OUTCOMES for outcome in outcomes):
+                raise PartnerIntelligenceError(
+                    "This outreach already has a final outcome; no follow-up is needed."
+                )
+            follow_ups = [dict(row) for row in conn.execute(
+                """SELECT d.*, o.status AS outbox_status
+                   FROM partner_pitch_drafts d LEFT JOIN email_outbox o ON o.id = d.outbox_id
+                   WHERE d.prospect_id = ? AND d.follow_up_of_draft_id IS NOT NULL
+                     AND d.status != 'retired' AND d.outbox_id IS NOT NULL
+                     AND o.status IN ('pending', 'sending', 'retrying', 'sent')""",
+                (prospect_id,),
+            ).fetchall()]
+            if follow_ups:
+                raise PartnerIntelligenceError(
+                    "A follow-up has already been queued or sent for this outreach."
+                )
+            pending = conn.execute(
+                """SELECT * FROM partner_pitch_drafts
+                   WHERE prospect_id = ? AND follow_up_of_draft_id IS NOT NULL
+                     AND status != 'retired' AND outbox_id IS NULL
+                     AND status IN ('draft', 'approved')
+                   ORDER BY id DESC LIMIT 1""",
+                (prospect_id,),
+            ).fetchone()
+            if pending and not force:
+                return self.get_prospect(prospect_id) or {}
+            prospect = conn.execute(
+                "SELECT * FROM partner_prospects WHERE id = ?", (prospect_id,)
+            ).fetchone()
+            if not prospect:
+                raise PartnerIntelligenceError("Prospect not found.")
+            if _text(prospect["status"]).lower() == "suppressed" or conn.execute(
+                "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",
+                (_normalise_contact(prospect["contact_email"]),),
+            ).fetchone():
+                raise PartnerIntelligenceError("This contact is suppressed and cannot receive a follow-up.")
+            sent_at = _parse_date(
+                outbox_row["sent_at"] or outbox_row["updated_at"] or outbox_row["created_at"]
+            )
+            threshold = _follow_up_after_days()
+            elapsed = (datetime.now(timezone.utc) - sent_at).days if sent_at else 0
+            if not force and elapsed < threshold:
+                raise PartnerIntelligenceError(
+                    f"Follow-ups are suggested after {threshold} days without a reply. "
+                    f"This email was sent {max(0, elapsed)} day(s) ago."
+                )
+            subject = _text(original["subject"])
+            follow_subject = subject if subject.lower().startswith("re:") else f"Re: {subject}"
+            body = self._finalize_pitch_body(
+                self._follow_up_body(dict(prospect)), None
+            )
+            version = int(conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM partner_pitch_drafts WHERE prospect_id = ?",
+                (prospect_id,),
+            ).fetchone()[0])
+            if pending:
+                conn.execute(
+                    "UPDATE partner_pitch_drafts SET status = 'retired' WHERE id = ?",
+                    (int(pending["id"]),),
+                )
+            cursor = conn.execute(
+                """INSERT INTO partner_pitch_drafts
+                   (prospect_id, version, subject, body, evidence_ids_json, generated_by,
+                    angle_title, angle_rationale, template_id, tone, objective,
+                    selected_at, selected_by, follow_up_of_draft_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?)""",
+                (
+                    prospect_id, version, follow_subject, body,
+                    _text(original["evidence_ids_json"]) or "[]", actor,
+                    _text(original["angle_title"]) or "Partnership follow-up",
+                    _text(original["angle_rationale"]) or "Short follow-up to the earlier pitch.",
+                    _text(original["template_id"]) or "editorial_conversation",
+                    _text(original["tone"]) or "warm",
+                    "Polite follow-up to the earlier conversation", actor, int(original["id"]),
+                ),
+            )
+            new_id = int(cursor.lastrowid)
+            self.database._append_audit_event_conn(
+                conn, entity_type="partner_pitch", entity_id=new_id,
+                event_type="follow_up_drafted", actor=actor, source="partner_intelligence",
+                before=None, after={"prospect_id": prospect_id, "follow_up_of_draft_id": int(original["id"])},
+            )
+            conn.commit()
+        return self.get_prospect(prospect_id) or {}
+
+    def handle_delivery_failure(
+        self, *, provider_message_id: str, event_type: str, recipient: str = "",
+        detail: str = "", actor: str = "resend-webhook",
+    ) -> Dict[str, Any]:
+        """Suppress a partner contact and record the outcome when delivery bounces or complains."""
+        outcome = {"email.bounced": "bounced", "email.complained": "complained"}.get(
+            _text(event_type).lower()
+        )
+        provider_message_id = _text(provider_message_id)
+        if not outcome or not provider_message_id:
+            return {"partner_matched": False}
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            outbox = conn.execute(
+                "SELECT id FROM email_outbox WHERE provider_message_id = ? ORDER BY id DESC LIMIT 1",
+                (provider_message_id,),
+            ).fetchone()
+            if not outbox:
+                return {"partner_matched": False}
+            draft = conn.execute(
+                "SELECT * FROM partner_pitch_drafts WHERE outbox_id = ? ORDER BY id DESC LIMIT 1",
+                (int(outbox["id"]),),
+            ).fetchone()
+            if not draft:
+                return {"partner_matched": False}
+            prospect = conn.execute(
+                "SELECT * FROM partner_prospects WHERE id = ?", (int(draft["prospect_id"]),)
+            ).fetchone()
+            if not prospect:
+                return {"partner_matched": False}
+            prospect_email = _normalise_contact(prospect["contact_email"])
+            given_email = _sender_address(recipient)
+            if given_email and prospect_email and given_email != prospect_email:
+                return {"partner_matched": False}
+            existing = conn.execute(
+                "SELECT 1 FROM partner_outreach_outcomes WHERE prospect_id = ? AND outcome = ? LIMIT 1",
+                (int(prospect["id"]), outcome),
+            ).fetchone()
+            if existing:
+                return {
+                    "partner_matched": True, "partner_outcome": outcome,
+                    "partner_suppressed": False, "partner_duplicate": True,
+                }
+            notes = _text(detail)[:240] or (
+                "Delivery bounced" if outcome == "bounced" else "Spam complaint recorded"
+            )
+            conn.execute(
+                """INSERT INTO partner_outreach_outcomes
+                   (prospect_id, pitch_draft_id, outcome, notes, actor) VALUES (?, ?, ?, ?, ?)""",
+                (int(prospect["id"]), int(draft["id"]), outcome, notes, actor),
+            )
+            address = prospect_email or given_email
+            if address:
+                conn.execute(
+                    "INSERT OR IGNORE INTO partner_suppressions (normalized_contact, reason, actor) VALUES (?, ?, ?)",
+                    (address, f"resend_{outcome}", actor),
+                )
+            conn.execute(
+                "UPDATE partner_prospects SET status = 'suppressed', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
+                (int(prospect["id"]),),
+            )
+            conn.execute(
+                "UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status IN ('draft', 'approved') AND outbox_id IS NULL",
+                (int(prospect["id"]),),
+            )
+            self.database._append_audit_event_conn(
+                conn, entity_type="partner_prospect", entity_id=int(prospect["id"]),
+                event_type=f"outcome_{outcome}", actor=actor, source="resend-webhook",
+                after={"outcome": outcome, "outbox_id": int(outbox["id"])},
+            )
+            conn.commit()
+        return {
+            "partner_matched": True, "partner_outcome": outcome,
+            "partner_suppressed": True, "prospect_id": int(prospect["id"]),
+        }
+
+    def record_opt_out(
+        self, draft_id: int, outbox_id: int, *, actor: str = "partner-email-optout"
+    ) -> Dict[str, Any]:
+        """Record a recipient's one-click opt-out and permanently suppress the contact."""
+        draft_id, outbox_id = int(draft_id or 0), int(outbox_id or 0)
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            draft = conn.execute(
+                "SELECT * FROM partner_pitch_drafts WHERE id = ? AND outbox_id = ?",
+                (draft_id, outbox_id),
+            ).fetchone()
+            prospect = conn.execute(
+                "SELECT * FROM partner_prospects WHERE id = ?",
+                (int(draft["prospect_id"]),),
+            ).fetchone() if draft else None
+            if not draft or not prospect:
+                raise PartnerIntelligenceError("Invalid opt-out link.")
+            existing = conn.execute(
+                "SELECT 1 FROM partner_outreach_outcomes WHERE prospect_id = ? AND outcome = 'opted_out' LIMIT 1",
+                (int(prospect["id"]),),
+            ).fetchone()
+            if existing:
+                return {"recorded": False, "already_opted_out": True}
+            conn.execute(
+                """INSERT INTO partner_outreach_outcomes
+                   (prospect_id, pitch_draft_id, outcome, notes, actor)
+                   VALUES (?, ?, 'opted_out', ?, ?)""",
+                (int(prospect["id"]), draft_id, "One-click opt-out from partner email", actor),
+            )
+            address = _normalise_contact(prospect["contact_email"])
+            if address:
+                conn.execute(
+                    "INSERT OR IGNORE INTO partner_suppressions (normalized_contact, reason, actor) VALUES (?, 'one_click_opt_out', ?)",
+                    (address, actor),
+                )
+            conn.execute(
+                "UPDATE partner_prospects SET status = 'suppressed', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
+                (int(prospect["id"]),),
+            )
+            conn.execute(
+                "UPDATE partner_pitch_drafts SET status = 'retired' WHERE prospect_id = ? AND status IN ('draft', 'approved') AND outbox_id IS NULL",
+                (int(prospect["id"]),),
+            )
+            self.database._append_audit_event_conn(
+                conn, entity_type="partner_prospect", entity_id=int(prospect["id"]),
+                event_type="outcome_opted_out", actor=actor, source="partner-email-optout",
+                after={"outcome": "opted_out", "draft_id": draft_id},
+            )
+            conn.commit()
+        return {"recorded": True, "already_opted_out": False}
+
+    def process_inbound_message(
+        self, payload: Dict[str, Any], *, actor: str = "inbound-email"
+    ) -> Dict[str, Any]:
+        """Match one inbound email to a partner outreach and record a human reply, ignoring auto-replies."""
+        sender = _sender_address(
+            payload.get("from") or payload.get("sender") or payload.get("email")
+        )
+        if not sender:
+            return {"matched": False, "reason": "missing_sender"}
+        subject = _text(payload.get("subject"))[:300]
+        message_id = _text(
+            payload.get("message_id") or payload.get("message-id") or payload.get("id")
+        )
+        headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+        auto_flag = payload.get("auto_submitted")
+        auto = _looks_like_auto_reply(subject, headers)
+        if auto_flag is not None and _text(auto_flag).casefold() not in {"", "no", "false", "0"}:
+            auto = True
+        received_at = _text(payload.get("received_at"))[:64]
+        if message_id:
+            key_source = f"mid|{message_id}"
+        else:
+            snippet = _text(payload.get("text") or payload.get("body"))[:400]
+            key_source = f"msg|{sender}|{subject}|{received_at}|{snippet}"
+        message_key = hashlib.sha256(key_source.encode("utf-8")).hexdigest()
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            existing = conn.execute(
+                "SELECT * FROM partner_inbound_messages WHERE message_key = ?", (message_key,)
+            ).fetchone()
+            if existing:
+                return {
+                    "matched": True, "duplicate": True, "kind": existing["kind"],
+                    "prospect_id": int(existing["prospect_id"] or 0),
+                }
+            rows = conn.execute(
+                """SELECT p.id AS prospect_id, p.organisation_name, p.contact_email,
+                          d.id AS draft_id, d.follow_up_of_draft_id, o.sent_at
+                   FROM partner_prospects p
+                   JOIN partner_pitch_drafts d ON d.prospect_id = p.id
+                   JOIN email_outbox o ON o.id = d.outbox_id
+                   WHERE o.status = 'sent'"""
+            ).fetchall()
+            candidates = [
+                row for row in rows if _sender_address(row["contact_email"]) == sender
+            ]
+            if not candidates:
+                return {"matched": False, "reason": "no_sent_outreach_to_sender", "kind": "auto_reply" if auto else "reply"}
+            candidates.sort(
+                key=lambda row: (str(row["sent_at"] or ""), int(row["draft_id"] or 0)), reverse=True
+            )
+            match = candidates[0]
+            prospect_id, draft_id = int(match["prospect_id"]), int(match["draft_id"])
+            kind = "auto_reply" if auto else "reply"
+            conn.execute(
+                """INSERT INTO partner_inbound_messages
+                   (message_key, prospect_id, pitch_draft_id, sender, subject, kind, received_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (message_key, prospect_id, draft_id, sender, subject, kind, received_at),
+            )
+            outcome = None
+            if kind == "reply":
+                already_replied = conn.execute(
+                    "SELECT 1 FROM partner_outreach_outcomes WHERE prospect_id = ? AND outcome = 'replied' LIMIT 1",
+                    (prospect_id,),
+                ).fetchone()
+                if not already_replied:
+                    notes = f"Reply received: {subject}"[:240] if subject else "Reply received"
+                    conn.execute(
+                        """INSERT INTO partner_outreach_outcomes
+                           (prospect_id, pitch_draft_id, outcome, notes, actor) VALUES (?, ?, 'replied', ?, ?)""",
+                        (prospect_id, draft_id, notes, actor),
+                    )
+                    conn.execute(
+                        "UPDATE partner_prospects SET status = 'responded', updated_at = CURRENT_TIMESTAMP, row_version = row_version + 1 WHERE id = ?",
+                        (prospect_id,),
+                    )
+                    self.database._append_audit_event_conn(
+                        conn, entity_type="partner_prospect", entity_id=prospect_id,
+                        event_type="outcome_replied", actor=actor, source="inbound-email",
+                        after={"sender": sender, "subject": subject, "auto_detected": True},
+                    )
+                    outcome = "replied"
+            conn.commit()
+        return {
+            "matched": True, "duplicate": False, "kind": kind,
+            "prospect_id": prospect_id, "outcome": outcome,
+        }
+
+    @staticmethod
+    def partner_reply_imap_config() -> Dict[str, Any]:
+        try:
+            port = int(os.environ.get("MIRROR_TALK_PARTNER_IMAP_PORT", "993") or "993")
+        except (TypeError, ValueError):
+            port = 993
+        try:
+            interval = int(float(os.environ.get("MIRROR_TALK_PARTNER_REPLY_SYNC_INTERVAL_SECONDS", "900") or "900"))
+        except (TypeError, ValueError):
+            interval = 900
+        return {
+            "enabled": os.environ.get("MIRROR_TALK_PARTNER_IMAP_ENABLED", "false").strip().lower() == "true",
+            "host": os.environ.get("MIRROR_TALK_PARTNER_IMAP_HOST", "").strip(),
+            "port": port,
+            "username": os.environ.get("MIRROR_TALK_PARTNER_IMAP_USERNAME", "").strip(),
+            "password": os.environ.get("MIRROR_TALK_PARTNER_IMAP_PASSWORD", ""),
+            "mailbox": os.environ.get("MIRROR_TALK_PARTNER_IMAP_MAILBOX", "INBOX").strip() or "INBOX",
+            "interval_seconds": max(120, interval),
+        }
+
+    def sync_partner_replies_from_imap(self, *, actor: str = "partner-reply-sync", limit: int = 50) -> Dict[str, Any]:
+        """Poll a mailbox for unread partner replies without marking unrelated mail as read."""
+        import email
+        import imaplib
+        from email.header import decode_header, make_header
+        from email.utils import parsedate_to_datetime
+
+        config = self.partner_reply_imap_config()
+        if not config["host"] or not config["username"] or not config["password"]:
+            raise PartnerIntelligenceError(
+                "Reply sync is not configured. Set MIRROR_TALK_PARTNER_IMAP_HOST, _USERNAME, and _PASSWORD."
+            )
+        summary: Dict[str, Any] = {
+            "fetched": 0, "matched": 0, "replied": 0, "auto_replies": 0,
+            "duplicates": 0, "errors": [], "checked_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        }
+        try:
+            imap = imaplib.IMAP4_SSL(config["host"], config["port"], timeout=20)
+        except Exception as exc:
+            raise PartnerIntelligenceError(f"Could not connect to the reply mailbox: {exc}") from exc
+        try:
+            imap.login(config["username"], config["password"])
+            status, _ = imap.select(config["mailbox"], readonly=False)
+            if status != "OK":
+                raise PartnerIntelligenceError("Could not open the reply mailbox folder.")
+            since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%d-%b-%Y")
+            status, data = imap.uid("search", None, "UNSEEN", "SINCE", since)
+            if status != "OK":
+                raise PartnerIntelligenceError("Could not search the reply mailbox.")
+            uids = [item for item in (data[0] or b"").split() if item][-max(1, min(200, int(limit))):]
+            for uid in uids:
+                status, message_data = imap.uid(
+                    "fetch", uid,
+                    "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID AUTO-SUBMITTED X-AUTOREPLY PRECEDENCE X-PRECEDENCE DATE)])",
+                )
+                if status != "OK" or not message_data:
+                    continue
+                raw = next((part[1] for part in message_data if isinstance(part, tuple)), b"")
+                if not raw:
+                    continue
+                message = email.message_from_bytes(raw)
+
+                def decoded_header(name: str) -> str:
+                    value = message.get(name, "")
+                    if not value:
+                        return ""
+                    try:
+                        return str(make_header(decode_header(value)))
+                    except Exception:
+                        return str(value)
+
+                received = ""
+                if message.get("Date"):
+                    try:
+                        received = parsedate_to_datetime(message.get("Date")).astimezone(timezone.utc).isoformat()
+                    except Exception:
+                        received = ""
+                payload = {
+                    "from": decoded_header("From"),
+                    "subject": decoded_header("Subject"),
+                    "message_id": decoded_header("Message-ID"),
+                    "received_at": received,
+                    "headers": {
+                        name: message.get(name, "")
+                        for name in ("Auto-Submitted", "X-Autoreply", "Precedence", "X-Precedence")
+                        if message.get(name)
+                    },
+                }
+                summary["fetched"] += 1
+                try:
+                    result = self.process_inbound_message(payload, actor=actor)
+                except Exception as exc:
+                    summary["errors"].append(str(exc)[:200])
+                    continue
+                if not result.get("matched"):
+                    continue
+                if result.get("duplicate"):
+                    summary["duplicates"] += 1
+                elif result.get("kind") == "reply":
+                    summary["matched"] += 1
+                    summary["replied"] += 1
+                else:
+                    summary["matched"] += 1
+                    summary["auto_replies"] += 1
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+        return summary
 
     def record_quality_review(self, draft_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
         """Capture human review quality scores (1-5) for a pitch draft."""
@@ -2482,12 +3152,36 @@ class PartnerIntelligence:
         params["s"] = self.tracking_signature(kind, draft_id, outbox_id, target if kind == "click" else "")
         return f"{self.public_base_url()}/api/partner-outreach/track/{kind}?{urlencode(params)}"
 
+    def opt_out_url(self, draft_id: int, outbox_id: int) -> str:
+        params = {
+            "d": str(int(draft_id)), "o": str(int(outbox_id)),
+            "s": self.tracking_signature("optout", draft_id, outbox_id),
+        }
+        return f"{self.public_base_url()}/api/partner-outreach/opt-out?{urlencode(params)}"
+
+    def outreach_headers(self, outbox_id: int) -> Dict[str, str]:
+        """Return RFC 8058 one-click unsubscribe headers for an approved partner email."""
+        with self.database._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM partner_pitch_drafts WHERE outbox_id = ? ORDER BY id DESC LIMIT 1",
+                (int(outbox_id or 0),),
+            ).fetchone()
+        if not row:
+            return {}
+        url = self.opt_out_url(int(row[0]), int(outbox_id))
+        return {
+            "List-Unsubscribe": f"<{url}>",
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        }
+
     def verify_tracking_signature(
         self, kind: str, draft_id: int, outbox_id: int, signature: str, target: str = ""
     ) -> bool:
-        if kind not in {"open", "click"}:
+        if kind not in {"open", "click", "optout"}:
             return False
-        expected = self.tracking_signature(kind, draft_id, outbox_id, target if kind == "click" else "")
+        expected = self.tracking_signature(
+            kind, draft_id, outbox_id, target if kind == "click" else ""
+        )
         return bool(signature) and hmac.compare_digest(expected, str(signature))
 
     @staticmethod
@@ -2548,7 +3242,43 @@ class PartnerIntelligence:
             ).fetchone()
         if not draft:
             return ""
-        draft_id = int(draft["id"])
+        return self._render_outreach_html(
+            draft_id=int(draft["id"]), outbox_id=int(outbox_id), body=body, tracking=True
+        )
+
+    def preview_outreach_html(self, draft_id: int) -> Dict[str, Any]:
+        """Return the exact visual email preview without pixel, tracking, or side effects."""
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            draft = conn.execute(
+                """SELECT d.*, p.organisation_name, p.contact_name, p.contact_email
+                   FROM partner_pitch_drafts d JOIN partner_prospects p ON p.id = d.prospect_id
+                   WHERE d.id = ?""",
+                (int(draft_id or 0),),
+            ).fetchone()
+        if not draft:
+            raise PartnerIntelligenceError("Pitch draft not found.")
+        body = _text(draft["body"])
+        return {
+            "draft_id": int(draft["id"]),
+            "prospect_id": int(draft["prospect_id"]),
+            "organisation_name": _text(draft["organisation_name"]),
+            "contact_name": _text(draft["contact_name"]),
+            "contact_email": _text(draft["contact_email"]),
+            "subject": _text(draft["subject"]),
+            "body": body,
+            "html": self._render_outreach_html(
+                draft_id=int(draft["id"]),
+                outbox_id=int(draft["outbox_id"] or 0),
+                body=body,
+                tracking=False,
+            ),
+            "status": _text(draft["status"]),
+            "outbox_id": int(draft["outbox_id"] or 0),
+            "follow_up_of_draft_id": draft["follow_up_of_draft_id"],
+        }
+
+    def _render_outreach_html(self, *, draft_id: int, outbox_id: int, body: str, tracking: bool) -> str:
         base = self.public_base_url().rstrip("/")
         link_pattern = re.compile(r"https?://[^\s<>\"']+")
 
@@ -2563,8 +3293,11 @@ class PartnerIntelligence:
             return "this link"
 
         def render_link_anchor(href: str, label: str) -> str:
-            tracked = self.tracking_url("click", draft_id, int(outbox_id), target=href)
-            return f'<a href="{html_escape(tracked, quote=True)}">{html_escape(label)}</a>'
+            target = (
+                self.tracking_url("click", draft_id, outbox_id, target=href)
+                if tracking else href
+            )
+            return f'<a href="{html_escape(target, quote=True)}">{html_escape(label)}</a>'
 
         def render_line(line: str) -> str:
             stripped = line.strip()
@@ -2598,9 +3331,9 @@ class PartnerIntelligence:
             for paragraph in paragraphs
         ]
         pixel = (
-            f'<img src="{html_escape(self.tracking_url("open", draft_id, int(outbox_id)), quote=True)}" '
+            f'<img src="{html_escape(self.tracking_url("open", draft_id, outbox_id), quote=True)}" '
             'width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;" />'
-        )
+        ) if tracking and outbox_id > 0 else ""
         # Deliberately minimal, unstyled message HTML: no forced background, text color, font,
         # card, or footer, so the email client's own compose typography and light/dark theme apply
         # just as they would to a normally typed message.
@@ -2903,7 +3636,7 @@ class PartnerIntelligence:
         url_re = re.compile(r"https?://[^\s<>\"']+")
         sent_link_counts: Dict[str, int] = {}
         email_rows: List[Dict[str, Any]] = []
-        sent = queued = failed = 0
+        sent = queued = failed = delivery_issues = 0
         total_opens = total_clicks = unique_opens = unique_clicks = 0
         for row in drafts:
             draft_id = int(row.get("draft_id") or 0)
@@ -2926,6 +3659,10 @@ class PartnerIntelligence:
                 queued += 1
             elif status in {"failed", "dead_letter"}:
                 failed += 1
+            delivery_status = _text(row.get("delivery_status")).lower()
+            needs_attention = status in {"failed", "dead_letter"} or delivery_status in {"bounced", "complained"}
+            if needs_attention:
+                delivery_issues += 1
             email_rows.append({
                 "prospect_id": int(row.get("prospect_id") or 0),
                 "organisation_name": _text(row.get("organisation_name")),
@@ -2938,7 +3675,8 @@ class PartnerIntelligence:
                 "attempts": int(row.get("attempts") or 0),
                 "queued_at": row.get("queued_at"),
                 "sent_at": row.get("sent_at"),
-                "delivery_status": _text(row.get("delivery_status")),
+                "delivery_status": delivery_status,
+                "needs_attention": needs_attention,
                 "last_error": _text(row.get("last_error")),
                 "opens": opens,
                 "clicks": clicks,
@@ -2969,6 +3707,7 @@ class PartnerIntelligence:
             "sent": sent,
             "queued": queued,
             "failed": failed,
+            "delivery_issues": delivery_issues,
             "total_opens": total_opens,
             "unique_opens": unique_opens,
             "total_clicks": total_clicks,

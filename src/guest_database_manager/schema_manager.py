@@ -2975,6 +2975,99 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_079_partner_outreach_hardening(conn: sqlite3.Connection) -> None:
+        """Track follow-ups, delivery-failure outcomes, and inbound replies safely."""
+        SchemaManager._add_column_if_missing(
+            conn, "partner_pitch_drafts", "follow_up_of_draft_id", "INTEGER"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS partner_outreach_outcomes_v79 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                prospect_id INTEGER NOT NULL,
+                pitch_draft_id INTEGER,
+                outcome TEXT NOT NULL CHECK (outcome IN (
+                    'handed_off', 'contacted', 'replied', 'meeting', 'booked',
+                    'declined', 'opted_out', 'bounced', 'complained'
+                )),
+                notes TEXT,
+                actor TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (prospect_id) REFERENCES partner_prospects(id) ON DELETE CASCADE,
+                FOREIGN KEY (pitch_draft_id) REFERENCES partner_pitch_drafts(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO partner_outreach_outcomes_v79
+               (id, prospect_id, pitch_draft_id, outcome, notes, actor, created_at)
+               SELECT id, prospect_id, pitch_draft_id, outcome, notes, actor, created_at
+               FROM partner_outreach_outcomes"""
+        )
+        conn.execute("DROP TABLE partner_outreach_outcomes")
+        conn.execute(
+            "ALTER TABLE partner_outreach_outcomes_v79 RENAME TO partner_outreach_outcomes"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS partner_inbound_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_key TEXT NOT NULL UNIQUE,
+                prospect_id INTEGER,
+                pitch_draft_id INTEGER,
+                sender TEXT NOT NULL DEFAULT '',
+                subject TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'reply' CHECK (kind IN ('reply', 'auto_reply')),
+                received_at TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (prospect_id) REFERENCES partner_prospects(id) ON DELETE SET NULL,
+                FOREIGN KEY (pitch_draft_id) REFERENCES partner_pitch_drafts(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_partner_pitch_follow_up "
+            "ON partner_pitch_drafts(follow_up_of_draft_id)"
+        )
+
+    @staticmethod
+    def _migration_080_social_intelligence_learning(conn: sqlite3.Connection) -> None:
+        """Add delivery-level clip metrics and recency-weighted timing samples."""
+        SchemaManager._add_column_if_missing(
+            conn, "social_time_slots", "effective_samples", "REAL NOT NULL DEFAULT 0"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS social_clip_delivery_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                clip_post_id INTEGER NOT NULL,
+                delivery_id INTEGER,
+                platform TEXT NOT NULL DEFAULT '',
+                account_id INTEGER NOT NULL DEFAULT 0,
+                account_label TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                provider_post_id TEXT NOT NULL DEFAULT '',
+                captured_date TEXT NOT NULL,
+                impressions INTEGER,
+                views INTEGER,
+                likes INTEGER,
+                comments INTEGER,
+                shares INTEGER,
+                saves INTEGER,
+                score REAL NOT NULL DEFAULT 0.2,
+                raw_json TEXT NOT NULL DEFAULT '{}',
+                source TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                captured_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (clip_post_id) REFERENCES social_clip_posts(id) ON DELETE CASCADE,
+                FOREIGN KEY (delivery_id) REFERENCES social_clip_post_deliveries(id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_clip_delivery_metrics_day
+               ON social_clip_delivery_metrics(clip_post_id, account_id, captured_date)"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_clip_delivery_metrics_post
+               ON social_clip_delivery_metrics(clip_post_id, captured_date DESC)"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3058,6 +3151,8 @@ class SchemaManager:
             (76, "clip_multi_account_deliveries", SchemaManager._migration_076_clip_multi_account_deliveries),
             (77, "partner_growth_quality", SchemaManager._migration_077_partner_growth_quality),
             (78, "partner_outreach_tracking", SchemaManager._migration_078_partner_outreach_tracking),
+            (79, "partner_outreach_hardening", SchemaManager._migration_079_partner_outreach_hardening),
+            (80, "social_intelligence_learning", SchemaManager._migration_080_social_intelligence_learning),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

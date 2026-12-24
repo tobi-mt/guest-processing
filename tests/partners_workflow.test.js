@@ -158,3 +158,29 @@ test('approved outreach leaves the active pitch workflow for the Sent / Outreach
   ], 'stage');
   assert.deepEqual(sorted.map((item) => item.id), [2, 1]);
 });
+
+test('sent pitches without a reply move to the follow-up stage until followed up', () => {
+  const sent = {
+    ...base,
+    contact_name: 'Ava',
+    contact_research: [{}],
+    readiness: {needs_independent_source: false},
+    outreach: {is_outreach: true, follow_up: {due: false, eligible: false, awaiting_approval: false}},
+  };
+  assert.equal(stageFor(sent), 'outreach');
+  assert.deepEqual(nextStepFor(sent), {action: 'open', label: 'Outreach status'});
+
+  const due = {...sent, outreach: {is_outreach: true, follow_up: {due: true, eligible: true, awaiting_approval: false}}};
+  assert.equal(stageFor(due), 'follow_up');
+  assert.equal(matchesFilters(due, '', 'follow_up'), true);
+  assert.equal(matchesFilters(due, '', 'outreach'), false);
+  assert.deepEqual(nextStepFor(due), {action: 'follow-up', label: 'Draft follow-up'});
+
+  const awaiting = {...sent, outreach: {is_outreach: true, follow_up: {due: true, awaiting_approval: true, draft_id: 12}}};
+  assert.equal(stageFor(awaiting), 'follow_up');
+  assert.deepEqual(nextStepFor(awaiting), {action: 'open', label: 'Review follow-up'});
+
+  const followedUp = {...sent, outreach: {is_outreach: true, follow_up: {due: false, has_follow_up: true}}};
+  assert.equal(stageFor(followedUp), 'outreach');
+  assert.equal(matchesFilters(followedUp, '', 'follow_up'), false);
+});

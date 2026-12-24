@@ -227,7 +227,7 @@ def test_partner_page_serves_recommendation_styles(monkeypatch, temp_db):
         session, _headers = authenticated_session(monkeypatch, base_url)
         page = session.get(f"{base_url}/partners", timeout=5)
         assert page.status_code == 200
-        assert 'partners.css?v=20261223.8' in page.text
+        assert 'partners.css?v=20261224.1' in page.text
         assert 'id="partner-recommended"' in page.text
         assert 'data-stage-filter="recommended"' in page.text
         styles = session.get(f"{base_url}/static/partners.css", timeout=5)
@@ -477,3 +477,150 @@ def test_partner_tracking_routes_record_open_and_click(monkeypatch, temp_db):
         assert overview["total_opens"] >= 1
         assert overview["total_clicks"] >= 1
         assert any(row["url"] == target and row["clicks"] >= 1 for row in overview["links"])
+
+
+def test_partner_preview_follow_up_inbound_and_opt_out_routes(monkeypatch, temp_db):
+    import hashlib
+    import hmac
+    import sqlite3
+    from urllib.parse import urlencode
+
+    monkeypatch.setenv(DASHBOARD_USERNAME_ENV_VAR, "partner-tester")
+    monkeypatch.setenv(DASHBOARD_PASSWORD_ENV_VAR, "local-password")
+    monkeypatch.setenv(DASHBOARD_SESSION_SECRET_ENV_VAR, "partner-test-secret")
+    monkeypatch.setenv(DASHBOARD_ROLE_ENV_VAR, "admin")
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.example")
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_INBOUND_SECRET", "inbound-secret")
+    monkeypatch.delenv("MIRROR_TALK_PARTNER_TRACKING_SECRET", raising=False)
+    monkeypatch.delenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    def signature(kind, draft_id, outbox_id, target=""):
+        message = f"partner|{kind}|{int(draft_id)}|{int(outbox_id)}|{target}"
+        return hmac.new(b"partner-test-secret", message.encode(), hashlib.sha256).hexdigest()[:40]
+
+    with running_server(temp_db.db_path) as base_url:
+        session, headers = authenticated_session(monkeypatch, base_url)
+        created = post(session, base_url, "/api/partners", {
+            "organisation_name": "Hardening Press",
+            "website": "https://hardening.example",
+            "contact_name": "Ava Stone",
+            "contact_email": "ava@hardening.example",
+            "partner_type": "author_publisher",
+            "research_summary": "A current resilience and purpose publisher.",
+        }, headers)
+        prospect_id = created.json()["id"]
+        for url, fact in (
+            ("https://hardening.example/news", "Hardening Press announced a new resilience, purpose and faith community book launch."),
+            ("https://publisher.example/hardening", "Independent coverage confirms a current personal growth, wellbeing and faith community programme."),
+        ):
+            assert post(session, base_url, f"/api/partners/{prospect_id}/evidence", {
+                "source_url": url, "source_title": "Coverage", "fact_text": fact,
+            }, headers).status_code == 200
+        assert post(session, base_url, f"/api/partners/{prospect_id}/contact-research", {
+            "contact_name": "Ava Stone",
+            "source_url": "https://hardening.example/team",
+            "source_title": "Team",
+            "fact_text": "Ava Stone leads partnerships at Hardening Press.",
+        }, headers).status_code == 200
+        drafted = post(session, base_url, f"/api/partners/{prospect_id}/draft", {
+            "template_id": "editorial_conversation", "tone": "warm",
+        }, headers)
+        draft_id = next(item["id"] for item in drafted.json()["drafts"] if item["status"] == "draft")
+
+        preview = session.get(f"{base_url}/api/partner-pitches/{draft_id}/preview", timeout=5)
+        assert preview.status_code == 200
+        preview_html = preview.json()["html"]
+        assert "padding:16px 10px 20px" in preview_html
+        assert "<img" not in preview_html
+        assert "/api/partner-outreach/track/" not in preview_html
+        assert requests.get(f"{base_url}/api/partner-pitches/{draft_id}/preview", timeout=5).status_code == 401
+
+        queued = post(session, base_url, f"/api/partner-pitches/{draft_id}/approve-handoff", {}, headers)
+        assert queued.status_code == 200
+        outbox_id = int(queued.json()["outreach"]["outbox"]["id"])
+        with sqlite3.connect(temp_db.db_path) as conn:
+            conn.execute(
+                "UPDATE email_outbox SET status = 'sent', sent_at = datetime('now', '-8 days'), "
+                "updated_at = datetime('now', '-8 days') WHERE id = ?",
+                (outbox_id,),
+            )
+            conn.commit()
+
+        follow_up_stage = session.get(f"{base_url}/api/partners", params={"stage": "follow_up"}, timeout=5).json()
+        assert [item["id"] for item in follow_up_stage["prospects"]] == [prospect_id]
+        assert follow_up_stage["prospects"][0]["outreach"]["follow_up"]["due"] is True
+        status_payload = session.get(f"{base_url}/api/partners/engine/status", timeout=5).json()
+        assert "reply_sync" in status_payload
+
+        followed = post(session, base_url, f"/api/partner-pitches/{draft_id}/follow-up", {}, headers)
+        assert followed.status_code == 200
+        follow_draft = next(
+            draft for draft in followed.json()["drafts"] if draft.get("follow_up_of_draft_id") == draft_id
+        )
+        assert follow_draft["status"] == "draft"
+        assert follow_draft["body"].rstrip().endswith("Mirror Talk: Soulful Conversations")
+
+        # Reply detection: webhook requires the shared secret and records a human reply.
+        reply_payload = {
+            "from": "Ava Stone <ava@hardening.example>",
+            "subject": "Re: A thoughtful conversation",
+            "message_id": "<http-reply-1@hardening.example>",
+            "text": "Happy to talk next week.",
+        }
+        assert session.post(
+            f"{base_url}/api/partner-outreach/inbound-reply", json=reply_payload, timeout=5
+        ).status_code == 401
+        wrong = session.post(
+            f"{base_url}/api/partner-outreach/inbound-reply", json=reply_payload, timeout=5,
+            headers={"X-Partner-Inbound-Secret": "wrong"},
+        )
+        assert wrong.status_code == 401
+        reply = session.post(
+            f"{base_url}/api/partner-outreach/inbound-reply", json=reply_payload, timeout=5,
+            headers={"X-Partner-Inbound-Secret": "inbound-secret"},
+        )
+        assert reply.status_code == 200
+        assert reply.json()["matched"] is True
+        assert reply.json()["outcome"] == "replied"
+        replied_prospect = next(
+            item for item in session.get(f"{base_url}/api/partners", timeout=5).json()["prospects"]
+            if item["id"] == prospect_id
+        )
+        assert replied_prospect["status"] == "responded"
+        assert replied_prospect["outreach"]["latest_outcome"]["outcome"] == "replied"
+
+        # Signed one-click opt-out: GET only shows a confirmation page, POST suppresses.
+        optout_query = urlencode({
+            "d": draft_id, "o": outbox_id, "s": signature("optout", draft_id, outbox_id),
+        })
+        confirm_page = session.get(f"{base_url}/api/partner-outreach/opt-out?{optout_query}", timeout=5)
+        assert confirm_page.status_code == 200
+        assert "Confirm opt-out" in confirm_page.text
+        still_responded = next(
+            item for item in session.get(f"{base_url}/api/partners", timeout=5).json()["prospects"]
+            if item["id"] == prospect_id
+        )
+        assert still_responded["status"] == "responded"
+        one_click = session.post(
+            f"{base_url}/api/partner-outreach/opt-out?{optout_query}",
+            data="List-Unsubscribe=One-Click",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=5,
+        )
+        assert one_click.status_code == 200
+        assert "opted out" in one_click.text.lower()
+        suppressed = next(
+            item for item in session.get(f"{base_url}/api/partners", timeout=5).json()["prospects"]
+            if item["id"] == prospect_id
+        )
+        assert suppressed["status"] == "suppressed"
+        assert suppressed["outreach"]["latest_outcome"]["outcome"] == "opted_out"
+        bad_optout = session.get(
+            f"{base_url}/api/partner-outreach/opt-out?d={draft_id}&o={outbox_id}&s=bad", timeout=5
+        )
+        assert bad_optout.status_code == 400
+
+        sync_without_config = post(session, base_url, "/api/partners/replies/sync", {}, headers)
+        assert sync_without_config.status_code == 400
+        assert "not configured" in sync_without_config.json()["error"].lower()

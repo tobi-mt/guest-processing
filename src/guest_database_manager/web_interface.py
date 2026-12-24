@@ -992,6 +992,8 @@ class GuestWebService:
     _partner_engine_thread: Optional[Thread] = field(default=None, init=False, repr=False)
     _partner_engine_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
     _partner_engine_worker_thread: Optional[Thread] = field(default=None, init=False, repr=False)
+    _partner_reply_sync_stop: Optional[Event] = field(default=None, init=False, repr=False)
+    _partner_reply_sync_thread: Optional[Thread] = field(default=None, init=False, repr=False)
     _partner_engine_running: bool = field(default=False, init=False, repr=False)
     _partner_engine_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _amplification_worker_stop: Optional[Event] = field(default=None, init=False, repr=False)
@@ -3619,7 +3621,7 @@ class GuestWebService:
         reach_proof = self.get_partner_reach_proof()
         query_text = _normalize_text(query).casefold()
         active_stage = _normalize_text(stage).lower()
-        if active_stage not in {"contact", "research", "sources", "pitch", "outreach", "recommended"}:
+        if active_stage not in {"contact", "research", "sources", "pitch", "follow_up", "outreach", "recommended"}:
             active_stage = "all"
         active_type = _normalize_text(partner_type).lower()
         active_recipient = _normalize_text(recipient).lower()
@@ -3633,7 +3635,7 @@ class GuestWebService:
         if sort_key not in valid_sorts:
             sort_key = "fit"
         confidence_rank = {"high": 3, "medium": 2, "low": 1}
-        stage_rank = {"contact": 0, "research": 1, "sources": 2, "pitch": 3, "outreach": 4}
+        stage_rank = {"contact": 0, "research": 1, "sources": 2, "pitch": 3, "follow_up": 4, "outreach": 5}
 
         def matches(prospect: Dict[str, Any]) -> bool:
             recommendation = prospect.get("recommendation") or {}
@@ -3763,7 +3765,7 @@ class GuestWebService:
             "flagship": sum(1 for prospect in all_prospects if prospect.get("tier") == "flagship"),
             "stages": {
                 stage: sum(1 for prospect in all_prospects if self._partner_stage(prospect) == stage)
-                for stage in ("contact", "research", "sources", "pitch", "outreach")
+                for stage in ("contact", "research", "sources", "pitch", "follow_up", "outreach")
             },
             "policy": {
                 "named_recipient_preferred": True,
@@ -3883,6 +3885,43 @@ class GuestWebService:
     def polish_partner_drafts(self, *, actor: str, dry_run: bool = False) -> Dict[str, Any]:
         return self.partner_intelligence.polish_existing_drafts(actor=actor, dry_run=dry_run)
 
+    def preview_partner_pitch(self, draft_id: int) -> Dict[str, Any]:
+        return self.partner_intelligence.preview_outreach_html(draft_id)
+
+    def draft_partner_follow_up(self, draft_id: int, *, actor: str, force: bool = False) -> Dict[str, Any]:
+        return self.partner_intelligence.draft_follow_up(draft_id, actor=actor, force=force)
+
+    def record_partner_opt_out(self, draft_id: int, outbox_id: int, signature: str) -> Dict[str, Any]:
+        if not self.partner_intelligence.verify_tracking_signature(
+            "optout", draft_id, outbox_id, signature
+        ):
+            raise PartnerIntelligenceError("Invalid opt-out link.")
+        return self.partner_intelligence.record_opt_out(draft_id, outbox_id)
+
+    def record_partner_inbound_reply(self, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
+        return self.partner_intelligence.process_inbound_message(payload, actor=actor)
+
+    def sync_partner_replies(self, *, actor: str) -> Dict[str, Any]:
+        run_id = self.database.start_automation_run(
+            "partner_reply_sync", worker_id=f"{actor}-{secrets.token_hex(4)}"
+        )
+        try:
+            result = self.partner_intelligence.sync_partner_replies_from_imap(actor=actor)
+        except Exception as exc:
+            self.database.finish_automation_run(
+                run_id, status="failed", checked=0, succeeded=0, failed=1,
+                details={"error": str(exc)[:240]},
+            )
+            raise
+        self.database.finish_automation_run(
+            run_id, status="completed" if not result.get("errors") else "partial",
+            checked=int(result.get("fetched") or 0),
+            succeeded=int(result.get("replied") or 0),
+            failed=len(result.get("errors") or []),
+            details=result,
+        )
+        return result
+
     @staticmethod
     def _discovery_bounded_int(payload: Dict[str, Any], key: str, env_key: str, default: int, low: int, high: int) -> int:
         raw = payload.get(key)
@@ -3972,7 +4011,10 @@ class GuestWebService:
     @staticmethod
     def _partner_stage(prospect: Dict[str, Any]) -> str:
         """Return the human-facing next step for one partner prospect."""
-        if (prospect.get("outreach") or {}).get("is_outreach"):
+        outreach = prospect.get("outreach") or {}
+        if outreach.get("is_outreach"):
+            if (outreach.get("follow_up") or {}).get("due"):
+                return "follow_up"
             return "outreach"
         readiness = prospect.get("readiness") or {}
         if readiness.get("needs_recipient") is True and not readiness.get("role_inbox_fallback"):
@@ -4019,6 +4061,7 @@ class GuestWebService:
             "fit_analyzed": 0,
             "recommended_ready": 0,
             "drafts_created": 0,
+            "follow_ups_created": 0,
             "discovery": {},
             "errors": [],
         }
@@ -4174,6 +4217,25 @@ class GuestWebService:
                     summary["errors"].append({"prospect_id": prospect_id, "error": str(exc)[:240]})
                     logger.warning("Partner engine prospect %s failed: %s", prospect_id, exc)
 
+            # Prepare review-ready follow-up drafts for sent pitches that are due; never sends them.
+            for prospect in self.partner_intelligence.list_prospects():
+                follow_up = (prospect.get("outreach") or {}).get("follow_up") or {}
+                if not follow_up.get("eligible") or not follow_up.get("original_draft_id"):
+                    continue
+                try:
+                    self.partner_intelligence.draft_follow_up(
+                        int(follow_up["original_draft_id"]), actor=actor
+                    )
+                    summary["follow_ups_created"] += 1
+                except PartnerIntelligenceError as exc:
+                    logger.info(
+                        "Partner engine skipped follow-up for prospect %s: %s", prospect.get("id"), exc
+                    )
+                except Exception as exc:
+                    summary["errors"].append({
+                        "prospect_id": prospect.get("id"), "error": f"Follow-up: {exc}"[:240],
+                    })
+
             summary["finished_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             self.database.finish_automation_run(
                 run_id,
@@ -4226,9 +4288,7 @@ class GuestWebService:
         thread.start()
         return {"status": "started"}
 
-    def partner_engine_status(self) -> Dict[str, Any]:
-        """Return the latest autonomous partner research state for operators."""
-        latest = self.database.latest_automation_run("partner_engine")
+    def _partner_engine_status_payload(self, latest: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         enabled = os.environ.get("MIRROR_TALK_PARTNER_ENGINE_ENABLED", "false").strip().lower() == "true"
         raw_interval = os.environ.get("MIRROR_TALK_PARTNER_ENGINE_INTERVAL_SECONDS", "86400")
         try:
@@ -4247,6 +4307,23 @@ class GuestWebService:
                 "MIRROR_TALK_PARTNER_DISCOVERY_ENABLED", "false"
             ).strip().lower() == "true",
             "last_run": latest,
+        }
+
+    def partner_engine_status(self) -> Dict[str, Any]:
+        """Return the latest autonomous partner research state for operators."""
+        latest = self.database.latest_automation_run("partner_engine")
+        reply_config = self.partner_intelligence.partner_reply_imap_config()
+        reply_latest = self.database.latest_automation_run("partner_reply_sync")
+        return {
+            **self._partner_engine_status_payload(latest),
+            "reply_sync": {
+                "enabled": bool(reply_config.get("enabled")),
+                "configured": bool(
+                    reply_config.get("host") and reply_config.get("username") and reply_config.get("password")
+                ),
+                "interval_seconds": reply_config.get("interval_seconds"),
+                "last_run": reply_latest,
+            },
         }
 
     def start_partner_engine_worker(self, *, interval_seconds: float | None = None) -> None:
@@ -4331,6 +4408,39 @@ class GuestWebService:
             self._partner_engine_worker_stop.set()
         if self._partner_engine_worker_thread and self._partner_engine_worker_thread.is_alive():
             self._partner_engine_worker_thread.join(timeout=max(0.0, float(timeout_seconds)))
+
+    def start_partner_reply_sync_worker(self) -> None:
+        """Poll the configured reply mailbox for partner replies when enabled."""
+        config = self.partner_intelligence.partner_reply_imap_config()
+        if not (
+            config.get("enabled") and config.get("host")
+            and config.get("username") and config.get("password")
+        ):
+            return
+        if self._partner_reply_sync_thread and self._partner_reply_sync_thread.is_alive():
+            return
+        self._partner_reply_sync_stop = Event()
+        interval = float(config.get("interval_seconds") or 900)
+
+        def run() -> None:
+            assert self._partner_reply_sync_stop is not None
+            while not self._partner_reply_sync_stop.is_set():
+                try:
+                    self.sync_partner_replies(actor="partner-reply-automation")
+                except Exception:
+                    logger.exception("Partner reply sync failed")
+                self._partner_reply_sync_stop.wait(interval)
+
+        self._partner_reply_sync_thread = Thread(
+            target=run, name="partner-reply-sync", daemon=True
+        )
+        self._partner_reply_sync_thread.start()
+
+    def stop_partner_reply_sync_worker(self, *, timeout_seconds: float = 5.0) -> None:
+        if self._partner_reply_sync_stop:
+            self._partner_reply_sync_stop.set()
+        if self._partner_reply_sync_thread and self._partner_reply_sync_thread.is_alive():
+            self._partner_reply_sync_thread.join(timeout=max(0.0, float(timeout_seconds)))
 
     def start_outbox_worker(self, *, interval_seconds: float = 30.0) -> None:
         """Start one daemon worker that continuously drains due communications."""
@@ -5458,6 +5568,32 @@ class GuestWebService:
                 "newsletter_suppressed": suppressed,
                 "newsletter_events_recorded": events_recorded,
             }
+            if event_type == "email.bounced" and not result.get("duplicate"):
+                try:
+                    partner_result = self.partner_intelligence.handle_delivery_failure(
+                        provider_message_id=provider_message_id,
+                        event_type=event_type,
+                        recipient=recipient,
+                        detail=detail,
+                        actor="resend-webhook",
+                    )
+                except Exception:
+                    logger.exception("Partner delivery-failure handling failed")
+                    partner_result = {"partner_matched": False}
+                result = {**result, **partner_result}
+            elif event_type == "email.complained" and not result.get("duplicate"):
+                try:
+                    partner_result = self.partner_intelligence.handle_delivery_failure(
+                        provider_message_id=provider_message_id,
+                        event_type=event_type,
+                        recipient=recipient,
+                        detail=detail,
+                        actor="resend-webhook",
+                    )
+                except Exception:
+                    logger.exception("Partner complaint handling failed")
+                    partner_result = {"partner_matched": False}
+                result = {**result, **partner_result}
         elif event_type in {
             "email.sent", "email.delivered", "email.delivery_delayed",
         } and not result.get("duplicate"):
@@ -11588,6 +11724,9 @@ class GuestWebService:
                     )
                     if partner_html:
                         send_options["html_body"] = partner_html
+                    partner_headers = self.partner_intelligence.outreach_headers(int(entry["id"]))
+                    if partner_headers:
+                        send_options["extra_headers"] = partner_headers
                 sent = email_manager.send_email(
                     _normalize_text(entry.get("sent_to")),
                     _normalize_text(entry.get("subject")),
@@ -12194,6 +12333,34 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._redirect(destination, visitor_cookie=new_cookie)
             return
 
+        if request_path == "/api/partner-outreach/opt-out":
+            query = self._query_params(self.path)
+            try:
+                draft_id = int(query.get("d") or "0")
+                outbox_id = int(query.get("o") or "0")
+            except (TypeError, ValueError):
+                draft_id = outbox_id = 0
+            signature = _normalize_text(query.get("s"))
+            if (
+                draft_id <= 0
+                or outbox_id <= 0
+                or not self.service.partner_intelligence.verify_tracking_signature(
+                    "optout", draft_id, outbox_id, signature
+                )
+            ):
+                self._send_html(
+                    HTTPStatus.BAD_REQUEST,
+                    self._partner_opt_out_html(error="This opt-out link is invalid or has expired."),
+                )
+                return
+            self._send_html(
+                HTTPStatus.OK,
+                self._partner_opt_out_html(
+                    draft_id=draft_id, outbox_id=outbox_id, signature=signature
+                ),
+            )
+            return
+
         if request_path in {"/api/partner-outreach/track/open", "/api/partner-outreach/track/click"}:
             query = self._query_params(self.path)
             kind = "open" if request_path.endswith("/open") else "click"
@@ -12552,6 +12719,19 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
                 return
             self._send_json(HTTPStatus.OK, self.service.list_operations())
+            return
+
+        preview_pitch = re.fullmatch(r"/api/partner-pitches/(\d+)/preview", request_path)
+        if preview_pitch:
+            if not self._is_authorized_dashboard_request():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized dashboard request"})
+                return
+            try:
+                payload = self.service.preview_partner_pitch(int(preview_pitch.group(1)))
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, payload)
             return
 
         if request_path == "/api/partners":
@@ -14001,6 +14181,63 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if urlsplit(self.path).path == "/api/partner-outreach/opt-out":
+            query = self._query_params(self.path)
+            try:
+                content_length = int(self.headers.get("Content-Length", "0") or "0")
+            except (TypeError, ValueError):
+                content_length = 0
+            if 0 < content_length <= 10_000:
+                self.rfile.read(content_length)
+            try:
+                draft_id = int(query.get("d") or "0")
+                outbox_id = int(query.get("o") or "0")
+                result = self.service.record_partner_opt_out(
+                    draft_id, outbox_id, _normalize_text(query.get("s"))
+                )
+            except (PartnerIntelligenceError, ValueError):
+                self._send_html(
+                    HTTPStatus.BAD_REQUEST,
+                    self._partner_opt_out_html(
+                        error="This opt-out link is invalid or has expired."
+                    ),
+                )
+                return
+            message = (
+                "You have been opted out and will not receive further outreach emails."
+                if result.get("recorded")
+                else "You are already opted out and will not receive further outreach emails."
+            )
+            self._send_html(HTTPStatus.OK, self._partner_opt_out_html(message=message))
+            return
+
+        if urlsplit(self.path).path == "/api/partner-outreach/inbound-reply":
+            secret = os.environ.get("MIRROR_TALK_PARTNER_INBOUND_SECRET", "").strip()
+            if not secret:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "Inbound reply webhook is not configured"},
+                )
+                return
+            provided = _normalize_text(self.headers.get("X-Partner-Inbound-Secret"))
+            if not provided:
+                authorization = _normalize_text(self.headers.get("Authorization"))
+                if authorization.lower().startswith("bearer "):
+                    provided = authorization[7:].strip()
+            if not provided or not secrets.compare_digest(provided, secret):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized inbound reply"})
+                return
+            try:
+                payload = self._read_json_payload(max_bytes=200_000)
+                result = self.service.record_partner_inbound_reply(
+                    payload, actor="inbound-webhook"
+                )
+            except (PartnerIntelligenceError, WebInterfaceError, ValueError, UnicodeDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid inbound reply payload"})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, **result})
+            return
+
         if self.path == "/api/account-recovery":
             client = self._client_identity()
             if not self.__class__._recovery_limiter.is_allowed(client):
@@ -15102,6 +15339,34 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 if draft_id is None:
                     raise PartnerIntelligenceError("Invalid pitch draft id")
                 result = self.service.handoff_partner_pitch(draft_id, actor=str((self._session_claims() or {}).get("sub") or "operator"))
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path.startswith("/api/partner-pitches/") and self.path.endswith("/follow-up"):
+            draft_id = self._extract_record_id(self.path.removesuffix("/follow-up"), "/api/partner-pitches/")
+            try:
+                if draft_id is None:
+                    raise PartnerIntelligenceError("Invalid pitch draft id")
+                payload = self._read_json_payload()
+                result = self.service.draft_partner_follow_up(
+                    draft_id,
+                    actor=str((self._session_claims() or {}).get("sub") or "operator"),
+                    force=bool(payload.get("force")),
+                )
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path == "/api/partners/replies/sync":
+            try:
+                result = self.service.sync_partner_replies(
+                    actor=str((self._session_claims() or {}).get("sub") or "operator")
+                )
             except PartnerIntelligenceError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -16357,6 +16622,47 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             f"{body}</main></body></html>"
         )
 
+    @staticmethod
+    def _partner_opt_out_html(
+        *, draft_id: int = 0, outbox_id: int = 0, signature: str = "",
+        message: str = "", error: str = "",
+    ) -> str:
+        """Render the confirmation page for partner outreach opt-out links."""
+        if message:
+            body = (
+                f"<h1>{html_escape(message)}</h1>"
+                '<p><a href="https://mirrortalkpodcast.com/">Return to Mirror Talk</a></p>'
+            )
+        elif error:
+            body = (
+                "<h1>Opt-out link unavailable</h1>"
+                f"<p>{html_escape(error)}</p>"
+                "<p>If you keep receiving outreach emails you do not want, reply to the message and ask to be removed.</p>"
+            )
+        else:
+            action = html_escape(
+                f"/api/partner-outreach/opt-out?d={int(draft_id)}&o={int(outbox_id)}&s={signature}"
+            )
+            body = (
+                "<h1>Opt out of Mirror Talk outreach?</h1>"
+                "<p>Confirm that you do not want to receive further partnership or guest outreach emails from Mirror Talk.</p>"
+                f'<form method="post" action="{action}">'
+                '<button type="submit">Confirm opt-out</button>'
+                "</form>"
+                "<p>Email link scanners only load this page; opting out happens after you confirm.</p>"
+            )
+        return (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            "<title>Opt out · Mirror Talk</title>"
+            "<style>body{margin:0;background:#f4efe9;color:#241b18;font-family:Arial,sans-serif}"
+            "main{max-width:560px;margin:48px auto;padding:32px;background:#fffaf3;"
+            "border:1px solid #e1d6cb;border-radius:18px}button{background:#b53b0b;color:#fff;"
+            "border:0;border-radius:999px;padding:12px 22px;font-weight:700;cursor:pointer}"
+            "a{color:#8f2d08}p{line-height:1.6}</style></head><body><main>"
+            f"{body}</main></body></html>"
+        )
+
     def _send_tracking_pixel(self) -> None:
         payload = b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
         self.send_response(HTTPStatus.OK)
@@ -16727,6 +17033,7 @@ def run_web_interface(
     GuestWebRequestHandler.service.start_learning_worker()
     GuestWebRequestHandler.service.start_transcript_worker()
     GuestWebRequestHandler.service.start_partner_engine_worker()
+    GuestWebRequestHandler.service.start_partner_reply_sync_worker()
     GuestWebRequestHandler.service.start_amplification_publish_worker()
     GuestWebRequestHandler.service.start_social_studio_worker()
     GuestWebRequestHandler.service.start_newsletter_automation_worker()
