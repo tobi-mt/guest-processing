@@ -5253,9 +5253,8 @@ class PartnerIntelligence:
         if not episodes:
             return []
         base = self.public_base_url()
-        keywords = self._pitch_link_keywords(prospect, context_text=context_text)
         today = datetime.now(timezone.utc).date().isoformat()
-        scored = []
+        candidates: List[Dict[str, Any]] = []
         for episode in episodes:
             try:
                 episode_id = int(episode.get("id") or 0)
@@ -5282,15 +5281,58 @@ class PartnerIntelligence:
                 _text(episode.get("category")),
                 _text(episode.get("transcript_excerpt") or episode.get("transcript_text") or "")[:4000],
             ]).casefold()
-            score = 0
-            for keyword in keywords:
-                if keyword in guest_text or keyword in title_text:
-                    score += 3
-                elif keyword in body_text:
-                    score += 1
-            scored.append((score, release_date, episode_id, title))
-        if not scored:
+            candidates.append({
+                "id": episode_id,
+                "title": title,
+                "release_date": release_date,
+                "title_text": title_text,
+                "guest_text": guest_text,
+                "body_text": body_text,
+                "all_text": f"{title_text} {guest_text} {body_text}",
+            })
+        if not candidates:
             return []
+        keywords = self._pitch_link_keywords(prospect, context_text=context_text)
+        # Prefer distinctive terms. Words that appear across most episodes (for example
+        # "mental", "faith" or "family") do not identify a useful companion episode.
+        document_count = len(candidates)
+        frequencies = {
+            keyword: sum(1 for episode in candidates if keyword in episode["all_text"])
+            for keyword in keywords
+        }
+        max_frequency = max(3, int(document_count * 0.25))
+        distinctive = [keyword for keyword in keywords if 0 < frequencies.get(keyword, 0) <= max_frequency]
+        if not distinctive:
+            distinctive = sorted(
+                (keyword for keyword in keywords if frequencies.get(keyword, 0) > 0),
+                key=lambda keyword: frequencies[keyword],
+            )[:13]
+        context = str(context_text or "")
+        explicit_names = []
+        for match in re.finditer(
+            r"(?:conversation|episode|podcast|interview|talk(?:ed)?)\s+(?:with|featuring)\s+"
+            r"((?:Dr\.?|Pastor|Rev\.?|Professor)?\s*[A-Z][A-Za-z'’.-]+(?:\s+[A-Z][A-Za-z'’.-]+){1,3})",
+            context,
+        ):
+            name = match.group(1).strip(" .,")
+            if name and name.casefold() not in explicit_names:
+                explicit_names.append(name.casefold())
+        for match in re.finditer(r"\b([A-Z][a-z]{2,}\s+[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\b", context):
+            phrase = match.group(1).casefold()
+            if phrase not in explicit_names and not phrase.startswith(("our ", "the ", "this ")):
+                explicit_names.append(phrase)
+        scored = []
+        for episode in candidates:
+            score = 0
+            for keyword in distinctive:
+                if keyword in episode["guest_text"] or keyword in episode["title_text"]:
+                    score += 3
+                elif keyword in episode["body_text"]:
+                    score += 1
+            for name in explicit_names:
+                if name and name in episode["all_text"]:
+                    score += 8
+            scored.append((score, episode["release_date"], episode["id"], episode["title"]))
         scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
         selected = [row for row in scored if row[0] > 0][:limit]
         if not selected:
