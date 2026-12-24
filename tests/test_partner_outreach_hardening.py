@@ -426,3 +426,304 @@ def test_inbound_reply_marks_prospect_responded_and_ignores_auto_replies(tmp_pat
         ).fetchall()
     assert replied_count == 1
     assert [row[0] for row in inbound] == ["auto_reply", "reply"]
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self._payload = payload or {}
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def _set_resend_inbound_env(monkeypatch):
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_INBOUND_ENABLED", "true")
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_REPLY_TO", "Tobi at Mirror Talk <replies@inbound.example>")
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_REPLY_RECEIVING_ADDRESS", "replies@inbound.example")
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_REPLY_INBOX_ID", "inbox-1")
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_REPLY_FORWARD_TO", "owner@mirrortalk.example")
+    monkeypatch.setenv("MIRROR_TALK_PARTNER_INBOUND_API_KEY", "full-access-key")
+    monkeypatch.setenv("MIRROR_TALK_RESEND_API_KEY", "sending-key")
+    monkeypatch.setenv("MIRROR_TALK_FROM_EMAIL", "hello@mirrortalkpodcast.com")
+    monkeypatch.setenv("MIRROR_TALK_FROM_NAME", "Mirror Talk")
+
+
+def test_resend_inbound_event_marks_replied_and_forwards_copy_to_inbox(tmp_path: Path, monkeypatch):
+    service, prospect_id, draft_id, outbox_id, _ = _service_with_sent_prospect(
+        tmp_path, monkeypatch, sent_days_ago=8
+    )
+    _set_resend_inbound_env(monkeypatch)
+    engine = service.partner_intelligence
+    headers = engine.outreach_headers(outbox_id)
+    assert headers["Reply-To"] == "Tobi at Mirror Talk <replies@inbound.example>"
+    assert headers["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+
+    monkeypatch.setattr(
+        engine,
+        "_resend_received_email",
+        lambda email_id: {
+            "id": email_id,
+            "from": "Ava Stone <ava.stone@hope.example>",
+            "subject": "Re: A thoughtful conversation",
+            "message_id": "<resend-reply-1@hope.example>",
+            "text": "Happy to chat next week.\nThanks!",
+            "headers": {"auto-submitted": "no", "from": "Ava Stone <ava.stone@hope.example>"},
+        },
+    )
+    forwarded_calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        forwarded_calls.append({"url": url, "headers": headers, "json": json})
+        return _FakeResponse(200, {"id": "forwarded-1"})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    event = {
+        "type": "inbox.email.received",
+        "created_at": "2026-12-24T13:40:00.000Z",
+        "data": {
+            "source": "system", "inbox_id": "inbox-1", "thread_id": "thread-1", "email_id": "email-1",
+            "email": {
+                "id": "email-1", "direction": "inbound",
+                "from": "Ava Stone <ava.stone@hope.example>",
+                "subject": "Re: A thoughtful conversation",
+                "message_id": "<resend-reply-1@hope.example>",
+                "received_at": "2026-12-24T13:39:58.000Z",
+            },
+        },
+    }
+    result = service.record_resend_webhook(event, provider_event_id="svix-inbound-1")
+    assert result["event_type"] == "inbox.email.received"
+    assert result["matched"] is True
+    assert result["kind"] == "reply"
+    assert result["outcome"] == "replied"
+    assert result["forwarded"] is True
+    assert len(forwarded_calls) == 1
+    forward = forwarded_calls[0]
+    assert forward["url"] == "https://api.resend.com/emails"
+    assert forward["headers"]["Authorization"] == "Bearer sending-key"
+    assert forward["headers"]["Idempotency-Key"].startswith("partner-reply-forward-")
+    assert forward["json"]["to"] == ["owner@mirrortalk.example"]
+    assert forward["json"]["reply_to"] == ["ava.stone@hope.example"]
+    assert forward["json"]["from"] == "Mirror Talk <hello@mirrortalkpodcast.com>"
+    assert forward["json"]["subject"] == "Fwd: Re: A thoughtful conversation"
+    assert "Hit Reply to answer ava.stone@hope.example directly" in forward["json"]["text"]
+    assert "Happy to chat next week." in forward["json"]["text"]
+
+    prospect = engine.get_prospect(prospect_id)
+    assert prospect["status"] == "responded"
+    assert prospect["outreach"]["latest_outcome"]["outcome"] == "replied"
+    assert prospect["outreach"]["follow_up"]["due"] is False
+
+    duplicate = service.record_resend_webhook(event, provider_event_id="svix-inbound-1-retry")
+    assert duplicate["duplicate"] is True
+    assert duplicate["forwarded"] is False
+    assert len(forwarded_calls) == 1
+    with service.database._connect() as conn:
+        replied_count = conn.execute(
+            "SELECT COUNT(*) FROM partner_outreach_outcomes WHERE prospect_id = ? AND outcome = 'replied'",
+            (prospect_id,),
+        ).fetchone()[0]
+    assert replied_count == 1
+
+    # The generic email.received event for the same message is also deduplicated.
+    received_event = {
+        "type": "email.received",
+        "created_at": "2026-12-24T13:40:01.000Z",
+        "data": {
+            "email_id": "email-1", "from": "Ava Stone <ava.stone@hope.example>",
+            "to": ["replies@inbound.example"], "subject": "Re: A thoughtful conversation",
+            "message_id": "<resend-reply-1@hope.example>",
+        },
+    }
+    repeated = service.record_resend_webhook(received_event, provider_event_id="svix-inbound-2")
+    assert repeated["duplicate"] is True
+    assert repeated["forwarded"] is False
+    assert len(forwarded_calls) == 1
+
+
+def test_resend_inbound_ignores_auto_replies_other_inbox_and_other_recipients(tmp_path: Path, monkeypatch):
+    service, prospect_id, _, _, _ = _service_with_sent_prospect(
+        tmp_path, monkeypatch, sent_days_ago=8
+    )
+    _set_resend_inbound_env(monkeypatch)
+    engine = service.partner_intelligence
+    monkeypatch.setattr(
+        engine,
+        "_resend_received_email",
+        lambda email_id: {
+            "id": email_id,
+            "from": "Ava Stone <ava.stone@hope.example>",
+            "subject": "Automatic reply: Re: A thoughtful conversation",
+            "message_id": "<auto-resend-1@hope.example>",
+            "text": "I am out of office until Monday.",
+            "headers": {"auto-submitted": "auto-replied"},
+        },
+    )
+    forwarded_calls = []
+    monkeypatch.setattr(
+        "requests.post",
+        lambda url, headers=None, json=None, timeout=None: forwarded_calls.append(url) or _FakeResponse(200),
+    )
+    auto_event = {
+        "type": "inbox.email.received",
+        "created_at": "2026-12-24T13:45:00.000Z",
+        "data": {
+            "inbox_id": "inbox-1", "thread_id": "thread-2", "email_id": "email-2",
+            "email": {
+                "id": "email-2", "direction": "inbound",
+                "from": "Ava Stone <ava.stone@hope.example>",
+                "subject": "Automatic reply: Re: A thoughtful conversation",
+                "message_id": "<auto-resend-1@hope.example>",
+                "received_at": "2026-12-24T13:44:58.000Z",
+            },
+        },
+    }
+    auto_result = service.record_resend_webhook(auto_event, provider_event_id="svix-auto-1")
+    assert auto_result["matched"] is True
+    assert auto_result["kind"] == "auto_reply"
+    assert auto_result["outcome"] is None
+    assert auto_result["forwarded"] is False
+    assert forwarded_calls == []
+    prospect = engine.get_prospect(prospect_id)
+    assert prospect["status"] == "approved"
+    assert prospect["outreach"]["follow_up"]["due"] is True
+
+    other_inbox_event = {
+        **auto_event,
+        "data": {**auto_event["data"], "inbox_id": "some-other-inbox"},
+    }
+    other_inbox = service.record_resend_webhook(other_inbox_event, provider_event_id="svix-other-inbox")
+    assert other_inbox["matched"] is False
+    assert other_inbox["reason"] == "other_inbox"
+
+    other_recipient = service.record_resend_webhook(
+        {
+            "type": "email.received",
+            "created_at": "2026-12-24T13:46:00.000Z",
+            "data": {
+                "email_id": "email-3", "from": "stranger@example.org",
+                "to": ["someone-else@example.org"], "subject": "Hello",
+                "message_id": "<other-3@example.org>",
+            },
+        },
+        provider_event_id="svix-other-recipient",
+    )
+    assert other_recipient["matched"] is False
+    assert other_recipient["reason"] == "other_recipient"
+    assert forwarded_calls == []
+
+
+def test_resend_inbound_poller_is_a_deduped_safety_net(tmp_path: Path, monkeypatch):
+    service, prospect_id, _, _, _ = _service_with_sent_prospect(
+        tmp_path, monkeypatch, sent_days_ago=8
+    )
+    _set_resend_inbound_env(monkeypatch)
+    engine = service.partner_intelligence
+
+    monkeypatch.setattr(
+        engine,
+        "_resend_received_email",
+        lambda email_id: {
+            "id": email_id,
+            "from": "Ava Stone <ava.stone@hope.example>",
+            "subject": "Re: A thoughtful conversation",
+            "message_id": "<poll-reply-1@hope.example>",
+            "text": "Let us schedule something.",
+            "headers": {"auto-submitted": "no"},
+        },
+    )
+    monkeypatch.setattr(
+        "requests.get",
+        lambda url, params=None, headers=None, timeout=None: _FakeResponse(
+            200,
+            {"data": [{
+                "id": "received-1", "to": ["replies@inbound.example"],
+                "from": "Ava Stone <ava.stone@hope.example>",
+                "subject": "Re: A thoughtful conversation",
+                "message_id": "<poll-reply-1@hope.example>",
+                "created_at": "2026-12-24T13:50:00.000Z",
+            }]},
+        ),
+    )
+    forwarded = []
+    monkeypatch.setattr(
+        "requests.post",
+        lambda url, headers=None, json=None, timeout=None: forwarded.append(json) or _FakeResponse(200),
+    )
+    first = service.sync_partner_replies(actor="tester")
+    assert first["provider"] == "resend_inbound"
+    assert first["fetched"] == 1
+    assert first["matched"] == 1
+    assert first["replied"] == 1
+    assert first["forwarded"] == 1
+    assert len(forwarded) == 1
+    assert engine.get_prospect(prospect_id)["outreach"]["latest_outcome"]["outcome"] == "replied"
+
+    second = service.sync_partner_replies(actor="tester")
+    assert second["fetched"] == 1
+    assert second["matched"] == 1
+    assert second["duplicates"] == 1
+    assert second["replied"] == 0
+    assert second["forwarded"] == 0
+    assert len(forwarded) == 1
+    assert service.database.latest_automation_run("partner_reply_sync")["status"] == "completed"
+
+
+def test_reply_sync_status_reports_the_active_provider(tmp_path: Path, monkeypatch):
+    service, _, _, _, _ = _service_with_sent_prospect(tmp_path, monkeypatch, send=False)
+    for name in (
+        "MIRROR_TALK_PARTNER_INBOUND_ENABLED", "MIRROR_TALK_PARTNER_REPLY_TO",
+        "MIRROR_TALK_PARTNER_REPLY_RECEIVING_ADDRESS", "MIRROR_TALK_PARTNER_REPLY_INBOX_ID",
+        "MIRROR_TALK_PARTNER_REPLY_FORWARD_TO", "MIRROR_TALK_PARTNER_INBOUND_API_KEY",
+        "MIRROR_TALK_RESEND_BROADCASTS_API_KEY", "MIRROR_TALK_PARTNER_IMAP_ENABLED",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    manual = service.partner_engine_status()["reply_sync"]
+    assert manual["mode"] == "none"
+    assert manual["configured"] is False
+
+    _set_resend_inbound_env(monkeypatch)
+    active = service.partner_engine_status()["reply_sync"]
+    assert active["mode"] == "resend_inbound"
+    assert active["enabled"] is True
+    assert active["configured"] is True
+    assert active["receiving_address"] == "replies@inbound.example"
+    assert active["forward_to"] == "owner@mirrortalk.example"
+    assert active["reply_to"] == "Tobi at Mirror Talk <replies@inbound.example>"
+
+    # Unconfigured private reply inbox rejects inbound webhook events without side effects.
+    monkeypatch.delenv("MIRROR_TALK_PARTNER_INBOUND_ENABLED", raising=False)
+    with pytest.raises(PartnerIntelligenceError, match="not configured"):
+        service.sync_partner_replies(actor="tester")
+
+
+def test_outbox_send_routes_replies_to_configured_inbound_address(tmp_path: Path, monkeypatch):
+    service, _, _, outbox_id, _ = _service_with_sent_prospect(tmp_path, monkeypatch, send=False)
+    _set_resend_inbound_env(monkeypatch)
+    captured = {}
+
+    class FakeEmailManager:
+        last_error = ""
+        last_provider_message_id = "provider-reply-route"
+        resend_api_key = "sending-key"
+
+        def is_configured(self):
+            return True
+
+        def send_email(self, to_email, subject, body, **kwargs):
+            captured.update({"to": to_email, "subject": subject, "body": body, **kwargs})
+            return True
+
+    monkeypatch.setattr(service, "_build_email_manager", lambda: FakeEmailManager())
+    result = service.process_pending_email_outbox(
+        outbox_id=outbox_id, worker_id="qa-worker", record_idle=False
+    )
+    assert result["sent"] == 1
+    assert captured["reply_to"] == ["Tobi at Mirror Talk <replies@inbound.example>"]
+    assert "Reply-To" not in captured["extra_headers"]
+    assert captured["extra_headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"

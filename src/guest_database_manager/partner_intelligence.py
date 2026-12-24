@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -36,6 +37,8 @@ from guest_database_manager.partner_sources import (
     default_public_providers,
     is_plausible_contact_email,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class PartnerIntelligenceError(ValueError):
@@ -2623,6 +2626,275 @@ class PartnerIntelligence:
         }
 
     @staticmethod
+    def partner_inbound_config() -> Dict[str, Any]:
+        """Describe the Resend inbound reply path configured for partner outreach."""
+        from email.utils import formataddr, parseaddr
+
+        reply_to_raw = os.environ.get("MIRROR_TALK_PARTNER_REPLY_TO", "").strip()
+        receiving = os.environ.get("MIRROR_TALK_PARTNER_REPLY_RECEIVING_ADDRESS", "").strip().casefold()
+        if not is_plausible_contact_email(receiving):
+            receiving = ""
+        inbox_id = os.environ.get("MIRROR_TALK_PARTNER_REPLY_INBOX_ID", "").strip()
+        forward_raw = os.environ.get("MIRROR_TALK_PARTNER_REPLY_FORWARD_TO", "").strip()
+        forward_targets = [
+            address.strip().casefold()
+            for address in forward_raw.split(",")
+            if address.strip() and is_plausible_contact_email(address.strip().casefold())
+        ]
+        enabled = os.environ.get("MIRROR_TALK_PARTNER_INBOUND_ENABLED", "false").strip().lower() == "true"
+        try:
+            interval = int(float(os.environ.get("MIRROR_TALK_PARTNER_REPLY_SYNC_INTERVAL_SECONDS", "600") or "600"))
+        except (TypeError, ValueError):
+            interval = 600
+        reply_to = ""
+        reply_to_address = ""
+        if reply_to_raw:
+            name, address = parseaddr(reply_to_raw)
+            address = address.strip().casefold()
+            clean_name = re.sub(r"[\r\n<>]", " ", name).strip()[:80]
+            if is_plausible_contact_email(address):
+                reply_to_address = address
+                reply_to = formataddr((clean_name, address)) if clean_name else address
+        api_key_present = bool(PartnerIntelligence._inbound_api_key())
+        configured = bool(enabled and reply_to and receiving and api_key_present)
+        return {
+            "enabled": enabled,
+            "configured": configured,
+            "reply_to": reply_to,
+            "reply_to_address": reply_to_address,
+            "receiving_address": receiving,
+            "inbox_id": inbox_id,
+            "forward_to": forward_targets,
+            "api_key_present": api_key_present,
+            "interval_seconds": max(120, interval),
+        }
+
+    @staticmethod
+    def _inbound_api_key() -> str:
+        return (
+            os.environ.get("MIRROR_TALK_PARTNER_INBOUND_API_KEY", "").strip()
+            or os.environ.get("MIRROR_TALK_RESEND_BROADCASTS_API_KEY", "").strip()
+        )
+
+    def _resend_received_email(self, email_id: str) -> Dict[str, Any]:
+        """Fetch full received-email metadata (headers and text) from Resend."""
+        import requests
+
+        api_key = self._inbound_api_key()
+        email_id = _text(email_id)
+        if not api_key or not email_id:
+            return {}
+        try:
+            response = requests.get(
+                f"https://api.resend.com/emails/receiving/{email_id}",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=20,
+            )
+        except Exception as exc:
+            logger.warning("Resend received-email fetch failed: %s", exc.__class__.__name__)
+            return {}
+        if response.status_code != 200:
+            logger.warning("Resend received-email fetch returned HTTP %s", response.status_code)
+            return {}
+        try:
+            payload = response.json()
+        except ValueError:
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _forward_partner_reply(
+        self, *, config: Dict[str, Any], sender: str, subject: str, text_body: str,
+        message_id: str, email_id: str = "",
+    ) -> bool:
+        """Send a clean plain-text copy of a matched reply to the operator's inbox."""
+        import requests
+
+        api_key = os.environ.get("MIRROR_TALK_RESEND_API_KEY", "").strip()
+        forward_targets = list(config.get("forward_to") or [])
+        from_email = os.environ.get("MIRROR_TALK_FROM_EMAIL", "").strip()
+        sender_address = _sender_address(sender)
+        if not api_key or not forward_targets or not from_email or not sender_address:
+            return False
+        from_name = os.environ.get("MIRROR_TALK_FROM_NAME", "").strip() or "Mirror Talk"
+        body_text = _text(text_body)[:20000] or "(No plain-text body was provided. View the original reply in Resend.)"
+        forward_subject = _text(subject) or "(no subject)"
+        if not forward_subject.casefold().startswith(("fwd:", "fw:")):
+            forward_subject = f"Fwd: {forward_subject}"
+        note = (
+            f"Forwarded reply from {_text(sender) or sender_address} for partner outreach.\n"
+            f"Hit Reply to answer {sender_address} directly — your reply goes straight to them.\n\n"
+            "---------- Original reply ----------\n"
+        )
+        payload = {
+            "from": f"{from_name} <{from_email}>",
+            "to": forward_targets,
+            "reply_to": [sender_address],
+            "subject": forward_subject,
+            "text": note + body_text,
+        }
+        idem_source = f"partner-reply-forward|{email_id}|{message_id or sender_address}"
+        idem = hashlib.sha256(idem_source.encode("utf-8")).hexdigest()[:48]
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Idempotency-Key": f"partner-reply-forward-{idem}"[:256],
+        }
+        try:
+            response = requests.post(
+                "https://api.resend.com/emails", headers=headers, json=payload, timeout=20
+            )
+        except Exception as exc:
+            logger.warning("Partner reply forward failed: %s", exc.__class__.__name__)
+            return False
+        if 200 <= response.status_code < 300:
+            return True
+        logger.warning("Partner reply forward returned HTTP %s", response.status_code)
+        return False
+
+    def handle_resend_received_email(
+        self, *, email_id: str, sender: str = "", subject: str = "", message_id: str = "",
+        received_at: str = "", actor: str = "resend-inbound",
+    ) -> Dict[str, Any]:
+        """Match one Resend-received email as a partner reply and forward a copy if matched."""
+        config = self.partner_inbound_config()
+        if not config["configured"]:
+            return {"matched": False, "reason": "not_configured"}
+        full = self._resend_received_email(email_id) if email_id else {}
+        headers: Dict[str, str] = {}
+        text_body = ""
+        if full:
+            headers = {
+                str(key).casefold(): _text(value)
+                for key, value in (full.get("headers") or {}).items()
+                if _text(key)
+            }
+            sender = _text(full.get("from")) or sender
+            subject = _text(full.get("subject")) or subject
+            message_id = _text(full.get("message_id")) or message_id
+            text_body = _text(full.get("text")) or self._visible_text(_text(full.get("html")))
+        result = self.process_inbound_message(
+            {
+                "from": sender, "subject": subject, "message_id": message_id,
+                "received_at": received_at, "text": text_body, "headers": headers,
+            },
+            actor=actor,
+        )
+        forwarded = False
+        if (
+            result.get("matched")
+            and not result.get("duplicate")
+            and result.get("kind") == "reply"
+        ):
+            forwarded = self._forward_partner_reply(
+                config=config, sender=sender, subject=subject,
+                text_body=text_body, message_id=message_id, email_id=email_id,
+            )
+        return {**result, "forwarded": forwarded}
+
+    def process_resend_inbound_event(
+        self, event_type: str, data: Dict[str, Any], *, actor: str = "resend-inbound"
+    ) -> Dict[str, Any]:
+        """Process signed Resend email.received / inbox.email.received webhook data."""
+        config = self.partner_inbound_config()
+        if not config["configured"]:
+            return {"matched": False, "reason": "not_configured"}
+        event_type = _text(event_type).lower()
+        data = data if isinstance(data, dict) else {}
+        summary = data.get("email") if isinstance(data.get("email"), dict) else {}
+        if event_type == "inbox.email.received":
+            inbox_id = _text(data.get("inbox_id"))
+            if config["inbox_id"] and inbox_id and inbox_id != config["inbox_id"]:
+                return {"matched": False, "reason": "other_inbox"}
+            if _text(summary.get("direction")).lower() == "outbound":
+                return {"matched": False, "reason": "outbound"}
+            email_id = _text(data.get("email_id") or summary.get("id"))
+            sender = _text(summary.get("from"))
+            subject = _text(summary.get("subject"))
+            message_id = _text(summary.get("message_id"))
+            received_at = _text(summary.get("received_at") or data.get("created_at"))
+        elif event_type == "email.received":
+            email_id = _text(data.get("email_id") or data.get("id"))
+            raw_to = data.get("to") if isinstance(data.get("to"), list) else []
+            recipients = {_sender_address(item) for item in raw_to}
+            allowed_recipients = {
+                item for item in (config["receiving_address"], config["reply_to_address"]) if item
+            }
+            if allowed_recipients and not (recipients & allowed_recipients):
+                return {"matched": False, "reason": "other_recipient"}
+            sender = _text(data.get("from"))
+            subject = _text(data.get("subject"))
+            message_id = _text(data.get("message_id"))
+            received_at = _text(data.get("created_at"))
+        else:
+            return {"matched": False, "reason": "unsupported_event"}
+        return self.handle_resend_received_email(
+            email_id=email_id, sender=sender, subject=subject,
+            message_id=message_id, received_at=received_at, actor=actor,
+        )
+
+    def sync_partner_replies_from_resend(
+        self, *, actor: str = "partner-reply-sync", limit: int = 20
+    ) -> Dict[str, Any]:
+        """Poll recently received Resend emails as a safety net behind the webhook."""
+        import requests
+
+        config = self.partner_inbound_config()
+        if not config["configured"]:
+            raise PartnerIntelligenceError("Resend inbound reply detection is not configured.")
+        api_key = self._inbound_api_key()
+        summary: Dict[str, Any] = {
+            "provider": "resend_inbound", "fetched": 0, "matched": 0, "replied": 0,
+            "auto_replies": 0, "duplicates": 0, "forwarded": 0, "errors": [],
+            "checked_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        }
+        try:
+            response = requests.get(
+                "https://api.resend.com/emails/receiving",
+                params={"limit": max(1, min(100, int(limit)))},
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=20,
+            )
+            response.raise_for_status()
+            items = response.json().get("data") or []
+        except Exception as exc:
+            raise PartnerIntelligenceError(
+                f"Could not list received Resend emails: {exc.__class__.__name__}"
+            ) from exc
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_to = item.get("to") if isinstance(item.get("to"), list) else []
+            recipients = {_sender_address(value) for value in raw_to}
+            allowed = {value for value in (config["receiving_address"], config["reply_to_address"]) if value}
+            if allowed and not (recipients & allowed):
+                continue
+            summary["fetched"] += 1
+            try:
+                result = self.handle_resend_received_email(
+                    email_id=_text(item.get("id")),
+                    sender=_text(item.get("from")),
+                    subject=_text(item.get("subject")),
+                    message_id=_text(item.get("message_id")),
+                    received_at=_text(item.get("created_at")),
+                    actor=actor,
+                )
+            except Exception as exc:
+                summary["errors"].append(str(exc)[:200])
+                continue
+            if not result.get("matched"):
+                continue
+            summary["matched"] += 1
+            if result.get("duplicate"):
+                summary["duplicates"] += 1
+            elif result.get("kind") == "reply":
+                summary["replied"] += 1
+            else:
+                summary["auto_replies"] += 1
+            if result.get("forwarded"):
+                summary["forwarded"] += 1
+        return summary
+
+    @staticmethod
     def partner_reply_imap_config() -> Dict[str, Any]:
         try:
             port = int(os.environ.get("MIRROR_TALK_PARTNER_IMAP_PORT", "993") or "993")
@@ -3169,10 +3441,14 @@ class PartnerIntelligence:
         if not row:
             return {}
         url = self.opt_out_url(int(row[0]), int(outbox_id))
-        return {
+        headers = {
             "List-Unsubscribe": f"<{url}>",
             "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
         }
+        inbound = self.partner_inbound_config()
+        if inbound.get("configured") and inbound.get("reply_to"):
+            headers["Reply-To"] = inbound["reply_to"]
+        return headers
 
     def verify_tracking_signature(
         self, kind: str, draft_id: int, outbox_id: int, signature: str, target: str = ""

@@ -4067,11 +4067,31 @@ class GuestWebService:
         return self.partner_intelligence.process_inbound_message(payload, actor=actor)
 
     def sync_partner_replies(self, *, actor: str) -> Dict[str, Any]:
+        inbound = self.partner_intelligence.partner_inbound_config()
+        imap_config = self.partner_intelligence.partner_reply_imap_config()
+        resend_ready = bool(inbound.get("configured"))
+        imap_ready = bool(
+            imap_config.get("enabled") and imap_config.get("host")
+            and imap_config.get("username") and imap_config.get("password")
+        )
+        if not resend_ready and not imap_ready:
+            raise PartnerIntelligenceError(
+                "Reply detection is not configured. Set the Resend inbound reply variables "
+                "or the IMAP mailbox variables."
+            )
         run_id = self.database.start_automation_run(
             "partner_reply_sync", worker_id=f"{actor}-{secrets.token_hex(4)}"
         )
         try:
-            result = self.partner_intelligence.sync_partner_replies_from_imap(actor=actor)
+            if resend_ready:
+                try:
+                    result = self.partner_intelligence.sync_partner_replies_from_resend(actor=actor)
+                except Exception:
+                    if not imap_ready:
+                        raise
+                    result = self.partner_intelligence.sync_partner_replies_from_imap(actor=actor)
+            else:
+                result = self.partner_intelligence.sync_partner_replies_from_imap(actor=actor)
         except Exception as exc:
             self.database.finish_automation_run(
                 run_id, status="failed", checked=0, succeeded=0, failed=1,
@@ -4474,21 +4494,53 @@ class GuestWebService:
             "last_run": latest,
         }
 
+    def _partner_reply_sync_status(self) -> Dict[str, Any]:
+        inbound = self.partner_intelligence.partner_inbound_config()
+        imap = self.partner_intelligence.partner_reply_imap_config()
+        reply_latest = self.database.latest_automation_run("partner_reply_sync")
+        resend_ready = bool(inbound.get("configured"))
+        imap_ready = bool(
+            imap.get("enabled") and imap.get("host")
+            and imap.get("username") and imap.get("password")
+        )
+        if resend_ready:
+            return {
+                "mode": "resend_inbound",
+                "enabled": True,
+                "configured": True,
+                "reply_to": inbound.get("reply_to", ""),
+                "receiving_address": inbound.get("receiving_address", ""),
+                "forward_to": ", ".join(inbound.get("forward_to") or []),
+                "interval_seconds": inbound.get("interval_seconds"),
+                "last_run": reply_latest,
+                "imap_fallback_configured": imap_ready,
+            }
+        if imap_ready:
+            return {
+                "mode": "imap",
+                "enabled": True,
+                "configured": True,
+                "interval_seconds": imap.get("interval_seconds"),
+                "last_run": reply_latest,
+            }
+        return {
+            "mode": "none",
+            "enabled": False,
+            "configured": False,
+            "imap_enabled": bool(imap.get("enabled")),
+            "imap_configured": bool(
+                imap.get("host") and imap.get("username") and imap.get("password")
+            ),
+            "interval_seconds": imap.get("interval_seconds"),
+            "last_run": reply_latest,
+        }
+
     def partner_engine_status(self) -> Dict[str, Any]:
         """Return the latest autonomous partner research state for operators."""
         latest = self.database.latest_automation_run("partner_engine")
-        reply_config = self.partner_intelligence.partner_reply_imap_config()
-        reply_latest = self.database.latest_automation_run("partner_reply_sync")
         return {
             **self._partner_engine_status_payload(latest),
-            "reply_sync": {
-                "enabled": bool(reply_config.get("enabled")),
-                "configured": bool(
-                    reply_config.get("host") and reply_config.get("username") and reply_config.get("password")
-                ),
-                "interval_seconds": reply_config.get("interval_seconds"),
-                "last_run": reply_latest,
-            },
+            "reply_sync": self._partner_reply_sync_status(),
         }
 
     def start_partner_engine_worker(self, *, interval_seconds: float | None = None) -> None:
@@ -4575,17 +4627,24 @@ class GuestWebService:
             self._partner_engine_worker_thread.join(timeout=max(0.0, float(timeout_seconds)))
 
     def start_partner_reply_sync_worker(self) -> None:
-        """Poll the configured reply mailbox for partner replies when enabled."""
+        """Poll the configured reply inbox for partner replies when enabled."""
+        inbound = self.partner_intelligence.partner_inbound_config()
         config = self.partner_intelligence.partner_reply_imap_config()
-        if not (
+        resend_ready = bool(inbound.get("configured"))
+        imap_ready = bool(
             config.get("enabled") and config.get("host")
             and config.get("username") and config.get("password")
-        ):
+        )
+        if not resend_ready and not imap_ready:
             return
         if self._partner_reply_sync_thread and self._partner_reply_sync_thread.is_alive():
             return
         self._partner_reply_sync_stop = Event()
-        interval = float(config.get("interval_seconds") or 900)
+        interval = float(
+            (inbound.get("interval_seconds") if resend_ready else config.get("interval_seconds"))
+            or 900
+        )
+        interval = max(120.0, interval)
 
         def run() -> None:
             assert self._partner_reply_sync_stop is not None
@@ -5635,7 +5694,7 @@ class GuestWebService:
         allowed = {
             "email.sent", "email.delivered", "email.delivery_delayed",
             "email.bounced", "email.complained", "email.opened", "email.clicked",
-            "contact.updated",
+            "contact.updated", "email.received", "inbox.email.received",
         }
         if event_type not in allowed:
             return {"ignored": True}
@@ -5648,6 +5707,22 @@ class GuestWebService:
             else ([str(raw_recipients).strip()] if raw_recipients else [])
         )
         recipient = recipients[0] if recipients else ""
+
+        if event_type in {"email.received", "inbox.email.received"}:
+            if not provider_event_id or not event_at:
+                raise WebInterfaceError("Incomplete Resend webhook event.")
+            try:
+                result = self.partner_intelligence.process_resend_inbound_event(
+                    event_type, dict(data), actor="resend-inbound"
+                )
+            except Exception:
+                logger.exception("Partner inbound reply handling failed")
+                return {
+                    "ignored": False, "matched": False,
+                    "event_type": event_type, "partner_inbound_error": True,
+                }
+            self._invalidate_payload_cache("operations")
+            return {"ignored": False, "event_type": event_type, **result}
 
         if event_type == "contact.updated":
             email = _normalize_text(data.get("email")) or recipient
@@ -11889,7 +11964,12 @@ class GuestWebService:
                     )
                     if partner_html:
                         send_options["html_body"] = partner_html
-                    partner_headers = self.partner_intelligence.outreach_headers(int(entry["id"]))
+                    partner_headers = dict(
+                        self.partner_intelligence.outreach_headers(int(entry["id"])) or {}
+                    )
+                    partner_reply_to = _normalize_text(partner_headers.pop("Reply-To", ""))
+                    if partner_reply_to:
+                        send_options["reply_to"] = [partner_reply_to]
                     if partner_headers:
                         send_options["extra_headers"] = partner_headers
                 sent = email_manager.send_email(

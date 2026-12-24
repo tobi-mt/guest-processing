@@ -1023,6 +1023,7 @@ Mirror Talk Podcast"""
         cc_emails: Optional[Sequence[str]] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         html_body: Optional[str] = None,
+        reply_to: Optional[Union[str, Sequence[str]]] = None,
     ) -> bool:
         """Send an email through the Resend HTTPS API."""
         if not self.resend_api_key or not self.from_email:
@@ -1043,6 +1044,13 @@ Mirror Talk Podcast"""
         bcc_recipients = self._resolve_bcc_recipients(recipients, cc_recipients)
         if bcc_recipients:
             payload["bcc"] = bcc_recipients
+        reply_recipients = (
+            [reply_to.strip()] if isinstance(reply_to, str) and reply_to.strip()
+            else [str(item).strip() for item in (reply_to or []) if str(item).strip()]
+            if not isinstance(reply_to, str) else []
+        )
+        if reply_recipients:
+            payload["reply_to"] = reply_recipients
         if attachments:
             payload["attachments"] = [
                 {
@@ -1115,6 +1123,7 @@ Mirror Talk Podcast"""
         cc_emails: Optional[Sequence[str]] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         html_body: Optional[str] = None,
+        reply_to: Optional[Union[str, Sequence[str]]] = None,
     ) -> bool:
         """Send an email.
 
@@ -1143,6 +1152,7 @@ Mirror Talk Podcast"""
                 cc_emails=cc_emails,
                 extra_headers=extra_headers,
                 html_body=html_body,
+                reply_to=reply_to,
             )
             if not sent:
                 self._report_send_failure(self.last_error)
@@ -1164,6 +1174,13 @@ Mirror Talk Podcast"""
             for header_name, header_value in dict(extra_headers or {}).items():
                 if str(header_name).strip():
                     msg[str(header_name)] = str(header_value)
+            if reply_to:
+                reply_values = [reply_to.strip()] if isinstance(reply_to, str) else [
+                    str(item).strip() for item in reply_to if str(item).strip()
+                ]
+                reply_values = [item for item in reply_values if item]
+                if reply_values:
+                    msg['Reply-To'] = ", ".join(reply_values)
             if cc_recipients:
                 msg['Cc'] = ", ".join(cc_recipients)
             bcc_recipients = self._resolve_bcc_recipients(recipients, cc_recipients)
