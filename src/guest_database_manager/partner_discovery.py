@@ -398,17 +398,17 @@ def default_discovery_queries() -> list[dict[str, Any]]:
 
 
 FLAGSHIP_CALIBRE_QUERY_SPECS: tuple[tuple[str, str], ...] = (
-    ('"award-winning gospel artist" faith hope new album interview {year}', "public_figure"),
-    ('"Grammy-winning gospel singer" faith hope mental health interview {year}', "public_figure"),
-    ('"global faith leader" pastor hope healing interview {year}', "public_figure"),
-    ('"bestselling faith author" purpose hope mental health new book {year}', "public_figure"),
-    ('"worship leader" revival faith hope interview {year}', "public_figure"),
-    ('"Christian singer" testimony recovery hope mental health interview {year}', "public_figure"),
+    ("award-winning gospel artist interview {year}", "public_figure"),
+    ("gospel singer faith hope interview {year}", "public_figure"),
+    ("pastor faith hope healing interview {year}", "public_figure"),
+    ('"bestselling author" faith hope new book {year}', "public_figure"),
+    ("Christian singer hope mental health {year}", "public_figure"),
+    ("gospel artist new album faith interview {year}", "public_figure"),
 )
 
 FLAGSHIP_CALIBRE_REGIONAL_QUERY_SPECS: tuple[tuple[str, str], ...] = (
-    ('"faith leader" pastor hope mental health community interview {terms} {year}', "public_figure"),
-    ('"award-winning gospel minister" faith hope new album interview {terms} {year}', "public_figure"),
+    ("gospel artist {terms} interview {year}", "public_figure"),
+    ("faith leader {terms} interview {year}", "public_figure"),
 )
 
 
