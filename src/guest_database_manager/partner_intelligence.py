@@ -30,6 +30,7 @@ from guest_database_manager.partner_discovery import (
     classify_discovery_item,
     default_discovery_queries,
     discovery_feed_url,
+    flagship_calibre_queries,
     fetch_discovery_feed,
     infer_discovery_region,
     regional_lookalike_queries,
@@ -4273,6 +4274,8 @@ class PartnerIntelligence:
     def refresh_discovery_queries(self, *, actor: str = "partner-discovery") -> Dict[str, Any]:
         """Ensure fresh current-year and lookalike discovery queries exist; never duplicates."""
         candidates = list(default_discovery_queries())
+        flagship_queries = flagship_calibre_queries()
+        candidates.extend(flagship_queries)
         try:
             brief = self.lookalike_brief()
             segments = list(brief.get("segments") or []) + list(brief.get("stretch_segments") or [])
@@ -4288,6 +4291,9 @@ class PartnerIntelligence:
                         "region": "global",
                         "edition": "US:en",
                     })
+        except Exception:
+            pass
+        try:
             candidates.extend(regional_lookalike_queries())
         except Exception:
             pass
@@ -4298,6 +4304,9 @@ class PartnerIntelligence:
             _text(item.get("query_text")).casefold()
             for item in candidates
             if normalize_region(item.get("region")) not in {"", "global"}
+        }
+        current_flagship = {
+            _text(item.get("query_text")).casefold() for item in flagship_queries
         }
         with self.database._connect() as conn:
             for item in candidates:
@@ -4325,6 +4334,18 @@ class PartnerIntelligence:
                 ).fetchall()
                 for row in stale_rows:
                     if _text(row[1]).casefold() not in current_regional:
+                        conn.execute(
+                            "UPDATE partner_discovery_queries SET active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            (int(row[0]),),
+                        )
+                        deactivated += 1
+            if current_flagship:
+                stale_flagship = conn.execute(
+                    """SELECT id, query_text FROM partner_discovery_queries
+                       WHERE active = 1 AND source = 'flagship_calibre_query'"""
+                ).fetchall()
+                for row in stale_flagship:
+                    if _text(row[1]).casefold() not in current_flagship:
                         conn.execute(
                             "UPDATE partner_discovery_queries SET active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                             (int(row[0]),),

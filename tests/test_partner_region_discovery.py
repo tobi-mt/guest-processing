@@ -11,6 +11,7 @@ from guest_database_manager.partner_discovery import (
     DISCOVERY_REGION_EDITIONS,
     classify_discovery_item,
     default_discovery_queries,
+    flagship_calibre_queries,
     discovery_feed_url,
     extract_candidate_name,
     infer_discovery_region,
@@ -263,3 +264,38 @@ def test_region_inference_prefers_publisher_and_domain_evidence():
     assert infer_discovery_region("africa", "Unknown Paper", "https://paper.co.ke/story") == "africa"
     assert infer_discovery_region("asia", "Unknown Paper", "https://paper.com/story") == "asia"
     assert infer_discovery_region("global", "Unknown Paper", "https://paper.com/story") == "global"
+
+
+def test_flagship_calibre_queries_form_a_standing_global_track():
+    queries = flagship_calibre_queries(year=2026)
+    assert queries
+    assert all(item["source"] == "flagship_calibre_query" for item in queries)
+    assert all(item["query_text"].isascii() for item in queries)
+    assert {item["region"] for item in queries} == set(REGIONS) | {"global"}
+    assert any("gospel" in item["query_text"].casefold() for item in queries)
+    assert any("faith leader" in item["query_text"].casefold() for item in queries)
+    for item in queries:
+        if item["region"] == "global":
+            assert item["edition"] == "US:en"
+        else:
+            config = DISCOVERY_REGION_EDITIONS[item["region"]]
+            assert item["edition"] in {edition[0] for edition in config["editions"]}
+
+
+def test_refresh_discovery_queries_registers_flagship_track_once(tmp_path: Path):
+    intelligence = PartnerIntelligence(GuestDatabase(tmp_path / "flagship-track.db"))
+    first = intelligence.refresh_discovery_queries(actor="tester")
+    expected = len(flagship_calibre_queries())
+    assert first["active_queries"] >= expected
+    with intelligence.database._connect() as conn:
+        flagship_rows = conn.execute(
+            "SELECT COUNT(*) FROM partner_discovery_queries WHERE active = 1 AND source = 'flagship_calibre_query'"
+        ).fetchone()[0]
+        assert flagship_rows == expected
+    second = intelligence.refresh_discovery_queries(actor="tester")
+    assert second["inserted"] == 0
+    with intelligence.database._connect() as conn:
+        still = conn.execute(
+            "SELECT COUNT(*) FROM partner_discovery_queries WHERE active = 1 AND source = 'flagship_calibre_query'"
+        ).fetchone()[0]
+        assert still == expected

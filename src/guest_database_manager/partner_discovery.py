@@ -397,6 +397,53 @@ def default_discovery_queries() -> list[dict[str, Any]]:
     return queries
 
 
+FLAGSHIP_CALIBRE_QUERY_SPECS: tuple[tuple[str, str], ...] = (
+    ('"award-winning gospel artist" faith hope new album interview {year}', "public_figure"),
+    ('"Grammy-winning gospel singer" faith hope mental health interview {year}', "public_figure"),
+    ('"global faith leader" pastor hope healing interview {year}', "public_figure"),
+    ('"bestselling faith author" purpose hope mental health new book {year}', "public_figure"),
+    ('"worship leader" revival faith hope interview {year}', "public_figure"),
+    ('"Christian singer" testimony recovery hope mental health interview {year}', "public_figure"),
+)
+
+FLAGSHIP_CALIBRE_REGIONAL_QUERY_SPECS: tuple[tuple[str, str], ...] = (
+    ('"faith leader" pastor hope mental health community interview {terms} {year}', "public_figure"),
+    ('"award-winning gospel minister" faith hope new album interview {terms} {year}', "public_figure"),
+)
+
+
+def flagship_calibre_queries(*, year: int | None = None) -> list[dict[str, str]]:
+    """Standing sourcing prompts for established, high-calibre faith and purpose leaders.
+
+    These prompts surface public signals for research review only. A lead still needs an
+    official profile, independent supporting sources, a verified public recipient and a
+    clean reputation review before it can be recommended.
+    """
+    year = year or _discovery_year()
+    queries: list[dict[str, str]] = []
+    for template, partner_type in FLAGSHIP_CALIBRE_QUERY_SPECS:
+        queries.append({
+            "query_text": template.format(year=year),
+            "partner_type": partner_type,
+            "source": "flagship_calibre_query",
+            "region": "global",
+            "edition": "US:en",
+        })
+    for region, config in DISCOVERY_REGION_EDITIONS.items():
+        if region == "global":
+            continue
+        for ceid, _gl, _hl, terms in config["editions"]:
+            for template, partner_type in FLAGSHIP_CALIBRE_REGIONAL_QUERY_SPECS:
+                queries.append({
+                    "query_text": template.format(terms=terms, year=year),
+                    "partner_type": partner_type,
+                    "source": "flagship_calibre_query",
+                    "region": region,
+                    "edition": ceid,
+                })
+    return queries
+
+
 def regional_lookalike_queries(*, year: int | None = None) -> list[dict[str, str]]:
     """English-first regional lookalike research prompts for approved public feeds."""
     queries: list[dict[str, str]] = []
