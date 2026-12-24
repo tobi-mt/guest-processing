@@ -688,6 +688,8 @@ def extract_candidate_name(title: str) -> str:
     leading_descriptors = (
         r"bestselling|best-selling|award-winning|award winning|celebrity|acclaimed|beloved|global|"
         r"major|leading|iconic|famous|actor|actress|authors?|author|singer-songwriter|singer|musician|"
+        r"gospel artist|gospel singer|gospel musician|gospel minister|worship leader|faith leader|"
+        r"christian artist|christian singer|ministry leader|pastor|evangelist|preacher|"
         r"athlete|olympian|comedian|journalist|broadcaster|tv host|presenter|producer|director|model|"
         r"advocate|speaker|psychologist|therapist|dr\.?|dame|sir"
     )
