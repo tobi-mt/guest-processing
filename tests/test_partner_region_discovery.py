@@ -299,3 +299,19 @@ def test_refresh_discovery_queries_registers_flagship_track_once(tmp_path: Path)
             "SELECT COUNT(*) FROM partner_discovery_queries WHERE active = 1 AND source = 'flagship_calibre_query'"
         ).fetchone()[0]
         assert still == expected
+
+
+def test_balanced_discovery_prefers_unrun_flagship_queries_within_each_region():
+    rows = [
+        {"id": 1, "region": "africa", "source": "regional_news_rss", "last_run_at": None},
+        {"id": 2, "region": "africa", "source": "flagship_calibre_query", "last_run_at": None},
+        {"id": 3, "region": "europe", "source": "regional_news_rss", "last_run_at": None},
+        {"id": 4, "region": "europe", "source": "flagship_calibre_query", "last_run_at": "2026-12-01 00:00:00"},
+        {"id": 5, "region": "global", "source": "news_rss", "last_run_at": None},
+        {"id": 6, "region": "global", "source": "flagship_calibre_query", "last_run_at": None},
+    ]
+    picked = PartnerIntelligence._balanced_discovery_queries(rows, 3)
+    picked_ids = {int(item["id"]) for item in picked}
+    assert 2 in picked_ids and 6 in picked_ids
+    assert 1 not in picked_ids and 5 not in picked_ids
+    assert 4 not in picked_ids

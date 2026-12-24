@@ -4394,8 +4394,12 @@ class PartnerIntelligence:
             region = _text(row.get("region")) or "global"
             region_rows.setdefault(region, []).append(row)
 
-        def query_key(row: Dict[str, Any]) -> tuple[str, int]:
-            return (str(row.get("last_run_at") or ""), int(row.get("id") or 0))
+        def query_key(row: Dict[str, Any]) -> tuple[int, str, int]:
+            flagship_waiting = (
+                _text(row.get("source")) == "flagship_calibre_query"
+                and not _text(row.get("last_run_at"))
+            )
+            return (0 if flagship_waiting else 1, str(row.get("last_run_at") or ""), int(row.get("id") or 0))
 
         def region_last_run(region: str) -> str:
             return max(str(row.get("last_run_at") or "") for row in region_rows[region])
