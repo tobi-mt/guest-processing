@@ -407,8 +407,8 @@ FLAGSHIP_CALIBRE_QUERY_SPECS: tuple[tuple[str, str], ...] = (
 )
 
 FLAGSHIP_CALIBRE_REGIONAL_QUERY_SPECS: tuple[tuple[str, str], ...] = (
-    ("gospel artist {terms} interview {year}", "public_figure"),
-    ("faith leader {terms} interview {year}", "public_figure"),
+    ("gospel artist faith {terms} interview {year}", "public_figure"),
+    ("faith leader hope {terms} interview {year}", "public_figure"),
 )
 
 
