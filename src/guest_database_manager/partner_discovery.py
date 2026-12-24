@@ -595,7 +595,7 @@ NON_NAME_WORDS = {
     "patients", "workers", "volunteers", "advocates", "founders", "leaders",
     "experts", "researchers", "doctors", "therapists", "nurses", "teachers",
     "parents", "carers", "caregivers", "communities", "charities", "brands",
-    "companies", "organisations", "organizations", "friend", "friends",
+    "companies", "organisations", "organizations", "friend", "friends", "recovery", "resilience",
 }
 NAME_CONNECTORS = {"of", "the", "and", "for", "&", "de", "la", "van", "von", "da", "di", "du", "el", "al", "bin", "st", "saint"}
 

@@ -188,7 +188,7 @@ def test_discovery_rejects_generic_news_headlines_and_fragments():
         candidate, reason = classify_discovery_item(item, partner_type_hint="public_figure", max_age_days=90)
         assert candidate is None, (title, reason)
         assert reason in {"not_high_profile", "no_subject_name"}
-    for fragment in ("Bill would add mental health", "Health ministers say Ottawa needs", "Hockey Fest 2026", "Refugees forced", "As B.C"):
+    for fragment in ("Bill would add mental health", "Health ministers say Ottawa needs", "Hockey Fest 2026", "Refugees forced", "As B.C", "Recovery"):
         assert extract_candidate_name(fragment) == ""
     # A real regional profile announcement still passes with a proper name.
     regional = {
