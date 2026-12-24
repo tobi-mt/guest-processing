@@ -1589,7 +1589,9 @@ class PartnerIntelligence:
             "privacy", "policy", "terms", "support", "founder", "director", "chief",
             "executive", "manager", "head", "officer", "lead", "president", "chair",
             "trustee", "board", "partnership", "communications", "marketing", "advisory",
-            "council", "committee", "program", "programme",
+            "council", "counsel", "committee", "program", "programme", "institute", "school",
+            "university", "college", "media", "news", "magazine", "journal", "agency",
+            "studios", "company", "organisation", "organization", "association", "society",
         )):
             return False
         parts = name.split()
@@ -1602,9 +1604,20 @@ class PartnerIntelligence:
     @staticmethod
     def _looks_like_role(value: Any) -> bool:
         role = re.sub(r"\s+", " ", _text(value)).strip(" ,.-")
-        if not 2 <= len(role) <= 90:
+        if not 2 <= len(role) <= 65:
             return False
         lowered = role.casefold()
+        if role.count(",") > 1 or "|" in role and len(role) > 55:
+            return False
+        if re.search(
+            r"\b(?:joined|became|part of|has been|have been|is a|was a|works? (?:as|at)|"
+            r"serves as|team in|since|graduated|brings|provides|oversees|reports? to|"
+            r"that provides|who (?:is|was|has|leads|joined))\b",
+            lowered,
+        ):
+            return False
+        if role.endswith((" in", " and", " of", " the", " a", " an", " to", " for", " with")):
+            return False
         return any(term in lowered for term in ROLE_TITLE_TERMS)
 
     @staticmethod
@@ -2263,7 +2276,15 @@ class PartnerIntelligence:
                 local, domain = email_key.rsplit("@", 1)
                 if local in skipped_local_parts or local.startswith(("noreply", "no-reply", "bounce")):
                     continue
-                if domain in {"example.com", "example.org", "example.net"}:
+                blocked_email_domains = (
+                    "example.com", "example.org", "example.net", "sentry.io", "sentry.wixpress.com",
+                    "sentry-next.wixpress.com", "wixpress.com", "ingest.sentry.io", "wix.com",
+                )
+                if domain in blocked_email_domains or any(
+                    domain.endswith(f".{blocked}") for blocked in blocked_email_domains
+                ):
+                    continue
+                if re.fullmatch(r"[0-9a-f]{16,}", local):
                     continue
                 contact_name, extracted_role = self._extract_public_contact_context(page["html"], email)
                 local_role = self._email_role_from_local(local)
@@ -2275,7 +2296,7 @@ class PartnerIntelligence:
                     and (host_root.startswith(email_root[:7]) or email_root.startswith(host_root[:7]))
                 )
                 if not (official or related):
-                    local_matches = bool(local_role) or any(
+                    local_matches = any(
                         token in local for token in org_tokens if len(token) >= 3
                     ) or bool(contact_name and extracted_role)
                     if not (official_page and local_matches):
@@ -2323,7 +2344,72 @@ class PartnerIntelligence:
                     "evidence_text": evidence_text,
                 }
 
+        def email_scope(key: str) -> tuple[str, str, bool, bool]:
+            local, domain = key.rsplit("@", 1)
+            official = domain == host or domain.endswith(f".{host}") or host.endswith(f".{domain}")
+            eroot = domain_root(domain)
+            related = (
+                not official and bool(host_root) and bool(eroot)
+                and min(len(host_root), len(eroot)) >= 5
+                and (host_root.startswith(eroot[:7]) or eroot.startswith(host_root[:7]))
+            )
+            return local, domain, official, related
+
+        def role_is_malformed(role: str) -> bool:
+            cleaned = _text(role)
+            if not cleaned:
+                return False
+            lowered = cleaned.casefold()
+            if len(cleaned) > 65:
+                return True
+            if re.search(
+                r"\b(?:joined|became|part of|has been|have been|is a|was a|works? (?:as|at)|"
+                r"serves as|team in|since|graduated|brings|provides|oversees|reports? to|"
+                r"that provides|who (?:is|was|has|leads|joined))\b",
+                lowered,
+            ):
+                return True
+            return cleaned.endswith((" in", " and", " of", " the", " a", " an", " to", " for", " with"))
+
         with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            for row in [dict(item) for item in conn.execute(
+                "SELECT * FROM partner_contact_candidates WHERE prospect_id = ?", (prospect_id,)
+            ).fetchall()]:
+                if row.get("selected_at"):
+                    continue
+                key = _text(row.get("contact_email")).casefold()
+                if "@" not in key:
+                    continue
+                local, domain, official, related = email_scope(key)
+                provider = _text(row.get("provider")).lower()
+                if (
+                    domain in blocked_email_domains
+                    or any(domain.endswith(f".{blocked}") for blocked in blocked_email_domains)
+                    or re.fullmatch(r"[0-9a-f]{16,}", local)
+                ):
+                    conn.execute("DELETE FROM partner_contact_candidates WHERE id = ?", (int(row["id"]),))
+                    continue
+                if provider in {"public_web", "first_party", "first_party_jsonld"}:
+                    name = _text(row.get("contact_name"))
+                    role = _text(row.get("role_title"))
+                    malformed = (
+                        bool(name) and not _is_generic_contact_name(name) and not self._looks_like_person_name(name)
+                    ) or role_is_malformed(role)
+                    if malformed:
+                        if key in email_payloads:
+                            conn.execute("DELETE FROM partner_contact_candidates WHERE id = ?", (int(row["id"]),))
+                            continue
+                        conn.execute(
+                            """UPDATE partner_contact_candidates
+                               SET contact_name = '', role_title = 'Published organisation contact'
+                               WHERE id = ?""",
+                            (int(row["id"]),),
+                        )
+                        continue
+                    if key not in email_payloads and not official and not related:
+                        conn.execute("DELETE FROM partner_contact_candidates WHERE id = ?", (int(row["id"]),))
+                        continue
             for payload in email_payloads.values():
                 if conn.execute(
                     "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",

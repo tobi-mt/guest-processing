@@ -193,6 +193,13 @@ def test_wordpress_rest_contacts_are_found_and_duplicate_emails_consolidated(tmp
                    VALUES (?, 'corporatepartners@blackdog.example', 'Published organisation contact', 'medium', ?, 'Old duplicate.', 'first_party', 'published')""",
                 (prospect["id"], url),
             )
+        for junk in ("info@example.com", "8c4075d5481d476e945486754f783364@sentry.io"):
+            conn.execute(
+                """INSERT INTO partner_contact_candidates
+                   (prospect_id, contact_email, role_title, confidence, source_url, evidence_text, provider, verification_status)
+                   VALUES (?, ?, 'Published organisation contact', 'medium', 'https://blackdog.example/', 'Junk DSN.', 'public_web', 'published')""",
+                (prospect["id"], junk),
+            )
         conn.commit()
 
     pages = {
@@ -254,6 +261,8 @@ def test_wordpress_rest_contacts_are_found_and_duplicate_emails_consolidated(tmp
     assert corporate["source_url"].startswith("https://blackdog.example/get-involved/corporate-partnerships") or corporate["source_url"].rstrip("/") == "https://blackdog.example/contact-us"
     hello = next(item for item in candidates if item["contact_email"] == "hello@blackdog.example")
     assert hello["role_title"] == "General enquiries"
+    assert "info@example.com" not in emails
+    assert "8c4075d5481d476e945486754f783364@sentry.io" not in emails
 
 
 def test_external_press_inbox_and_founder_context_from_official_pages(tmp_path: Path, monkeypatch):
