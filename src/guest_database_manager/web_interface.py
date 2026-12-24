@@ -1238,12 +1238,16 @@ class GuestWebService:
         }
 
     def amplification_failed_posts(self, *, limit: int = 100) -> Dict[str, Any]:
-        """Return failed amplification posts with retry guidance."""
-        posts = self.content_amplification.list_failed_posts(limit=max(1, min(500, int(limit))))
+        """Return failed posts with retry guidance plus externally blocked posts."""
+        bounded = max(1, min(500, int(limit)))
+        posts = self.content_amplification.list_failed_posts(limit=bounded)
+        blocked = self.content_amplification.list_blocked_posts(limit=bounded)
         return {
             "posts": posts,
             "count": len(posts),
             "retryable": sum(1 for post in posts if post.get("retryable")),
+            "blocked": blocked,
+            "blocked_count": len(blocked),
         }
 
     def retry_failed_amplification_posts(
@@ -2774,7 +2778,23 @@ class GuestWebService:
                 })
             if metric_rows:
                 self.social_studio.record_delivery_metrics(post_id, metric_rows)
+            errors = [str(row.get("error") or "") for row in metric_rows if row.get("error")]
             if not any(not row.get("error") and row.get("raw") for row in metric_rows):
+                if not errors:
+                    errors = ["No engagement metrics were returned."]
+                error_text = "; ".join(errors)
+                lowered = error_text.lower()
+                if "rate limit" in lowered or "http 429" in lowered:
+                    retry_minutes = 10
+                elif "not available" in lowered or "unsupported" in lowered:
+                    retry_minutes = 720
+                elif "http 5" in lowered or "timed out" in lowered or "could not be reached" in lowered:
+                    retry_minutes = 15
+                else:
+                    retry_minutes = 180
+                self.social_studio.mark_metrics_attempt(
+                    post_id, error=error_text, retry_minutes=retry_minutes
+                )
                 continue
             score = social_engagement_score(totals)
             self.social_studio.record_metrics(
@@ -2784,6 +2804,13 @@ class GuestWebService:
                 replies=totals["comments"],
                 score=score,
             )
+            if errors:
+                error_text = "; ".join(errors)
+                lowered = error_text.lower()
+                retry_minutes = 10 if ("rate limit" in lowered or "http 429" in lowered) else 30
+                self.social_studio.mark_metrics_attempt(
+                    post_id, error=error_text, retry_minutes=retry_minutes
+                )
             sent_at = str(post.get("sent_at") or "")
             try:
                 posted_at = datetime.fromisoformat(sent_at).replace(tzinfo=timezone.utc)

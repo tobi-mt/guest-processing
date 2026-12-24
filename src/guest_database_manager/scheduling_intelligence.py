@@ -400,7 +400,7 @@ def timing_observations(conn: Any, tz: Optional[ZoneInfo] = None) -> list[dict[s
     ]
 
 
-def _recency_weight(posted_at: Any, now: datetime) -> float:
+def recency_weight(posted_at: Any, now: datetime) -> float:
     parsed = posted_at if isinstance(posted_at, datetime) else parse_observation_time(posted_at)
     if not parsed:
         return 1.0
@@ -417,7 +417,7 @@ def rebuild_slot_model(conn: Any, *, tz: Optional[ZoneInfo] = None) -> dict[str,
     for item in observations:
         key = (item["platform"], int(item["weekday"]), int(item["hour"]))
         grouped.setdefault(key, []).append(float(item["score"]))
-        grouped_weights.setdefault(key, []).append(_recency_weight(item.get("posted_at"), now))
+        grouped_weights.setdefault(key, []).append(recency_weight(item.get("posted_at"), now))
     conn.execute("DELETE FROM social_time_slots")
     for (platform, weekday, hour), values in grouped.items():
         weights = grouped_weights[(platform, weekday, hour)]

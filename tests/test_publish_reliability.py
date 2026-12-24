@@ -362,3 +362,35 @@ def test_recover_stale_sending_posts_requeues_and_fails_after_max_attempts(temp_
     assert rows["stale-max"][0] == "failed"
     assert rows["stale-max"][2] == "INTERRUPTED"
     assert rows["active-lease"][0] == "sending"
+
+
+def test_blocked_posts_are_listed_with_guidance_and_kept_out_of_failed_retries(temp_db):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({"guest_name": "Blocked Guest", "episode_title": "Blocked Episode"})
+    with temp_db._connect() as conn:
+        for platform, status_value, key in (
+            ("linkedin", "HELD", "blocked-linkedin"),
+            ("substack", "STEP_UP", "blocked-substack"),
+        ):
+            conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, idempotency_key, status,
+                    provider_status, last_error)
+                   VALUES (?, ?, ?, 'Caption', ?, 'queued', ?,
+                           'Substack requires a fresh identity confirmation before publishing.')""",
+                (episode["id"], platform, f"amplify_episode_{episode['id']}", key, status_value),
+            )
+        conn.commit()
+    blocked = service.content_amplification.list_blocked_posts()
+    by_platform = {row["platform"]: row for row in blocked}
+    assert set(by_platform) == {"linkedin", "substack"}
+    assert by_platform["linkedin"]["blocker_kind"] == "linkedin_api_access"
+    assert "Community Management API" in by_platform["linkedin"]["guidance"]
+    assert by_platform["substack"]["blocker_kind"] == "identity_step_up"
+    assert "retry" in by_platform["substack"]["guidance"].lower()
+    payload = service.amplification_failed_posts()
+    assert payload["count"] == 0
+    assert payload["blocked_count"] == 2
+    assert service.content_amplification.list_failed_posts() == []

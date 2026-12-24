@@ -1041,14 +1041,26 @@ async function loadAmpCarousel(container) {
   }
 }
 
+function formatBlockerKind(kind) {
+  const labels = {
+    identity_step_up: "Identity confirmation required",
+    linkedin_api_access: "LinkedIn API approval pending",
+    account_action_required: "Account action required",
+  };
+  return labels[kind] || String(kind || "Blocked").replaceAll("_", " ");
+}
+
 function renderAmplification(payload, failedPayload = {}) {
   const target = document.getElementById("amplification-opportunities");
   if (!target) return;
   const items = payload?.opportunities || [];
   const failedPosts = failedPayload?.posts || [];
-  const failedHtml = failedPosts.length
+  const blockedPosts = failedPayload?.blocked || [];
+  const failedHtml = `${failedPosts.length
     ? `<details class="amplification-failed" open><summary><strong>${failedPosts.length} failed post${failedPosts.length === 1 ? "" : "s"}</strong><span class="field-hint"> Retrying keeps the queue reliable; fix the connection if the reason says Reconnect.</span></summary><div class="amp-failed-actions"><button type="button" class="secondary-button" data-retry-all-failed>Retry all failed</button></div><div class="amp-failed-list">${failedPosts.map((post) => `<article class="amp-failed-row"><div><strong>#${Number(post.id)} · Episode ${Number(post.episode_id)} · ${escape(post.platform)}</strong><p class="field-hint">${escape(String(post.failure_kind || "unknown"))} · attempts ${Number(post.attempts || 0)} · ${escape(plainText(post.last_error) || "No provider message")}</p></div><button type="button" class="ghost-button" data-retry-failed="${Number(post.id)}">Retry</button></article>`).join("")}</div></details>`
-    : "";
+    : ""}${blockedPosts.length
+    ? `<details class="amplification-failed is-blocked" open><summary><strong>${blockedPosts.length} waiting on external access</strong><span class="field-hint"> These posts are safely queued and will publish once the blocker clears; no retry is needed yet.</span></summary><div class="amp-failed-list">${blockedPosts.map((post) => `<article class="amp-failed-row"><div><strong>#${Number(post.id)} · Episode ${Number(post.episode_id)} · ${escape(post.platform)} · ${escape(String(post.provider_status || "HELD"))}</strong><p class="field-hint">${escape(formatBlockerKind(post.blocker_kind))} · ${escape(plainText(post.last_error) || "Waiting on provider access")}</p><p class="field-hint">${escape(post.guidance || "")}</p></div></article>`).join("")}</div></details>`
+    : ""}`;
   if (!items.length) {
     target.innerHTML = `${failedHtml}<div class="insights-empty"><strong>No opportunities yet</strong><p>Episode-level reach evidence is still being collected.</p></div>`;
     return;

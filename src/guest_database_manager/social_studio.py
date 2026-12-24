@@ -663,7 +663,8 @@ class SocialStudio:
             conn.row_factory = __import__("sqlite3").Row
             rows = conn.execute(
                 """SELECT p.id, p.platform, p.provider, p.provider_post_id, p.sent_at, p.experiment_arm,
-                          p.metric_score, p.metrics_at, p.slot_learned_at,
+                          p.metric_score, p.metrics_at, p.metrics_attempted_at,
+                          p.metrics_retry_at, p.metrics_error, p.slot_learned_at,
                           c.guest_name, c.topic
                    FROM social_clip_posts p
                    JOIN social_clips c ON c.id = p.clip_id
@@ -672,8 +673,15 @@ class SocialStudio:
                      AND p.sent_at IS NOT NULL
                      AND p.sent_at <= datetime('now', '-6 hours')
                      AND p.sent_at >= datetime('now', '-14 days')
-                     AND (p.metrics_at IS NULL OR p.metrics_at <= datetime('now', '-1 day'))
+                     AND (p.metrics_retry_at IS NULL
+                          OR datetime(p.metrics_retry_at) <= CURRENT_TIMESTAMP)
+                     AND (
+                           p.metrics_at IS NULL
+                           OR p.metrics_at <= datetime('now', '-1 day')
+                           OR p.metrics_error != ''
+                     )
                    ORDER BY CASE WHEN p.slot_learned_at IS NULL THEN 0 ELSE 1 END,
+                            COALESCE(p.metrics_attempted_at, '1970-01-01 00:00:00'),
                             p.sent_at
                    LIMIT ?""",
                 (max(1, int(limit)),),
@@ -698,9 +706,27 @@ class SocialStudio:
             conn.execute(
                 """UPDATE social_clip_posts
                    SET metric_likes=?, metric_reposts=?, metric_replies=?,
-                       metric_score=?, metrics_at=CURRENT_TIMESTAMP
+                       metric_score=?, metrics_at=CURRENT_TIMESTAMP,
+                       metrics_attempted_at=CURRENT_TIMESTAMP,
+                       metrics_retry_at=NULL, metrics_error=''
                    WHERE id=?""",
                 (int(likes), int(reposts), int(replies), round(float(score), 4), int(post_id)),
+            )
+            conn.commit()
+
+    def mark_metrics_attempt(
+        self, post_id: int, *, error: str = "", retry_minutes: int = 15
+    ) -> None:
+        """Record a metrics refresh attempt and schedule the next one without starving peers."""
+        minutes = max(1, int(retry_minutes))
+        with connect_database(self.db_path) as conn:
+            conn.execute(
+                """UPDATE social_clip_posts
+                   SET metrics_attempted_at=CURRENT_TIMESTAMP,
+                       metrics_error=?,
+                       metrics_retry_at=datetime('now', ?)
+                   WHERE id=?""",
+                (str(error or "").strip()[:500], f"+{minutes} minutes", int(post_id)),
             )
             conn.commit()
 

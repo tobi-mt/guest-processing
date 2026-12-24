@@ -3068,6 +3068,20 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_081_social_metrics_retry_state(conn: sqlite3.Connection) -> None:
+        """Track clip metric refresh attempts and backoff so failures never starve other posts."""
+        for column_name, column_type in (
+            ("metrics_attempted_at", "TIMESTAMP"),
+            ("metrics_retry_at", "TIMESTAMP"),
+            ("metrics_error", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            SchemaManager._add_column_if_missing(conn, "social_clip_posts", column_name, column_type)
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_social_clip_posts_metrics_retry
+               ON social_clip_posts(status, metrics_retry_at)"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3153,6 +3167,7 @@ class SchemaManager:
             (78, "partner_outreach_tracking", SchemaManager._migration_078_partner_outreach_tracking),
             (79, "partner_outreach_hardening", SchemaManager._migration_079_partner_outreach_hardening),
             (80, "social_intelligence_learning", SchemaManager._migration_080_social_intelligence_learning),
+            (81, "social_metrics_retry_state", SchemaManager._migration_081_social_metrics_retry_state),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

@@ -706,12 +706,18 @@ class SocialIngest:
         conn: sqlite3.Connection, *, platform: str, posted_at: datetime, score: float
     ) -> None:
         """Feed a post's relative performance back into the slot model."""
-        local = posted_at.astimezone(audience_timezone(conn))
+        local = posted_at.astimezone(audience_timezone(conn, platform))
         conn.execute(
-            """INSERT INTO social_time_slots (platform, weekday, hour, prior, learned, samples, updated_at)
-               VALUES (?, ?, ?, 1.0, ?, 1, CURRENT_TIMESTAMP)
+            """INSERT INTO social_time_slots
+               (platform, weekday, hour, prior, learned, samples, effective_samples, updated_at)
+               VALUES (?, ?, ?, 1.0, ?, 1, 1.0, CURRENT_TIMESTAMP)
                ON CONFLICT(platform, weekday, hour) DO UPDATE SET
                  samples=social_time_slots.samples + 1,
+                 effective_samples=CASE
+                   WHEN social_time_slots.effective_samples > 0
+                     THEN social_time_slots.effective_samples + 1
+                   ELSE social_time_slots.samples + 1
+                 END,
                  learned=((social_time_slots.learned * social_time_slots.samples) + excluded.learned)
                          / (social_time_slots.samples + 1),
                  updated_at=CURRENT_TIMESTAMP""",

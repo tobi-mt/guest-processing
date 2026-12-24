@@ -2237,6 +2237,40 @@ class ContentAmplification:
             row["retryable"] = is_retryable_failure(kind)
         return rows
 
+    def list_blocked_posts(self, *, limit: int = 100) -> list[Dict[str, Any]]:
+        """Return queued posts held on external access or identity step-up."""
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = [dict(row) for row in conn.execute(
+                """SELECT id, episode_id, platform, campaign, status, attempts,
+                          last_error, created_at, sent_at, provider, provider_status,
+                          provider_post_id, provider_permalink
+                   FROM amplification_posts
+                   WHERE status = 'queued'
+                     AND (provider_status IN ('HELD', 'STEP_UP')
+                          OR last_error LIKE 'Holding %')
+                   ORDER BY id DESC LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()]
+        for row in rows:
+            status_value = str(row.get("provider_status") or "").upper()
+            platform = str(row.get("platform") or "").lower()
+            if status_value == "STEP_UP":
+                blocker = "identity_step_up"
+                guidance = "Complete the provider's fresh identity/authenticator check, then retry."
+            elif platform == "linkedin":
+                blocker = "linkedin_api_access"
+                guidance = (
+                    "LinkedIn Community Management API approval is required before the "
+                    "Company Page can be connected and this post can publish."
+                )
+            else:
+                blocker = "account_action_required"
+                guidance = "Connect or reauthorize this account in Social Studio; the post stays queued."
+            row["blocker_kind"] = blocker
+            row["guidance"] = guidance
+        return rows
+
     def retry_failed_posts(
         self,
         *,

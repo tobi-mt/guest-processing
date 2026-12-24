@@ -668,3 +668,78 @@ def test_short_video_rendering_is_cached_for_identical_slides(temp_db, monkeypat
     second = service._render_platform_short_video(999, "tiktok", slides)
     assert first == second == b"fake-short-video-mp4"
     assert calls == [(2, (1080, 1920))]
+
+
+def test_metrics_refresh_backs_off_failures_without_starving_other_posts(temp_db, monkeypatch):
+    from guest_database_manager.db_connection import connect_database
+    from guest_database_manager.social_providers import PublisherError
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "Backoff Guest", "episode_title": "Backoff Episode",
+        "release_status": "released", "production_status": "released",
+    })
+    studio = service.social_studio
+    studio.import_clips(
+        [{
+            "source_filename": "BG - Clip.mp4", "initials": "BG", "guest_name": "Backoff Guest",
+            "episode_id": episode["id"], "topic": "Backoff", "duration_seconds": 40,
+            "bundle_upload_id": "u_backoff",
+        }],
+        actor="test",
+    )
+    clip_id = int(studio.library()["clips"][0]["id"])
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, idempotency_key,
+                provider, provider_post_id, sent_at)
+               VALUES (?, 'x', 'Caption', '2026-12-22T09:00:00+00:00', 'posted',
+                       'backoff-x', 'buffer', 'buffer-post-1', datetime('now', '-2 days'))""",
+            (clip_id,),
+        )
+        post_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.commit()
+
+    class FakeBufferMetrics:
+        def get_post_metrics(self, post_id):
+            raise PublisherError("Buffer API rate limit reached; retry later.")
+
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: FakeBufferMetrics())
+    monkeypatch.setattr(service, "_fetch_clip_metrics", lambda *args, **kwargs: (_ for _ in ()).throw(
+        PublisherError("Buffer API rate limit reached; retry later.")
+    ))
+    assert service._refresh_social_metrics() == 0
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        row = conn.execute(
+            """SELECT metrics_at, metrics_attempted_at, metrics_retry_at, metrics_error
+               FROM social_clip_posts WHERE id=?""",
+            (post_id,),
+        ).fetchone()
+    assert row["metrics_at"] is None
+    assert row["metrics_attempted_at"]
+    assert "rate limit" in row["metrics_error"]
+    assert row["metrics_retry_at"]
+    assert all(int(post["id"]) != post_id for post in studio.posts_needing_metrics(limit=50))
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """UPDATE social_clip_posts
+               SET metrics_retry_at=datetime('now', '-1 minute') WHERE id=?""",
+            (post_id,),
+        )
+        conn.commit()
+    assert any(int(post["id"]) == post_id for post in studio.posts_needing_metrics(limit=50))
+    studio.record_metrics(post_id, likes=4, reposts=1, replies=0, score=0.8)
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        row = conn.execute(
+            """SELECT metrics_at, metrics_retry_at, metrics_error, metric_score
+               FROM social_clip_posts WHERE id=?""",
+            (post_id,),
+        ).fetchone()
+    assert row["metrics_at"] is not None
+    assert row["metrics_retry_at"] is None
+    assert row["metrics_error"] == ""

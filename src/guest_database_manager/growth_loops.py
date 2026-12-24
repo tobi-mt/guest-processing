@@ -16,6 +16,8 @@ from typing import Any, Dict, Optional
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.scheduling_intelligence import (
     amplification_timing_observations,
+    parse_observation_time,
+    recency_weight,
 )
 
 DEFAULT_LOOPS = (
@@ -250,13 +252,14 @@ class GrowthLoops:
         return {"status": "ok", "signals_30d": int(count)}
 
     def _run_social_timing(self, loop: Dict[str, Any]) -> Dict[str, Any]:
-        """Refresh learned time slots from observed post scores and log changes."""
+        """Refresh recency-weighted slots from observed post scores and log changes."""
         measured = "json_extract(meta_json, '$.measured') = 1"
+        now = datetime.now(timezone.utc)
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 f"""WITH latest AS (
-                       SELECT arm, value,
+                       SELECT arm, value, created_at,
                               ROW_NUMBER() OVER (
                                 PARTITION BY entity_type,
                                   COALESCE(CAST(entity_id AS TEXT), 'row:' || id)
@@ -266,41 +269,44 @@ class GrowthLoops:
                        WHERE domain='social' AND metric='score' AND arm != ''
                          AND {measured}
                    )
-                   SELECT arm, COUNT(*) AS samples, AVG(value) AS score
-                   FROM latest WHERE rn=1 GROUP BY arm"""
+                   SELECT arm, value, created_at FROM latest WHERE rn=1"""
             ).fetchall()
             amplification_rows = amplification_timing_observations(conn)
         arm_totals: Dict[str, list[float]] = {}
         for row in rows:
             arm = str(row["arm"] or "")
-            count = int(row["samples"] or 0)
-            if not arm or count <= 0:
+            if not arm:
                 continue
-            entry = arm_totals.setdefault(arm, [0.0, 0.0])
-            entry[0] += count
-            entry[1] += float(row["score"] or 0.0) * count
+            weight = recency_weight(parse_observation_time(row["created_at"]), now)
+            entry = arm_totals.setdefault(arm, [0.0, 0.0, 0.0])
+            entry[0] += 1.0
+            entry[1] += float(row["value"] or 0.0) * weight
+            entry[2] += weight
         for observation in amplification_rows:
             arm = f"{observation['platform']}|{observation['weekday']}|{observation['hour']}"
-            entry = arm_totals.setdefault(arm, [0.0, 0.0])
+            weight = recency_weight(observation.get("posted_at"), now)
+            entry = arm_totals.setdefault(arm, [0.0, 0.0, 0.0])
             entry[0] += 1.0
-            entry[1] += float(observation["score"])
+            entry[1] += float(observation["score"]) * weight
+            entry[2] += weight
         min_samples = int(loop["min_samples"] or 3)
         updated = 0
         decisions = 0
-        for arm, (count, total) in arm_totals.items():
+        for arm, (count, weighted_total, weight_sum) in arm_totals.items():
             parts = arm.split("|")
             if len(parts) != 3:
                 continue
             platform, weekday_text, hour_text = parts
             samples = int(count)
-            if samples < min_samples:
+            if samples < min_samples or weight_sum <= 0:
                 continue
             try:
                 weekday = int(weekday_text)
                 hour = int(hour_text)
             except ValueError:
                 continue
-            learned = round(min(2.0, max(0.0, total / samples)), 4)
+            learned = round(min(2.0, max(0.0, weighted_total / weight_sum)), 4)
+            effective = round(max(0.01, weight_sum), 4)
             with connect_database(self.db_path) as conn:
                 previous = conn.execute(
                     "SELECT learned FROM social_time_slots WHERE platform=? AND weekday=? AND hour=?",
@@ -315,7 +321,7 @@ class GrowthLoops:
                          samples=excluded.samples,
                          effective_samples=excluded.effective_samples,
                          updated_at=CURRENT_TIMESTAMP""",
-                    (platform, weekday, hour, learned, int(samples), float(samples)),
+                    (platform, weekday, hour, learned, int(samples), effective),
                 )
                 conn.commit()
             updated += 1
@@ -326,8 +332,13 @@ class GrowthLoops:
                     subject=f"{platform} {weekday} {hour:02d}:00",
                     action="slot_score_updated",
                     before={"learned": before},
-                    after={"learned": learned},
-                    evidence={"samples": int(samples), "mean_score": learned},
+                    after={"learned": learned, "effective_samples": effective},
+                    evidence={
+                        "samples": int(samples),
+                        "effective_samples": effective,
+                        "mean_score": learned,
+                        "recency_half_life_days": 60,
+                    },
                     confidence=min(1.0, int(samples) / (min_samples * 3)),
                 )
                 decisions += 1
@@ -1009,7 +1020,10 @@ class GrowthLoops:
                             AND updated_at >= datetime('now', '-1 day'))
                        + (SELECT COUNT(*) FROM amplification_post_deliveries
                           WHERE error LIKE '%rate limit%'
-                            AND updated_at >= datetime('now', '-1 day'))"""
+                            AND updated_at >= datetime('now', '-1 day'))
+                       + (SELECT COUNT(*) FROM social_clip_delivery_metrics
+                          WHERE error LIKE '%rate limit%'
+                            AND captured_at >= datetime('now', '-1 day'))"""
                 ).fetchone()[0] or 0)
                 if rate_limited:
                     alerts.append({
