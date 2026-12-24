@@ -18,7 +18,7 @@ import requests
 
 DEFAULT_FOLDER = Path("/Users/tobi/Documents/PODCAST/Podcast Videos")
 DEFAULT_MANIFEST = DEFAULT_FOLDER / "_clip_manifest.csv"
-DEFAULT_BASE = "https://guest-processing-production.up.railway.app"
+DEFAULT_BASE = "https://go.mirrortalkpodcast.com"
 MAX_SECONDS = 90.0
 
 GUEST_MAP = {

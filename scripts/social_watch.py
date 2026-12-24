@@ -26,7 +26,7 @@ import requests
 DEFAULT_FOLDER = Path.home() / "Documents" / "PODCAST" / "Podcast Videos" / "shorts"
 DEFAULT_POSTED_FOLDER = Path.home() / "Documents" / "PODCAST" / "Podcast Videos" / "posted short clips"
 CACHE_PATH = Path.home() / ".mirrortalk" / "social_watch_cache.json"
-BASE_URL = "https://guest-processing-production.up.railway.app"
+BASE_URL = "https://go.mirrortalkpodcast.com"
 MAX_SECONDS = 90.0
 
 

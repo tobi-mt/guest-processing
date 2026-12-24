@@ -23,7 +23,7 @@ from guest_database_manager.scheduling_intelligence import (
 )
 from guest_database_manager.social_text import clean_post_text, plain_line, refresh_public_links
 
-DEFAULT_PUBLIC_BASE = "https://guest-processing-production.up.railway.app"
+DEFAULT_PUBLIC_BASE = "https://go.mirrortalkpodcast.com"
 
 
 def _public_base() -> str:

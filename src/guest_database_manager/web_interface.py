@@ -1867,7 +1867,7 @@ class GuestWebService:
     def _public_base_url() -> str:
         return (
             os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
-            or "https://guest-processing-production.up.railway.app"
+            or "https://go.mirrortalkpodcast.com"
         )
 
     def start_amplification_publish_worker(self, *, interval_seconds: float = 300.0) -> None:
@@ -1888,7 +1888,7 @@ class GuestWebService:
         bundle_client = self._bundle_social_client()
         public_base_url = (
             os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
-            or "https://guest-processing-production.up.railway.app"
+            or "https://go.mirrortalkpodcast.com"
         )
 
         def run() -> None:
@@ -2532,7 +2532,7 @@ class GuestWebService:
     def _service_public_url() -> str:
         return (
             os.environ.get("MIRROR_TALK_PUBLIC_URL", "").strip().rstrip("/")
-            or "https://guest-processing-production.up.railway.app"
+            or "https://go.mirrortalkpodcast.com"
         )
 
     def start_newsletter_automation_worker(self, *, interval_seconds: float = 300.0) -> None:
@@ -7773,7 +7773,7 @@ class GuestWebService:
                 else:
                     base_url = f"{normalized_booking_base}/intake"
             else:
-                base_url = "https://guest-processing-production.up.railway.app/intake"
+                base_url = "https://go.mirrortalkpodcast.com/intake"
         params = urlencode(
             {
                 key: value
@@ -11633,7 +11633,7 @@ class GuestWebService:
     def _booking_base_url() -> str:
         """Return the configured public booking base URL."""
         configured = os.environ.get(BOOKING_BASE_URL_ENV_VAR, "").strip()
-        return configured or "https://guest-processing-production.up.railway.app/book"
+        return configured or "https://go.mirrortalkpodcast.com/book"
 
     @staticmethod
     def _booking_timezone_name() -> str:

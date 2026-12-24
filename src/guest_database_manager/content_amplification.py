@@ -3198,7 +3198,7 @@ class ContentAmplification:
             raise ValueError("Episode not found.")
         base = _text(public_base_url).rstrip("/") or (
             _text(os.environ.get("MIRROR_TALK_PUBLIC_URL"))
-            or "https://guest-processing-production.up.railway.app"
+            or "https://go.mirrortalkpodcast.com"
         )
         guest_name = plain_line(record.get("guest_name"))
         title = _clean_episode_title(

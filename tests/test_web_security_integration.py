@@ -211,10 +211,10 @@ def test_newsletter_tracking_and_resend_webhook_http(monkeypatch, temp_db):
     browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36"
     with running_server(temp_db.db_path) as base_url:
         local_click_url = click_url.replace(
-            "https://guest-processing-production.up.railway.app", base_url
+            "https://go.mirrortalkpodcast.com", base_url
         )
         local_open_url = open_url.replace(
-            "https://guest-processing-production.up.railway.app", base_url
+            "https://go.mirrortalkpodcast.com", base_url
         )
         click = requests.get(
             local_click_url, headers={"User-Agent": browser}, allow_redirects=False, timeout=5
