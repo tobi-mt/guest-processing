@@ -3082,6 +3082,26 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_082_partner_region_discovery(conn: sqlite3.Connection) -> None:
+        """Track partner region and region-specific discovery editions."""
+        SchemaManager._add_column_if_missing(
+            conn, "partner_prospects", "region", "TEXT NOT NULL DEFAULT ''"
+        )
+        SchemaManager._add_column_if_missing(
+            conn, "partner_discovery_queries", "region", "TEXT NOT NULL DEFAULT ''"
+        )
+        SchemaManager._add_column_if_missing(
+            conn, "partner_discovery_queries", "edition", "TEXT NOT NULL DEFAULT ''"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_partner_prospects_region ON partner_prospects(region)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_partner_discovery_queries_region "
+            "ON partner_discovery_queries(active, region, last_run_at)"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3168,6 +3188,7 @@ class SchemaManager:
             (79, "partner_outreach_hardening", SchemaManager._migration_079_partner_outreach_hardening),
             (80, "social_intelligence_learning", SchemaManager._migration_080_social_intelligence_learning),
             (81, "social_metrics_retry_state", SchemaManager._migration_081_social_metrics_retry_state),
+            (82, "partner_region_discovery", SchemaManager._migration_082_partner_region_discovery),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

@@ -30,6 +30,7 @@ from guest_database_manager.partner_discovery import (
     default_discovery_queries,
     discovery_feed_url,
     fetch_discovery_feed,
+    regional_lookalike_queries,
 )
 from guest_database_manager.partner_sources import (
     PartnerSourceError,
@@ -68,6 +69,31 @@ FOLLOW_UP_DEFAULT_DAYS = 6
 RECOMMENDED_MIN_FIT = 70
 ROLE_INBOX_FALLBACK_MIN_FIT = 75
 STRETCH_PARTNER_TYPES = ("public_figure", "brand")
+REGION_LABELS = {
+    "africa": "Africa",
+    "asia": "Asia",
+    "europe": "Europe",
+    "latin_america": "Latin America",
+    "middle_east": "Middle East",
+    "north_america": "North America",
+    "oceania": "Oceania",
+    "global": "Global",
+}
+REGION_ORDER = ("africa", "asia", "europe", "latin_america", "middle_east", "north_america", "oceania", "global")
+REGION_ALIASES = {
+    "africa": "africa", "african": "africa",
+    "asia": "asia", "asian": "asia", "asia pacific": "asia", "asia-pacific": "asia", "apac": "asia",
+    "europe": "europe", "european": "europe", "uk": "europe", "united kingdom": "europe", "eu": "europe",
+    "latin america": "latin_america", "latin_america": "latin_america", "latam": "latin_america",
+    "south america": "latin_america", "central america": "latin_america", "caribbean": "latin_america",
+    "brazil": "latin_america", "mexico": "latin_america",
+    "middle east": "middle_east", "middle_east": "middle_east", "mena": "middle_east", "gulf": "middle_east",
+    "north america": "north_america", "north_america": "north_america", "usa": "north_america",
+    "us": "north_america", "united states": "north_america", "canada": "north_america", "america": "north_america",
+    "oceania": "oceania", "australia": "oceania", "australian": "oceania",
+    "new zealand": "oceania", "pacific": "oceania",
+    "global": "global", "worldwide": "global", "international": "global",
+}
 TIER_LABELS = {
     "flagship": "Flagship reach",
     "growth": "Growth partner",
@@ -97,12 +123,29 @@ FLAGSHIP_TERMS = (
     "former president", "prime minister", "senator", "governor", "netflix", "hbo", "bbc",
     "cnn", "forbes", "fortune", "harvard", "oxford", "cambridge", "global", "international",
     "worldwide", "million", "major", "leading", "iconic",
+    "africa's leading", "leading in africa", "african union", "pan-african", "pan african",
+    "asia's leading", "leading in asia", "asean", "europe's leading", "leading in europe",
+    "european parliament", "latin america's leading", "leading in latin america",
+    "middle east's leading", "leading in the middle east", "leading in australia",
+    "laureate", "order of", "commonwealth", "unicef", "tedx", "forbes 30", "30 under 30",
+    "100 most influential", "bbc 100 women", "paralympian", "world champion",
+    "national bestseller", "acclaimed", "renowned", "pioneering", "trailblazing",
+    "premium times", "the hindu", "times of india", "the strait times", "channel news asia",
+    "abc.net.au", "sydney morning herald", "nz herald", "globe and mail", "cbc", "arab news",
+    "gulf news", "khaleej times", "news24", "the east african", "euronews", "deutsche welle",
+    "france 24", "le monde", "the irish times", "rte", "buenos aires herald", "mexico news daily",
 )
 FLAGSHIP_CORE_TERMS = (
     "celebrity", "public figure", "bestselling", "best-selling", "new york times", "nyt",
     "nobel", "grammy", "emmy", "oscar", "olympian", "award-winning", "award winning",
     "former president", "prime minister", "netflix", "hbo", "bbc", "cnn", "forbes",
     "fortune", "harvard", "oxford", "cambridge",
+    "laureate", "pan-african", "pan african", "commonwealth", "african union", "asean",
+    "forbes 30", "30 under 30", "bbc 100 women", "paralympian", "world champion",
+    "national bestseller", "euronews", "deutsche welle", "france 24", "times of india",
+    "the hindu", "the strait times", "channel news asia", "sydney morning herald", "news24",
+    "the east african", "arab news", "gulf news", "khaleej times", "premium times",
+    "the globe and mail", "cbc",
 )
 PRIMARY_REACH_PROVIDERS = {"", "manual", "public_web", "first_party", "first_party_jsonld", "media_feeds", "discovery_feed"}
 FIT_EVIDENCE_PROVIDERS = {"", "manual", "public_web", "first_party", "first_party_jsonld", "media_feeds", "discovery_feed"}
@@ -205,19 +248,42 @@ LOOKALIKE_SEGMENTS: dict[str, Dict[str, Any]] = {
 }
 
 MISSION_THEME_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("faith", "christian", "spiritual", "prayer", "church", "bible", "ministry", "religious", "scripture", "worship"),
+    (
+        "faith", "christian", "spiritual", "prayer", "church", "bible", "ministry", "religious",
+        "scripture", "worship",
+        "espiritual", "iglesia", "espiritualidad", "foi chrétienne", "église", "spirituel",
+        "glaube", "kirche", "spirituell", "geloof", "kerk", "geestelik", "imani", "kanisa",
+        "आस्था", "विश्वास", "धर्म", "ईश्वर", "الإيمان", "الروحانية", "الكنيسة",
+    ),
     (
         "healing", "resilien", "mental health", "wellbeing", "well-being", "trauma", "grief",
         "recovery", "burnout", "therapy", "therapeutic", "mindfulness", "hope", "restoration",
         "caregiv", "caregiver", "self-care",
+        "salud mental", "bienestar", "resiliencia", "sanación", "duelo", "esperanza", "recuperación",
+        "santé mentale", "bien-être", "résilience", "guérison", "deuil", "espoir", "rétablissement",
+        "psychische gesundheit", "wohlbefinden", "resilienz", "heilung", "trauer", "hoffnung",
+        "geestesgesondheid", "welstand", "veerkragtigheid", "genesing", "hoop",
+        "afya ya akili", "uponaji", "matumaini", "मानसिक स्वास्थ्य", "स्वास्थ्य", "आशा", "उपचार",
+        "الصحة النفسية", "الأمل", "الشفاء", "التعافي",
     ),
     (
         "purpose", "leadership", "personal growth", "growth", "transformation", "renewal",
         "calling", "vocation", "fulfilment", "fulfillment",
+        "propósito", "liderazgo", "crecimiento", "transformación", "vocación",
+        "objectif", "croissance", "vocation",
+        "sinn", "führung", "wachstum", "berufung", "doel", "leierskap", "groei", "roeping",
+        "kusudi", "uongozi", "maendeleo", "उद्देश्य", "नेतृत्व", "विकास", "الهدف", "القيادة", "النمو",
     ),
     (
         "relationship", "community", "family", "belonging", "connection", "marriage",
         "parenting", "friendship", "caregiving", "caregiver", "loved ones",
+        "comunidad", "familia", "relaciones", "pertenencia", "matrimonio", "crianza",
+        "communauté", "famille", "relations", "appartenance", "mariage", "parentalité",
+        "gemeinschaft", "familie", "beziehungen", "zugehörigkeit", "ehe", "erziehung",
+        "gemeenskap", "verhoudings", "huwelik", "ouerskap",
+        "jamii", "mahusiano", "ndoa", "malezi",
+        "समुदाय", "परिवार", "रिश्ते", "विवाह", "पालन-पोषण",
+        "المجتمع", "العائلة", "العلاقات", "الزواج", "التربية",
     ),
 )
 EDITORIAL_TERMS = (
@@ -226,10 +292,19 @@ EDITORIAL_TERMS = (
     "column", "newsletter", "listen", "host", "launch", "announc", "release", "publication",
     "publishing", "magazine", "editorial", "program", "programme", "cohort", "initiative",
     "leadership", "workshop", "retreat", "conference", "summit",
+    "libro", "autor", "autora", "entrevista", "conversación", "conversacion", "campaña", "artículo",
+    "columna", "revista", "lanzamiento", "livre", "auteur", "entretien", "campagne", "chronique",
+    "lancement", "buch", "gespräch", "kampagne", "artikel", "kolumne", "zeitschrift",
+    "veröffentlichung", "boek", "skrywer", "onderhoud", "veldtog", "tydskrif", "kitabu",
+    "mwandishi", "mahojiano", "kampeni", "makala", "jarida", "पुस्तक", "लेखक", "साक्षात्कार",
+    "अभियान", "लेख", "पत्रिका", "كتاب", "مؤلف", "مقابلة", "حملة", "مقال", "مجلة",
 )
 CURRENT_TERMS = (
     "launch", "new", "announc", "campaign", "release", "publish", "program", "programme",
     "event", "tour", "out now", "this week", "this month",
+    "nuevo", "nueva", "lanzamiento", "lanzó", "campaña", "nouveau", "nouvelle", "lancement",
+    "campagne", "neue", "neuen", "neues", "kampagne", "veröffentlichung", "nuwe", "veldtog",
+    "mpya", "uzinduzi", "kampeni", "नया", "नई", "अभियान", "جديد", "جديدة", "حملة",
 )
 ROLE_TITLE_TERMS = (
     "director", "manager", "lead", "head", "officer", "president", "founder", "partner",
@@ -241,6 +316,14 @@ ROLE_TITLE_TERMS = (
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def normalize_region(value: Any) -> str:
+    """Map free-form country/continent labels to the supported partner regions."""
+    raw = re.sub(r"[\s\-_]+", " ", _text(value).casefold()).strip()
+    if not raw:
+        return ""
+    return REGION_ALIASES.get(raw, "")
 
 
 def _safe_url(value: Any) -> str:
@@ -509,14 +592,32 @@ class PartnerIntelligence:
         fit_pool = recommended or [
             item for item in prospects if int(item.get("fit_score") or 0) >= 70
         ]
-        best_fit = sorted(
+        ranked_fit = sorted(
             fit_pool,
             key=lambda item: (
                 -int((item.get("recommendation") or {}).get("priority_score") or 0),
                 -int(item.get("fit_score") or 0),
                 str(item.get("organisation_name") or ""),
             ),
-        )[:6]
+        )
+        best_fit = ranked_fit[:3]
+        covered_regions = {
+            normalize_region(item.get("region")) for item in best_fit
+            if normalize_region(item.get("region")) not in {"", "global"}
+        }
+        for item in ranked_fit[3:]:
+            if len(best_fit) >= 6:
+                break
+            region = normalize_region(item.get("region"))
+            if region and region != "global" and region not in covered_regions:
+                best_fit.append(item)
+                covered_regions.add(region)
+        if len(best_fit) < 6:
+            for item in ranked_fit[3:]:
+                if len(best_fit) >= 6:
+                    break
+                if item not in best_fit:
+                    best_fit.append(item)
         partner_types: list[str] = []
         for item in best_fit:
             partner_type = _text(item.get("partner_type")).lower()
@@ -545,6 +646,23 @@ class PartnerIntelligence:
         stretch_segments = [
             segment for partner_type in STRETCH_PARTNER_TYPES if (segment := segment_payload(partner_type))
         ]
+        regional_groups: Dict[str, List[str]] = {}
+        for item in regional_lookalike_queries():
+            regional_groups.setdefault(item["region"], []).append(item["query_text"])
+        regional_segments = []
+        for region in REGION_ORDER:
+            if region == "global" or region not in regional_groups:
+                continue
+            regional_segments.append({
+                "region": region,
+                "label": REGION_LABELS.get(region, region),
+                "search_queries": regional_groups[region],
+                "example_partners": [
+                    _text(item.get("organisation_name"))
+                    for item in best_fit
+                    if normalize_region(item.get("region")) == region
+                ][:3],
+            })
         return {
             "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "best_fit_partners": [
@@ -554,11 +672,13 @@ class PartnerIntelligence:
                     "fit_score": int(item.get("fit_score") or 0),
                     "confidence": _text(item.get("confidence")) or "low",
                     "tier": _text(item.get("tier")) or "emerging",
+                    "region": normalize_region(item.get("region")),
                 }
                 for item in best_fit
             ],
             "segments": segments,
             "stretch_segments": stretch_segments,
+            "regional_segments": regional_segments,
             "stretch_goal": {
                 "label": "Breakthrough reach: bigger brands, personalities and celebrities",
                 "why": (
@@ -697,6 +817,10 @@ class PartnerIntelligence:
             website = _safe_url(website)
         contact_email = _text(payload.get("contact_email"))
         contact_key = _normalise_contact(contact_email) or _normalise_contact(website)
+        raw_region = _text(payload.get("region"))
+        region = normalize_region(raw_region)
+        if raw_region and not region:
+            raise PartnerIntelligenceError("Choose a supported partner region.")
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
             if contact_key and conn.execute(
@@ -705,9 +829,9 @@ class PartnerIntelligence:
                 raise PartnerIntelligenceError("This contact is suppressed and cannot be added for outreach.")
             cursor = conn.execute(
                 """INSERT INTO partner_prospects
-                   (organisation_name, website, contact_name, contact_email, partner_type, research_summary)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (name, website, _text(payload.get("contact_name")), contact_email, partner_type, summary),
+                   (organisation_name, website, contact_name, contact_email, partner_type, research_summary, region)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (name, website, _text(payload.get("contact_name")), contact_email, partner_type, summary, region),
             )
             prospect_id = int(cursor.lastrowid)
             row = dict(conn.execute("SELECT * FROM partner_prospects WHERE id = ?", (prospect_id,)).fetchone())
@@ -3104,7 +3228,10 @@ class PartnerIntelligence:
                         "query_text": _text(query),
                         "partner_type": partner_type,
                         "source": "lookalike_query",
+                        "region": "global",
+                        "edition": "US:en",
                     })
+            candidates.extend(regional_lookalike_queries())
         except Exception:
             pass
         inserted = 0
@@ -3116,11 +3243,16 @@ class PartnerIntelligence:
                 if not query_text or key in seen:
                     continue
                 seen.add(key)
+                region = normalize_region(item.get("region")) or "global"
+                edition = _text(item.get("edition")) or "US:en"
                 cursor = conn.execute(
                     """INSERT OR IGNORE INTO partner_discovery_queries
-                       (query_text, partner_type, source, active)
-                       VALUES (?, ?, ?, 1)""",
-                    (query_text, item.get("partner_type") or "public_figure", item.get("source") or "news_rss"),
+                       (query_text, partner_type, source, region, edition, active)
+                       VALUES (?, ?, ?, ?, ?, 1)""",
+                    (
+                        query_text, item.get("partner_type") or "public_figure",
+                        item.get("source") or "news_rss", region, edition,
+                    ),
                 )
                 inserted += int(bool(cursor.rowcount))
             active = int(conn.execute(
@@ -3139,8 +3271,9 @@ class PartnerIntelligence:
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
             queries = [dict(row) for row in conn.execute(
-                """SELECT id, query_text, partner_type, source, active, last_run_at, last_result_count
-                   FROM partner_discovery_queries ORDER BY active DESC, COALESCE(last_run_at, '') ASC, id ASC LIMIT 50"""
+                """SELECT id, query_text, partner_type, source, region, edition, active, last_run_at,
+                          last_result_count
+                   FROM partner_discovery_queries ORDER BY active DESC, COALESCE(last_run_at, '') ASC, id ASC LIMIT 80"""
             ).fetchall()]
             runs = [dict(row) for row in conn.execute(
                 """SELECT id, provider, query_text, status, fetched_count, imported_count, skipped_count,
@@ -3154,6 +3287,36 @@ class PartnerIntelligence:
                 ).fetchall()
             }
         return {"queries": queries, "recent_runs": runs, "item_counts": item_counts}
+
+    @staticmethod
+    def _balanced_discovery_queries(
+        rows: List[Dict[str, Any]], max_queries: int
+    ) -> List[Dict[str, Any]]:
+        """Rotate regions fairly: least-recently-serviced regions first, then oldest query."""
+        region_rows: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            region = _text(row.get("region")) or "global"
+            region_rows.setdefault(region, []).append(row)
+
+        def query_key(row: Dict[str, Any]) -> tuple[str, int]:
+            return (str(row.get("last_run_at") or ""), int(row.get("id") or 0))
+
+        def region_last_run(region: str) -> str:
+            return max(str(row.get("last_run_at") or "") for row in region_rows[region])
+
+        ordered_regions = sorted(
+            region_rows,
+            key=lambda region: (
+                region_last_run(region),
+                min(int(row.get("id") or 0) for row in region_rows[region]),
+            ),
+        )
+        picked: List[Dict[str, Any]] = []
+        for region in ordered_regions:
+            if len(picked) >= max_queries:
+                break
+            picked.append(sorted(region_rows[region], key=query_key)[0])
+        return picked
 
     def run_discovery_cycle(
         self,
@@ -3178,7 +3341,7 @@ class PartnerIntelligence:
         }
         refresh = self.refresh_discovery_queries(actor=actor) if refresh_queries else {"inserted": 0, "active_queries": 0}
         summary["queries_added"] = int(refresh.get("inserted") or 0)
-        max_queries = max(1, min(10, int(max_queries or 2)))
+        max_queries = max(1, min(12, int(max_queries or 2)))
         max_imports = max(1, min(20, int(max_imports or 5)))
         max_age_days = max(7, min(365, int(max_age_days or 90)))
         with self.database._connect() as conn:
@@ -3188,13 +3351,16 @@ class PartnerIntelligence:
                     "SELECT * FROM partner_discovery_queries WHERE query_text = ? LIMIT 1", (_text(query_text),)
                 ).fetchall()]
                 if not rows:
-                    rows = [{"id": None, "query_text": _text(query_text), "partner_type": "public_figure"}]
+                    rows = [{
+                        "id": None, "query_text": _text(query_text), "partner_type": "public_figure",
+                        "region": "global", "edition": "US:en",
+                    }]
             else:
-                rows = [dict(row) for row in conn.execute(
+                all_rows = [dict(row) for row in conn.execute(
                     """SELECT * FROM partner_discovery_queries
-                       WHERE active = 1 ORDER BY COALESCE(last_run_at, '') ASC, id ASC LIMIT ?""",
-                    (max_queries,),
+                       WHERE active = 1 ORDER BY COALESCE(last_run_at, '') ASC, id ASC"""
                 ).fetchall()]
+                rows = self._balanced_discovery_queries(all_rows, max_queries)
         fetch = fetcher or fetch_discovery_feed
         existing_prospects = self.list_prospects()
         existing_token_sets = [
@@ -3218,7 +3384,11 @@ class PartnerIntelligence:
             fetched_items: List[Dict[str, Any]] = []
             error_code = ""
             try:
-                fetched_items = fetch(discovery_feed_url(query_value))
+                query_region = _text(query_row.get("region")) or "global"
+                query_edition = _text(query_row.get("edition"))
+                fetched_items = fetch(discovery_feed_url(
+                    query_value, region=query_region, edition=query_edition
+                ))
                 if not isinstance(fetched_items, list):
                     raise PartnerDiscoveryError("Feed fetch returned an invalid payload.")
             except Exception:
@@ -3288,13 +3458,17 @@ class PartnerIntelligence:
                     continue
                 prospect_id = None
                 try:
+                    import_region = normalize_region(query_row.get("region"))
+                    region_label = REGION_LABELS.get(import_region, "")
+                    region_note = f" Region: {region_label}." if import_region and import_region != "global" else ""
                     prospect = self.create_prospect(
                         {
                             "organisation_name": candidate["candidate_name"],
                             "partner_type": candidate["partner_type"],
+                            "region": import_region,
                             "research_summary": (
                                 f"Auto-discovered public signal from {candidate['publisher'] or 'an approved public feed'}: "
-                                f"{candidate['source_title']}. A second independent source, source verification, and "
+                                f"{candidate['source_title']}.{region_note} A second independent source, source verification, and "
                                 "named-recipient research are required before recommendation."
                             ),
                         },
@@ -3338,6 +3512,7 @@ class PartnerIntelligence:
                         "partner_type": candidate["partner_type"],
                         "publisher": candidate["publisher"],
                         "query": query_value,
+                        "region": import_region,
                     })
                 except Exception:
                     skipped_here += 1

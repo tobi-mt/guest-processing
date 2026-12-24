@@ -1,0 +1,167 @@
+"""English-first global partner discovery: regions, editions, scoring, and coverage."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from guest_database_manager.partner_discovery import (
+    DISCOVERY_REGION_EDITIONS,
+    classify_discovery_item,
+    default_discovery_queries,
+    discovery_feed_url,
+    extract_candidate_name,
+    regional_lookalike_queries,
+)
+from guest_database_manager.partner_intelligence import (
+    PartnerIntelligence,
+    PartnerIntelligenceError,
+    normalize_region,
+)
+from guest_database_manager.database import GuestDatabase
+from guest_database_manager.web_interface import GuestWebService
+
+REGIONS = ("africa", "asia", "europe", "latin_america", "middle_east", "north_america", "oceania")
+
+
+def _recent_pubdate(days_ago: int = 1) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+
+
+def test_default_discovery_queries_cover_all_regions_with_english_editions():
+    queries = default_discovery_queries()
+    by_region: dict[str, list[dict]] = {}
+    for query in queries:
+        by_region.setdefault(query["region"], []).append(query)
+        assert query["query_text"].isascii(), "English-first discovery queries should stay ASCII English"
+    assert set(REGIONS) <= set(by_region)
+    for region in REGIONS:
+        assert len(by_region[region]) >= 3
+        config = DISCOVERY_REGION_EDITIONS[region]
+        assert config["editions"]
+        assert all(query["edition"] in {edition[0] for edition in config["editions"]} for query in by_region[region])
+    # Global default keeps the established US English edition.
+    assert discovery_feed_url("mental health author") == (
+        "https://news.google.com/rss/search?q=mental+health+author+when%3A90d"
+        "&hl=en-US&gl=US&ceid=US:en"
+    )
+    africa = next(query for query in by_region["africa"] if query["edition"] == "ZA:en")
+    assert "&hl=en-ZA&gl=ZA&ceid=ZA:en" in discovery_feed_url(
+        africa["query_text"], region="africa", edition=africa["edition"]
+    )
+    lookalikes = regional_lookalike_queries()
+    assert {item["region"] for item in lookalikes} == set(REGIONS)
+    assert all(item["query_text"].isascii() for item in lookalikes)
+
+
+def test_discovery_rotates_across_regions_and_tags_imported_prospects(tmp_path: Path):
+    intelligence = PartnerIntelligence(GuestDatabase(tmp_path / "regions.db"))
+    seen_urls: list[str] = []
+    counter = {"n": 0}
+
+    def fake_fetch(url: str):
+        seen_urls.append(url)
+        counter["n"] += 1
+        n = counter["n"]
+        return [{
+            "title": f"Bestselling author Jane Hope Z{n} announces new memoir on resilience and faith",
+            "link": f"https://news.example/jane-hope-{n}",
+            "published_at": _recent_pubdate(1),
+            "summary": "The memoir explores faith, family, resilience, and hope.",
+            "publisher": "Premium Times",
+        }]
+
+    imported_regions: set[str] = set()
+    for max_queries in (3, 4, 4):
+        summary = intelligence.run_discovery_cycle(
+            actor="tester", max_queries=max_queries, max_imports=5, max_age_days=90, fetcher=fake_fetch,
+        )
+        assert summary["queries_run"] == max_queries
+        assert summary["imported"] == max_queries
+        imported_regions.update(item["region"] for item in summary["imports"])
+
+    # By the third cycle every non-global region has been selected at least once.
+    assert set(REGIONS) <= imported_regions
+    assert "global" in imported_regions
+    # Regional editions were actually requested from Google News.
+    for ceid in ("US:en", "ZA:en", "IN:en", "GB:en", "AE:en", "CA:en", "AU:en"):
+        assert any(f"ceid={ceid}" in url for url in seen_urls), ceid
+    prospects = intelligence.list_prospects()
+    tagged = {normalize_region(item.get("region")) for item in prospects}
+    assert set(REGIONS) <= tagged
+    assert all(item.get("region") for item in prospects)
+    status = intelligence.discovery_status()
+    assert any(query.get("region") == "africa" and query.get("edition") for query in status["queries"])
+
+
+def test_region_field_validation_filtering_and_lookalike_regions(tmp_path: Path):
+    service = GuestWebService(tmp_path / "region-filter.db")
+    with pytest.raises(PartnerIntelligenceError, match="supported partner region"):
+        service.create_partner_prospect({
+            "organisation_name": "Mars Press", "partner_type": "author_publisher", "region": "mars",
+        }, actor="tester")
+    africa = service.create_partner_prospect({
+        "organisation_name": "Nairobi Hope Press", "partner_type": "author_publisher", "region": "Africa",
+    }, actor="tester")
+    latam = service.create_partner_prospect({
+        "organisation_name": "Editorial Esperanza", "partner_type": "author_publisher", "region": "latin america",
+    }, actor="tester")
+    service.create_partner_prospect({
+        "organisation_name": "Unassigned Press", "partner_type": "author_publisher",
+    }, actor="tester")
+    assert africa["region"] == "africa" and latam["region"] == "latin_america"
+
+    filtered = service.list_partner_prospects(region="africa")
+    assert [item["organisation_name"] for item in filtered["prospects"]] == ["Nairobi Hope Press"]
+    assert filtered["available_regions"] == [
+        {"value": "africa", "label": "Africa", "count": 1},
+        {"value": "latin_america", "label": "Latin America", "count": 1},
+    ]
+    assert filtered["filters"]["region"] == "africa"
+    everyone = service.list_partner_prospects()
+    assert everyone["total_prospects"] == 3
+    assert service.list_partner_prospects(region="mars")["total_prospects"] == 3
+
+    brief = service.partner_intelligence.lookalike_brief()
+    regional = brief["regional_segments"]
+    assert {item["region"] for item in regional} == set(REGIONS)
+    assert all(item["search_queries"] for item in regional)
+    assert next(item for item in regional if item["region"] == "africa")["label"] == "Africa"
+
+
+def test_english_first_scoring_accepts_multilingual_evidence_and_regional_sources():
+    evidence = [{
+        "provider": "manual",
+        "source_url": "https://esperanza.example/programa",
+        "source_title": "Programa comunitario",
+        "fact_text": (
+            "Programa de salud mental comunitaria que promueve resiliencia, esperanza y propósito "
+            "para familias y comunidades."
+        ),
+    }]
+    score = PartnerIntelligence._score(
+        evidence,
+        "charity",
+        "https://esperanza.example",
+        "ana@esperanza.example",
+        contact_name="Ana Ruiz",
+        contact_research=[{"fact_text": "Ana Ruiz lidera el programa de salud mental."}],
+        research_summary="Organización de bienestar y salud mental para familias.",
+    )
+    assert score["mission_alignment"] >= 20
+    assert score["editorial_connection"] >= 12
+    assert score["total"] >= 70
+
+    item = {
+        "title": "Leading mental health advocate Ada Okafor announces new book on resilience and faith",
+        "link": "https://punchng.com/ada-okafor-book",
+        "published_at": _recent_pubdate(2),
+        "publisher": "Premium Times",
+        "summary": "The book focuses on family, hope, and community healing.",
+    }
+    candidate, reason = classify_discovery_item(item, partner_type_hint="public_figure", max_age_days=90)
+    assert reason == ""
+    assert candidate["candidate_name"] == "Ada Okafor"
+    assert extract_candidate_name("अमरा ओकाफोर") == "अमरा ओकाफोर"

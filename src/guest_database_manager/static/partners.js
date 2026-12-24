@@ -13,6 +13,8 @@
     outreach:'Track delivery and record the outreach outcome here — no pitch editing needed.',
   };
   const FOLLOW_UP_PREVIEW_NOTE = 'The preview matches the outgoing layout exactly, without a tracking pixel or active links.';
+  const REGION_LABELS = {africa:'Africa', asia:'Asia', europe:'Europe', latin_america:'Latin America', middle_east:'Middle East', north_america:'North America', oceania:'Oceania', global:'Global'};
+  const regionText = (item) => REGION_LABELS[String(item?.region || '').toLowerCase()] || '';
   let activeStage = 'all';
   let latestProspects = [];
   let latestTemplates = [];
@@ -195,6 +197,7 @@
       stage: activeStage,
       partner_type: $('#partner-type-filter')?.value || '',
       recipient: $('#partner-recipient-filter')?.value || '',
+      region: $('#partner-region-filter')?.value || '',
       sort: $('#partner-sort')?.value || 'fit',
     };
   }
@@ -212,6 +215,15 @@
     const values = (options && options.length ? options : [])
       .map((item) => ({value: item.value, label: `${item.label || item.value} (${item.count ?? 0})`}));
     select.innerHTML = '<option value="">All partner types</option>' + values.map((item) => `<option value="${escape(item.value)}">${escape(item.label)}</option>`).join('');
+    select.value = values.some((item) => item.value === current) ? current : '';
+  }
+  function populatePartnerRegionFilter(options) {
+    const select = $('#partner-region-filter');
+    if (!select) return;
+    const current = select.value;
+    const values = (options && options.length ? options : [])
+      .map((item) => ({value: item.value, label: `${item.label || REGION_LABELS[item.value] || item.value} (${item.count ?? 0})`}));
+    select.innerHTML = '<option value="">All regions</option>' + values.map((item) => `<option value="${escape(item.value)}">${escape(item.label)}</option>`).join('');
     select.value = values.some((item) => item.value === current) ? current : '';
   }
   function filterActiveProspects({revealStage = false} = {}) {
@@ -243,6 +255,7 @@
     if (filters.stage !== 'all') activeLabels.push(stageLabel[filters.stage]);
     if (filters.partner_type) activeLabels.push(filters.partner_type.replaceAll('_', ' '));
     if (filters.recipient) activeLabels.push(filters.recipient.replaceAll('_', ' '));
+    if (filters.region) activeLabels.push(REGION_LABELS[filters.region] || filters.region.replaceAll('_', ' '));
     const sortLabel = $('#partner-sort')?.selectedOptions?.[0]?.textContent || '';
     const countTarget = $('#prospect-count');
     if (countTarget) countTarget.textContent = `${visible} of ${activeItems.length} active prospect${activeItems.length === 1 ? '' : 's'} shown${activeLabels.length ? ` · ${activeLabels.join(' · ')}` : ''}${sortLabel ? ` · sorted by ${sortLabel.toLowerCase()}` : ''}`;
@@ -253,6 +266,7 @@
       || filters.stage !== 'all'
       || filters.partner_type
       || filters.recipient
+      || filters.region
       || filters.sort !== 'fit'
     );
     const clearButton = $('#clear-partner-filters');
@@ -262,7 +276,7 @@
     const subjects = (item.drafts || []).map((draft) => draft.subject || '');
     return [
       item.organisation_name, item.partner_type, item.contact_name, item.contact_email,
-      item.outreach?.subject, ...subjects,
+      item.outreach?.subject, REGION_LABELS[String(item.region || '').toLowerCase()] || '', ...subjects,
     ].join(' ').toLowerCase();
   }
   function filterOutreachProspects() {
@@ -318,6 +332,7 @@
     if ($('#partner-search')) $('#partner-search').value = '';
     if ($('#partner-type-filter')) $('#partner-type-filter').value = '';
     if ($('#partner-recipient-filter')) $('#partner-recipient-filter').value = '';
+    if ($('#partner-region-filter')) $('#partner-region-filter').value = '';
     if ($('#partner-sort')) $('#partner-sort').value = 'fit';
     if ($('#outreach-search')) $('#outreach-search').value = '';
     if ($('#outreach-sort')) $('#outreach-sort').value = 'follow_up';
@@ -374,6 +389,7 @@
       } else {
         setActiveStage('all');
         if ($('#partner-recipient-filter')) $('#partner-recipient-filter').value = '';
+        if ($('#partner-region-filter')) $('#partner-region-filter').value = '';
       }
       filterProspects();
       card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
@@ -611,6 +627,19 @@
         ${events}
       </details>`;
   }
+  function renderRegionCoverage(data) {
+    const target = $('#partner-region-coverage');
+    if (!target) return;
+    const regions = data.available_regions || [];
+    const total = (data.prospects || []).length;
+    const tagged = regions.reduce((sum, item) => sum + Number(item.count || 0), 0);
+    const untagged = Math.max(0, total - tagged);
+    if (!regions.length) {
+      target.innerHTML = '<p class="field-hint">No partner regions tagged yet. Region-aware discovery will add prospects from Africa, Asia, Europe, Latin America, the Middle East, North America, and Oceania.</p>';
+      return;
+    }
+    target.innerHTML = `<p class="eyebrow">Regional coverage</p><p class="field-hint">${regions.length} region${regions.length === 1 ? '' : 's'} represented across ${total} partner record${total === 1 ? '' : 's'}${untagged ? ` · ${untagged} untagged` : ''}. Select a region to review it in the active pipeline.</p><div class="partner-region-chips">${regions.map((item) => `<button class="partner-region-chip" type="button" data-jump-region="${escape(item.value)}"><span>${escape(item.label)}</span><strong>${escape(item.count)}</strong></button>`).join('')}</div>`;
+  }
   function renderOverviewStats(data) {
     const target = $('#partner-overview-stats');
     if (!target) return;
@@ -650,6 +679,8 @@
         return counts;
       }, {})).map(([value, count]) => ({value, label: value.replaceAll('_', ' '), count}))
     );
+    populatePartnerRegionFilter(data.available_regions || []);
+    renderRegionCoverage(data);
     renderEngineStatus(engine);
     renderRecommended(data);
     renderOutreachOverview(data);
@@ -672,7 +703,9 @@
     const stretch = lookalikes.stretch_segments || [];
     const stretchGoal = lookalikes.stretch_goal || {};
     const stretchHtml = stretch.length ? `<section class="partner-lookalike-stretch"><p class="eyebrow">Stretch goal</p><h3>${escape(stretchGoal.label || 'Breakthrough reach')}</h3><p>${escape(stretchGoal.why || '')}</p>${stretchGoal.quality_gate ? `<p class="field-hint">${escape(stretchGoal.quality_gate)}</p>` : ''}<div class="lookalike-grid">${stretch.map(segmentCard).join('')}</div>${(stretchGoal.principles || []).length ? `<ul>${stretchGoal.principles.map((item) => `<li>${escape(item)}</li>`).join('')}</ul>` : ''}</section>` : '';
-    $('#partner-lookalikes').innerHTML = (segments.length ? `<div class="lookalike-grid">${segments.map(segmentCard).join('')}</div><p class="field-hint">${escape(lookalikes.source_note || 'Verify every source before adding a prospect.')}</p>` : '<p>No lookalike segments yet. Add or enrich a few prospects first.</p>') + stretchHtml;
+    const regionalSegments = lookalikes.regional_segments || [];
+    const regionalHtml = regionalSegments.length ? `<section class="partner-lookalike-regions"><h3>Regional discovery prompts</h3><p class="field-hint">English-first research prompts for each region's news edition. These are prompts, not verified organisations.</p><div class="lookalike-grid">${regionalSegments.map((segment) => `<article class="lookalike-card"><p class="eyebrow">${escape(segment.label)}</p>${(segment.example_partners || []).length ? `<p><strong>Based on:</strong> ${segment.example_partners.map(escape).join(', ')}</p>` : ''}<div class="lookalike-queries">${(segment.search_queries || []).map((query) => `<a class="preset-chip" target="_blank" rel="noopener" href="https://www.google.com/search?q=${encodeURIComponent(query)}">${escape(query)}</a>`).join('')}</div></article>`).join('')}</div></section>` : '';
+    $('#partner-lookalikes').innerHTML = (segments.length ? `<div class="lookalike-grid">${segments.map(segmentCard).join('')}</div><p class="field-hint">${escape(lookalikes.source_note || 'Verify every source before adding a prospect.')}</p>` : '<p>No lookalike segments yet. Add or enrich a few prospects first.</p>') + stretchHtml + regionalHtml;
     $('#suggestions').innerHTML = suggestionData.suggestions.map((item, index) => `<article class="card"><h3>${escape(item.organisation_name)}</h3><p>${escape(item.research_summary)}</p><p>${item.evidence.length} public sources retained on import.</p><button class="secondary-button" type="button" data-import="${index}">Import for review</button></article>`).join('') || '<p>No current suggestions.</p>';
     const activePipelineItems = latestProspects.filter((item) => !isOutreachStage(stageFor(item)));
     const outreachItems = latestProspects.filter((item) => isOutreachStage(stageFor(item)));
@@ -809,7 +842,7 @@
               <p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')} · ${escape(item.tier_label || 'Outreach')}</p>
               <h3>${escape(item.organisation_name)}</h3>
               <p class="partner-card-meta">${view.recipientMeta || ''}${view.outSubject ? ` · ${escape(view.outSubject)}` : ''}</p>
-              <div class="partner-card-badges"><span class="partner-badge ${outreach?.outbox?.status === 'sent' ? 'is-named' : 'is-role'}">${escape(view.stateText || '')}</span><span class="partner-badge">${escape(view.openCount ?? 0)} open${Number(view.openCount) === 1 ? '' : 's'}</span><span class="partner-badge">${escape(view.clickCount ?? 0)} click${Number(view.clickCount) === 1 ? '' : 's'}</span><span class="partner-badge${outcomeTone}">Outcome: ${escape(String(view.latestOutcome?.outcome || 'not recorded').replaceAll('_', ' '))}</span></div>
+              <div class="partner-card-badges"><span class="partner-badge ${outreach?.outbox?.status === 'sent' ? 'is-named' : 'is-role'}">${escape(view.stateText || '')}</span><span class="partner-badge">${escape(view.openCount ?? 0)} open${Number(view.openCount) === 1 ? '' : 's'}</span><span class="partner-badge">${escape(view.clickCount ?? 0)} click${Number(view.clickCount) === 1 ? '' : 's'}</span><span class="partner-badge${outcomeTone}">Outcome: ${escape(String(view.latestOutcome?.outcome || 'not recorded').replaceAll('_', ' '))}</span>${regionText(item) ? `<span class="partner-badge is-region">${escape(regionText(item))}</span>` : ''}</div>
             </div>
             <div class="partner-card-aside"><span class="partner-stage">${stageLabel[stage]}</span>${view.whenSent ? `<small class="partner-stage-date">Sent ${escape(view.whenSent)}</small>` : ''}</div>
           </div>
@@ -833,7 +866,7 @@
             <p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')} · ${escape(item.tier_label || 'Emerging')}</p>
             <h3>${escape(item.organisation_name)}</h3>
             <p class="partner-card-meta">${recipientSummary} · ${score} · ${escape(item.confidence)} confidence</p>
-            <div class="partner-card-badges">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">${escape(stageLabel[stage])}</span></div>
+            <div class="partner-card-badges">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">${escape(stageLabel[stage])}</span>${regionText(item) ? `<span class="partner-badge is-region">${escape(regionText(item))}</span>` : ''}</div>
           </div>
           <div class="partner-card-aside"><button class="primary-button" type="button" data-next-step="${id}" data-next-action="${escape(step.action)}">${escape(step.label)}</button></div>
         </div>
@@ -970,6 +1003,17 @@
   $('#partner-sort')?.addEventListener('change', () => filterProspects());
   $('#partner-type-filter')?.addEventListener('change', () => filterProspects());
   $('#partner-recipient-filter')?.addEventListener('change', () => filterProspects());
+  $('#partner-region-filter')?.addEventListener('change', () => filterProspects());
+  $('#partner-region-coverage')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-jump-region]');
+    if (!button) return;
+    activateTab('pipeline', {scroll: false});
+    setActiveStage('all');
+    if ($('#partner-region-filter')) $('#partner-region-filter').value = button.dataset.jumpRegion;
+    filterProspects();
+    document.querySelector('#partner-review-queue')?.scrollIntoView({block: 'start'});
+    setWorkflowStatus(`Showing ${button.querySelector('span')?.textContent || 'region'} partners.`, 'success');
+  });
   $('#outreach-search')?.addEventListener('input', () => filterOutreachProspects());
   $('#outreach-sort')?.addEventListener('change', () => filterOutreachProspects());
   $('#clear-outreach-filters')?.addEventListener('click', () => {

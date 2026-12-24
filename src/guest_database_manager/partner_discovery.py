@@ -12,6 +12,7 @@ from typing import Any
 CURATED_SIGNALS: tuple[dict[str, Any], ...] = (
     {
         "organisation_name": "Institute for Spirituality and Health",
+        "region": "north_america",
         "website": "https://www.spiritualityandhealth.org",
         "partner_type": "faith_community",
         "research_summary": "Current faith-community leadership cohort connects spirituality, health, prevention, and whole-person well-being.",
@@ -22,6 +23,7 @@ CURATED_SIGNALS: tuple[dict[str, Any], ...] = (
     },
     {
         "organisation_name": "Church World Service — Restore & Renew",
+        "region": "north_america",
         "website": "https://cwsglobal.org/restore-and-renew/",
         "partner_type": "faith_community",
         "research_summary": "A timely leadership and renewal programme for refugee, immigrant, and denominational faith leaders.",
@@ -32,6 +34,7 @@ CURATED_SIGNALS: tuple[dict[str, Any], ...] = (
     },
     {
         "organisation_name": "Baker Publishing Group — Capable",
+        "region": "north_america",
         "website": "https://bakerpublishinggroup.com",
         "partner_type": "author_publisher",
         "research_summary": "A current Christian parenting and resilience book launch with a clear Mirror Talk alignment.",
@@ -52,6 +55,52 @@ class PartnerDiscoveryError(RuntimeError):
     """A discovery feed violated safety, validation, or freshness policy."""
 
 
+DISCOVERY_REGION_EDITIONS: dict[str, dict[str, object]] = {
+    "global": {
+        "label": "Global", "search_terms": "global",
+        "editions": (("US:en", "US", "en-US"),),
+    },
+    "africa": {
+        "label": "Africa", "search_terms": "Africa",
+        "editions": (("ZA:en", "ZA", "en-ZA"), ("NG:en", "NG", "en-NG"), ("KE:en", "KE", "en-KE")),
+    },
+    "asia": {
+        "label": "Asia", "search_terms": "Asia",
+        "editions": (("IN:en", "IN", "en-IN"), ("SG:en", "SG", "en-SG"), ("PH:en", "PH", "en-PH")),
+    },
+    "europe": {
+        "label": "Europe", "search_terms": "Europe",
+        "editions": (("GB:en", "GB", "en-GB"), ("IE:en", "IE", "en-IE")),
+    },
+    "latin_america": {
+        "label": "Latin America", "search_terms": "Latin America",
+        "editions": (("US:en", "US", "en-US"),),
+    },
+    "middle_east": {
+        "label": "Middle East", "search_terms": "Middle East",
+        "editions": (("AE:en", "AE", "en-AE"),),
+    },
+    "north_america": {
+        "label": "North America", "search_terms": "Canada",
+        "editions": (("CA:en", "CA", "en-CA"), ("US:en", "US", "en-US")),
+    },
+    "oceania": {
+        "label": "Oceania", "search_terms": "Australia New Zealand",
+        "editions": (("AU:en", "AU", "en-AU"), ("NZ:en", "NZ", "en-NZ")),
+    },
+}
+
+REGIONAL_QUERY_SPECS: tuple[tuple[str, str], ...] = (
+    ("leading mental health advocate {terms} new book {year}", "public_figure"),
+    ("award-winning author resilience faith memoir {terms} {year}", "public_figure"),
+    ("wellbeing brand mental health campaign partnership {terms} {year}", "brand"),
+)
+
+REGIONAL_LOOKALIKE_SPECS: tuple[tuple[str, str], ...] = (
+    ("{terms} mental health advocate podcast interview {year}", "public_figure"),
+    ("{terms} wellness brand social impact partnership {year}", "brand"),
+)
+
 DISCOVERY_THEME_TERMS = (
     "mental health", "resilience", "faith", "purpose", "healing", "grief", "wellbeing",
     "well-being", "wellness", "relationship", "family", "parenting", "leadership",
@@ -63,14 +112,59 @@ DISCOVERY_HIGH_PROFILE_TERMS = (
     "award winning", "actor", "actress", "musician", "singer", "songwriter", "athlete",
     "olympian", "public figure", "global brand", "major brand", "leading brand", "grammy",
     "emmy", "oscar", "hall of famer", "nfl", "super bowl", "broadcaster", "anchor", "author",
-    "speaker", "creator", "purpose-led",
+    "speaker", "creator", "purpose-led", "laureate", "mbe", "obe", "cbe", "order of",
+    "commonwealth", "pan african", "pan-african", "african union", "asean",
+    "european parliament", "unicef", "tedx", "forbes 30", "30 under 30",
+    "100 most influential", "bbc 100 women", "paralympian", "world champion",
+    "national bestseller", "celebrated", "acclaimed", "renowned", "pioneering",
+    "trailblazing", "honorary doctorate", "knighted", "leading expert", "leading voice",
+    "leading advocate", "industry leader", "thought leader",
 )
 DISCOVERY_TRUSTED_PUBLISHERS = (
-    "business wire", "pr newswire", "prnewswire", "people", "forbes", "usa today",
-    "the new york times", "new york times", "los angeles times", "rolling stone",
+    # Global wires and established international outlets
+    "business wire", "pr newswire", "prnewswire", "reuters", "associated press", "ap news", "afp",
+    "people", "forbes", "usa today", "time", "newsweek", "the new york times", "new york times",
+    "los angeles times", "washington post", "the wall street journal", "rolling stone",
     "pitchfork", "variety", "hollywood reporter", "publishers weekly", "shelf awareness",
-    "billboard", "spin", "abc news", "today", "npr", "bbc", "cnn", "the guardian",
-    "harpercollins", "penguin random house", "baker publishing group",
+    "billboard", "spin", "abc news", "today", "npr", "bbc", "cnn", "the guardian", "harpercollins",
+    "penguin random house", "baker publishing group", "euronews",
+    # Africa (English-language)
+    "premium times", "the punch", "punch", "vanguard", "thisday", "the guardian nigeria",
+    "daily trust", "businessday", "the east african", "the citizen", "daily nation",
+    "nation africa", "news24", "timeslive", "sowetan live", "iol", "the south african",
+    "mail & guardian", "groundup", "allafrica", "ghanaweb", "myjoyonline", "citinewsroom",
+    "the new times", "the monitor", "africanews", "bbc africa", "cnn africa", "the namibian",
+    # Asia (English-language)
+    "the hindu", "times of india", "the indian express", "hindustan times", "the economic times",
+    "mint", "ndtv", "scroll.in", "the wire", "the print", "the strait times", "straitstimes",
+    "channel news asia", "cna", "the business times", "scmp", "south china morning post",
+    "nikkei asia", "the japan times", "korea herald", "the korea times", "the philippine star",
+    "rappler", "the jakarta post", "the jakarta globe", "bangkok post", "the nation thailand",
+    "the star", "malay mail", "the edge malaysia", "dawn", "the express tribune", "geo news",
+    "the daily star", "the kathmandu post", "the diplomat", "asia times", "asiaone",
+    # Europe
+    "the times", "the telegraph", "the independent", "financial times", "sky news",
+    "deutsche welle", "dw.com", "der spiegel", "die zeit", "frankfurter allgemeine",
+    "süddeutsche", "le monde", "france 24", "rfi", "le figaro", "rte", "irish times",
+    "the irish independent", "politico europe", "politico.eu", "the local", "dutchnews",
+    "nltimes", "sifted", "tech.eu", "el país", "elpais", "la vanguardia", "corriere della sera",
+    "la repubblica", "ansa", "publico", "expresso", "observador", "swissinfo", "the nordic",
+    "sveriges radio",
+    # Oceania
+    "abc.net.au", "the sydney morning herald", "sydney morning herald", "the age",
+    "the australian", "news.com.au", "the west australian", "sbs news", "rnz",
+    "the new zealand herald", "nz herald", "stuff",
+    # Latin America (English-language)
+    "buenos aires herald", "the rio times", "rio times", "brazil report", "the brazilian report",
+    "mexico news daily", "the tico times", "santiago times", "latinvex",
+    # North America (Canada)
+    "the globe and mail", "globe and mail", "national post", "the toronto star", "toronto star",
+    "cbc", "ctv news", "global news",
+    # Middle East (English-language)
+    "arab news", "gulf news", "khaleej times", "the national", "the national news",
+    "jordan times", "the jordan times", "egypt independent", "ahram online", "daily sabah",
+    "hurriyet daily news", "the new arab", "middle east eye", "al arabiya english",
+    "gulf times", "oman daily observer", "saudi gazette", "the peninsula", "kuwait times",
 )
 DISCOVERY_BLOCKED_TERMS = ("casino", "gambling", "betting", "payday loan", "adult", "crypto")
 
@@ -81,7 +175,7 @@ def _discovery_year() -> int:
 
 
 def default_discovery_queries() -> list[dict[str, Any]]:
-    """Evergreen high-profile discovery prompts refreshed for the current year."""
+    """Evergreen English-first discovery prompts across global and regional editions."""
     year = _discovery_year()
     specs = (
         ("bestselling author new memoir resilience faith {year}", "public_figure"),
@@ -93,25 +187,66 @@ def default_discovery_queries() -> list[dict[str, Any]]:
         ("purpose-led brand wellbeing podcast campaign {year}", "brand"),
         ("bestselling author healing grief memoir book tour {next_year}", "public_figure"),
     )
-    return [
+    queries: list[dict[str, Any]] = [
         {
             "query_text": template.format(year=year, next_year=year + 1),
             "partner_type": partner_type,
             "source": "news_rss",
+            "region": "global",
+            "edition": "US:en",
         }
         for template, partner_type in specs
     ]
+    for region, config in DISCOVERY_REGION_EDITIONS.items():
+        if region == "global":
+            continue
+        editions = config["editions"]
+        terms = str(config["search_terms"])
+        for index, (template, partner_type) in enumerate(REGIONAL_QUERY_SPECS):
+            edition = editions[index % len(editions)][0]
+            queries.append({
+                "query_text": template.format(terms=terms, year=year),
+                "partner_type": partner_type,
+                "source": "regional_news_rss",
+                "region": region,
+                "edition": edition,
+            })
+    return queries
 
 
-def discovery_feed_url(query_text: str) -> str:
+def regional_lookalike_queries(*, year: int | None = None) -> list[dict[str, str]]:
+    """English-first regional lookalike research prompts for approved public feeds."""
+    target_year = year or _discovery_year()
+    queries: list[dict[str, str]] = []
+    for region, config in DISCOVERY_REGION_EDITIONS.items():
+        if region == "global":
+            continue
+        editions = config["editions"]
+        terms = str(config["search_terms"])
+        for index, (template, partner_type) in enumerate(REGIONAL_LOOKALIKE_SPECS):
+            queries.append({
+                "query_text": template.format(terms=terms, year=target_year),
+                "partner_type": partner_type,
+                "source": "regional_lookalike_query",
+                "region": region,
+                "edition": editions[index % len(editions)][0],
+            })
+    return queries
+
+
+def discovery_feed_url(query_text: str, *, region: str = "global", edition: str = "") -> str:
     from urllib.parse import quote_plus
     query = _clean_text(query_text)
     if "when:" not in query.casefold():
         query = f"{query} when:90d"
+    config = DISCOVERY_REGION_EDITIONS.get(str(region or "").strip().casefold()) or DISCOVERY_REGION_EDITIONS["global"]
+    editions = config["editions"]
+    chosen = next((item for item in editions if item[0] == str(edition or "").strip()), editions[0])
+    ceid, gl, hl = chosen
     return (
         "https://news.google.com/rss/search?q="
         + quote_plus(query)
-        + "&hl=en-US&gl=US&ceid=US:en"
+        + f"&hl={hl}&gl={gl}&ceid={ceid}"
     )
 
 
@@ -263,6 +398,17 @@ def extract_candidate_name(title: str) -> str:
         if updated == text:
             break
         text = updated
+    role_prefix = (
+        r"^(?:(?:mental|health|wellbeing|well-being|faith|leadership|business|brand|global|"
+        r"international|community|social|media|television|tv|radio|senior|former|leading)\s+){0,4}"
+        r"(?:advocate|activist|author|speaker|psychologist|therapist|coach|founder|leader|expert|"
+        r"commentator|journalist|broadcaster|presenter|host)\s+"
+    )
+    for _ in range(2):
+        updated = re.sub(role_prefix, "", text, flags=re.I).strip()
+        if updated == text:
+            break
+        text = updated
     action_patterns = (
         r"\s*[’']s\s+",
         r"\s+to\s+",
@@ -287,7 +433,7 @@ def extract_candidate_name(title: str) -> str:
         return ""
     if any(term in text.casefold() for term in DISCOVERY_BLOCKED_TERMS):
         return ""
-    if not re.search(r"[A-Za-z]", text):
+    if not re.search(r"[^\W\d_]", text):
         return ""
     return text
 

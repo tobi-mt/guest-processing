@@ -17,6 +17,7 @@
     const normalizedQuery = String(query).trim().toLowerCase();
     const partnerType = String(filters.partner_type || '').trim().toLowerCase();
     const recipient = String(filters.recipient || '').trim().toLowerCase();
+    const region = String(filters.region || '').trim().toLowerCase();
     const recommendation = item.recommendation || {};
     const candidates = (item.contact_candidates || []).filter((candidate) => candidate && candidate.contact_email);
     const hasRecipient = Boolean(String(item.contact_name || '').trim());
@@ -27,9 +28,11 @@
       item.contact_email,
       item.research_summary,
       item.website,
+      item.region,
       ...candidates.flatMap((candidate) => [candidate.contact_name, candidate.contact_email, candidate.role_title]),
     ].map((value) => String(value || '').toLowerCase()).join(' ');
     if (partnerType && String(item.partner_type || '').toLowerCase() !== partnerType) return false;
+    if (region && String(item.region || '').toLowerCase() !== region) return false;
     if (recipient === 'has_recipient' && !hasRecipient) return false;
     if (recipient === 'needs_recipient' && hasRecipient) return false;
     if (recipient === 'has_candidates' && !candidates.length) return false;

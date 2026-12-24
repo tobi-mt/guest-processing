@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261221.2">
   <link rel="stylesheet" href="/static/workspace-modern.css?v=20261222.1">
-  <link rel="stylesheet" href="/static/partners.css?v=20261224.3">
+  <link rel="stylesheet" href="/static/partners.css?v=20261224.4">
 </head>
 <body>
 <main class="page-shell partner-page">
@@ -86,6 +86,7 @@
           <label>Sort by<select id="partner-sort"><option value="fit">Best fit first</option><option value="priority">Recommended priority first</option><option value="recent">Recently updated</option><option value="name">Name A–Z</option><option value="confidence">Highest confidence</option><option value="stage">Next step</option><option value="fit_asc">Lowest fit first</option></select></label>
           <label>Partner type<select id="partner-type-filter"><option value="">All partner types</option></select></label>
           <label>Recipient<select id="partner-recipient-filter"><option value="">All recipients</option><option value="recommended">Recommended (verified recipient)</option><option value="named_recipient">Named recipient</option><option value="role_inbox_fallback">Team inbox fallback</option><option value="has_recipient">Recipient chosen</option><option value="needs_recipient">Needs recipient</option><option value="has_candidates">Candidates found</option><option value="needs_candidates">Needs candidates</option></select></label>
+          <label>Region<select id="partner-region-filter"><option value="">All regions</option></select></label>
           <button id="clear-partner-filters" class="secondary-button" type="button" hidden>Clear filters</button>
         </div>
       </div>
@@ -195,6 +196,7 @@
           <p class="tool-copy">Grounded in your strongest prospects and Mirror Talk’s verified reach. Queries are research prompts, not verified organisations — verify every source before adding a prospect.</p>
         </div>
       </div>
+      <div id="partner-region-coverage" class="partner-region-coverage" aria-live="polite"></div>
       <div id="partner-lookalikes" aria-live="polite">Loading lookalike segments…</div>
     </section>
   </div>
@@ -209,6 +211,6 @@
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
 <script src="/static/partners-workflow.js?v=20261224.1"></script>
-<script src="/static/partners.js?v=20261224.4"></script>
+<script src="/static/partners.js?v=20261224.5"></script>
 </body>
 </html>

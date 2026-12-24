@@ -80,9 +80,12 @@ from guest_database_manager.security import LoginRateLimiter, SessionError, Sess
 from guest_database_manager.maintenance import build_integrity_report, is_database_ready, prune_pre_deploy_backups
 from guest_database_manager.metrics import build_operational_metrics
 from guest_database_manager.partner_intelligence import (
+    REGION_LABELS,
+    REGION_ORDER,
     ROLE_INBOX_FALLBACK_MIN_FIT,
     PartnerIntelligence,
     PartnerIntelligenceError,
+    normalize_region,
 )
 from guest_database_manager.partner_discovery import curated_signals
 from guest_database_manager.partner_pitch_templates import list_pitch_templates
@@ -3832,6 +3835,7 @@ class GuestWebService:
         stage: str = "",
         partner_type: str = "",
         recipient: str = "",
+        region: str = "",
         sort: str = "fit",
     ) -> Dict[str, Any]:
         all_prospects = self.partner_intelligence.list_prospects()
@@ -3843,6 +3847,7 @@ class GuestWebService:
         if active_stage not in {"contact", "research", "sources", "pitch", "follow_up", "outreach", "recommended"}:
             active_stage = "all"
         active_type = _normalize_text(partner_type).lower()
+        active_region = normalize_region(region)
         active_recipient = _normalize_text(recipient).lower()
         if active_recipient not in {
             "has_recipient", "needs_recipient", "has_candidates", "needs_candidates",
@@ -3865,6 +3870,8 @@ class GuestWebService:
             elif active_stage != "all" and current_stage != active_stage:
                 return False
             if active_type and _normalize_text(prospect.get("partner_type")).lower() != active_type:
+                return False
+            if active_region and normalize_region(prospect.get("region")) != active_region:
                 return False
             candidate_emails = [
                 _normalize_text(candidate.get("contact_email"))
@@ -3897,6 +3904,8 @@ class GuestWebService:
                 _normalize_text(prospect.get("website")),
                 _normalize_text(prospect.get("contact_name")),
                 _normalize_text(prospect.get("contact_email")),
+                _normalize_text(REGION_LABELS.get(normalize_region(prospect.get("region")), "")),
+                _normalize_text(prospect.get("region")),
                 " ".join(candidate_emails),
             ]).casefold()
             return query_text in searchable
@@ -3961,10 +3970,14 @@ class GuestWebService:
                 )
             )
         type_counts: Dict[str, int] = {}
+        region_counts: Dict[str, int] = {}
         for prospect in all_prospects:
             key = _normalize_text(prospect.get("partner_type")).lower()
             if key:
                 type_counts[key] = type_counts.get(key, 0) + 1
+            region_key = normalize_region(prospect.get("region"))
+            if region_key:
+                region_counts[region_key] = region_counts.get(region_key, 0) + 1
         recommended_prospects = self.partner_intelligence.recommended_prospects(all_prospects)
         recommendation_summary = {
             "recommended": len(recommended_prospects),
@@ -4003,11 +4016,17 @@ class GuestWebService:
                 "stage": active_stage,
                 "partner_type": active_type,
                 "recipient": active_recipient,
+                "region": active_region,
                 "sort": sort_key,
             },
             "available_partner_types": [
                 {"value": key, "label": key.replace("_", " "), "count": count}
                 for key, count in sorted(type_counts.items())
+            ],
+            "available_regions": [
+                {"value": key, "label": REGION_LABELS[key], "count": region_counts[key]}
+                for key in REGION_ORDER
+                if region_counts.get(key)
             ],
             "sort_options": [
                 {"value": "fit", "label": "Best fit first"},
@@ -4177,7 +4196,7 @@ class GuestWebService:
         return self.partner_intelligence.run_discovery_cycle(
             actor=actor,
             max_queries=self._discovery_bounded_int(
-                payload, "max_queries", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_QUERIES", 2, 1, 10
+                payload, "max_queries", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_QUERIES", 4, 1, 12
             ),
             max_imports=self._discovery_bounded_int(
                 payload, "max_imports", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_IMPORTS", 5, 1, 20
@@ -4194,7 +4213,7 @@ class GuestWebService:
             **status,
             "enabled": os.environ.get("MIRROR_TALK_PARTNER_DISCOVERY_ENABLED", "false").strip().lower() == "true",
             "max_queries": self._discovery_bounded_int(
-                {}, "max_queries", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_QUERIES", 2, 1, 10
+                {}, "max_queries", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_QUERIES", 4, 1, 12
             ),
             "max_imports": self._discovery_bounded_int(
                 {}, "max_imports", "MIRROR_TALK_PARTNER_DISCOVERY_MAX_IMPORTS", 5, 1, 20
@@ -13047,6 +13066,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     stage=query.get("stage", ""),
                     partner_type=query.get("partner_type", ""),
                     recipient=query.get("recipient", ""),
+                    region=query.get("region", ""),
                     sort=query.get("sort", "fit"),
                 ),
             )
