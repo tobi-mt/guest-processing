@@ -8,10 +8,10 @@
   <link rel="stylesheet" href="/static/brand-system.css?v=20261018.1">
   <link rel="stylesheet" href="/static/styles.css?v=20261221.2">
   <link rel="stylesheet" href="/static/workspace-modern.css?v=20261222.1">
-  <link rel="stylesheet" href="/static/partners.css?v=20261225.1">
+  <link rel="stylesheet" href="/static/partners.css?v=20261225.2">
 </head>
 <body>
-<main class="page-shell partner-page">
+<main class="page-shell partner-page partner-page-simple">
   <div id="partner-workflow-status" class="partner-workflow-status" role="status" aria-live="polite" aria-atomic="true" hidden>
     <span class="partner-spinner" aria-hidden="true"></span>
     <span id="partner-workflow-status-text"></span>
@@ -20,40 +20,33 @@
   <header class="panel partner-hero partner-hero-compact">
     <div>
       <p class="eyebrow">Partner Intelligence</p>
-      <h1>Move each partnership to its next clear decision.</h1>
-      <p class="hero-copy">Find the next best partner, verify the recipient and evidence, prepare a grounded pitch, approve it, then track replies and follow-ups in a dedicated outreach section.</p>
+      <h1>Move one partnership forward at a time.</h1>
+      <p class="hero-copy">Verify the person, review the pitch, then approve the send. Nothing is emailed without your approval.</p>
     </div>
     <nav class="partner-quick-links" aria-label="Related workspaces">
       <a class="dashboard-link" href="/operations">Back to Operations</a>
-      <a class="dashboard-link" href="/insights">Podcast Reach</a>
     </nav>
   </header>
 
   <nav class="partner-workspace-tabs" id="partner-workspace-tabs" role="tablist" aria-label="Partner workspace sections">
-    <button class="partner-tab is-active" type="button" role="tab" id="partner-tab-btn-overview" aria-controls="partner-tab-overview" aria-selected="true" data-partner-tab="overview"><span>Overview</span><small>Next move &amp; snapshot</small></button>
-    <button class="partner-tab" type="button" role="tab" id="partner-tab-btn-pipeline" aria-controls="partner-tab-pipeline" aria-selected="false" tabindex="-1" data-partner-tab="pipeline"><span>Active pipeline</span><small>Prospects before sending</small></button>
-    <button class="partner-tab" type="button" role="tab" id="partner-tab-btn-sent" aria-controls="partner-tab-sent" aria-selected="false" tabindex="-1" data-partner-tab="sent"><span>Sent / Outreach</span><small>Sent pitches, replies &amp; follow-ups</small></button>
-    <button class="partner-tab" type="button" role="tab" id="partner-tab-btn-discover" aria-controls="partner-tab-discover" aria-selected="false" tabindex="-1" data-partner-tab="discover"><span>Discover</span><small>Autopilot, imports &amp; lookalikes</small></button>
-    <button class="partner-tab" type="button" role="tab" id="partner-tab-btn-insights" aria-controls="partner-tab-insights" aria-selected="false" tabindex="-1" data-partner-tab="insights"><span>Insights</span><small>Pitch performance</small></button>
+    <button class="partner-tab is-active" type="button" role="tab" id="partner-tab-btn-overview" aria-controls="partner-tab-overview" aria-selected="true" data-partner-tab="overview">Overview</button>
+    <button class="partner-tab" type="button" role="tab" id="partner-tab-btn-pipeline" aria-controls="partner-tab-pipeline" aria-selected="false" tabindex="-1" data-partner-tab="pipeline">Pipeline</button>
+    <button class="partner-tab" type="button" role="tab" id="partner-tab-btn-sent" aria-controls="partner-tab-sent" aria-selected="false" tabindex="-1" data-partner-tab="sent">Outreach</button>
+    <button class="partner-tab" type="button" role="tab" id="partner-tab-btn-discover" aria-controls="partner-tab-discover" aria-selected="false" tabindex="-1" data-partner-tab="discover">Discover</button>
   </nav>
 
   <div class="partner-tab-panel" id="partner-tab-overview" data-partner-panel="overview" role="tabpanel" aria-labelledby="partner-tab-btn-overview">
     <section class="panel partner-pipeline" aria-labelledby="pipeline-title">
-      <div class="section-heading">
-        <div><p class="eyebrow">Live pipeline</p><h2 id="pipeline-title">Your next best move</h2><p class="tool-copy">The engine researches sources, finds recipients, and drafts pitches. You choose the person and approve the final send.</p></div>
-        <p class="approval-note"><strong>Safe by design:</strong> nothing is queued until you approve a final pitch.</p>
+      <div class="section-heading partner-heading-compact">
+        <div><p class="eyebrow">Next step</p><h2 id="pipeline-title">What to do now</h2></div>
       </div>
-      <div id="partner-next-action" class="partner-next-action" aria-live="polite">Finding the highest-impact next step…</div>
+      <div id="partner-next-action" class="partner-next-action" aria-live="polite">Finding the next best action…</div>
       <div id="partner-overview-stats" class="partner-stats-grid" aria-live="polite"></div>
     </section>
 
     <section class="panel partner-recommended-panel" id="partner-recommended" aria-labelledby="partner-recommended-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">Recommended now</p>
-          <h2 id="partner-recommended-title">Partners worth contacting first</h2>
-          <p class="tool-copy">Only partners with a verified recipient, at least two independent public sources, and strong fit appear here. Named decision-makers come first; a team inbox is a fallback only at fit 75+. Flagship brands, personalities, and celebrities are prioritised when they meet the same evidence bar.</p>
-        </div>
+      <div class="section-heading partner-heading-compact">
+        <div><p class="eyebrow">Recommended</p><h2 id="partner-recommended-title">Partners ready for outreach</h2></div>
       </div>
       <div id="partner-recommended-list" class="partner-recommended-list" aria-live="polite">Loading recommended partners…</div>
     </section>
@@ -61,102 +54,84 @@
 
   <div class="partner-tab-panel" id="partner-tab-pipeline" data-partner-panel="pipeline" role="tabpanel" aria-labelledby="partner-tab-btn-pipeline" hidden>
     <section class="panel" aria-labelledby="pipeline-filter-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">Active pipeline</p>
-          <h2 id="pipeline-filter-title">Prospects not sent yet</h2>
-          <p class="tool-copy">Work each prospect to a verified recipient and a grounded pitch. Approved pitches move to Sent / Outreach automatically, so this section stays focused on what is still in progress.</p>
-        </div>
+      <div class="section-heading partner-heading-compact">
+        <div><p class="eyebrow">Pipeline</p><h2 id="pipeline-filter-title">Partners in progress</h2></div>
       </div>
-      <div id="partner-stage-filters" class="partner-stage-filters" role="group" aria-label="Filter active prospects by stage">
-        <button class="partner-stage-filter is-active" type="button" data-stage-filter="all" aria-pressed="true"><span>All active</span><strong data-stage-count="all">0</strong><small>In progress, not sent yet</small></button>
-        <button class="partner-stage-filter" type="button" data-stage-filter="recommended" aria-pressed="false"><span>Recommended</span><strong data-stage-count="recommended">0</strong><small>Recipient + 2 sources + fit 70+</small></button>
-        <button class="partner-stage-filter" type="button" data-stage-filter="contact" aria-pressed="false"><span>Needs recipient</span><strong data-stage-count="contact">0</strong><small>No verified person yet</small></button>
-        <button class="partner-stage-filter" type="button" data-stage-filter="research" aria-pressed="false"><span>Needs verification</span><strong data-stage-count="research">0</strong><small>Confirm role with a public source</small></button>
-        <button class="partner-stage-filter" type="button" data-stage-filter="sources" aria-pressed="false"><span>Needs evidence</span><strong data-stage-count="sources">0</strong><small>Add a second independent source</small></button>
-        <button class="partner-stage-filter" type="button" data-stage-filter="pitch" aria-pressed="false"><span>Ready to pitch</span><strong data-stage-count="pitch">0</strong><small>Draft, review and approve</small></button>
+      <div id="partner-stage-filters" class="partner-stage-filters" role="group" aria-label="Filter by progress stage">
+        <button class="partner-stage-filter is-active" type="button" data-stage-filter="all" aria-pressed="true"><span>All active</span><strong data-stage-count="all">0</strong></button>
+        <button class="partner-stage-filter" type="button" data-stage-filter="recommended" aria-pressed="false"><span>Recommended</span><strong data-stage-count="recommended">0</strong></button>
+        <button class="partner-stage-filter" type="button" data-stage-filter="contact" aria-pressed="false"><span>Needs recipient</span><strong data-stage-count="contact">0</strong></button>
+        <button class="partner-stage-filter" type="button" data-stage-filter="research" aria-pressed="false"><span>Needs verification</span><strong data-stage-count="research">0</strong></button>
+        <button class="partner-stage-filter" type="button" data-stage-filter="sources" aria-pressed="false"><span>Needs evidence</span><strong data-stage-count="sources">0</strong></button>
+        <button class="partner-stage-filter" type="button" data-stage-filter="pitch" aria-pressed="false"><span>Pitch / approval</span><strong data-stage-count="pitch">0</strong></button>
       </div>
     </section>
 
     <section class="panel" id="partner-review-queue" aria-labelledby="review-queue-title">
-      <div class="partner-queue-heading">
-        <div><p class="eyebrow">Priority workspace</p><h2 id="review-queue-title">Review queue</h2><p id="prospect-count" class="muted-copy"></p></div>
-        <div class="partner-queue-tools">
-          <label>Find an active partner<input id="partner-search" type="search" placeholder="Search organisation, type, recipient, or candidate"></label>
-          <label>Sort by<select id="partner-sort"><option value="fit">Best fit first</option><option value="priority">Recommended priority first</option><option value="recent">Recently updated</option><option value="name">Name A–Z</option><option value="confidence">Highest confidence</option><option value="stage">Next step</option><option value="fit_asc">Lowest fit first</option></select></label>
+      <div class="partner-queue-heading partner-heading-compact">
+        <div><p class="eyebrow">Queue</p><h2 id="review-queue-title">Review queue</h2><p id="prospect-count" class="muted-copy"></p></div>
+        <div class="partner-queue-tools partner-queue-tools-simple">
+          <label>Search<input id="partner-search" type="search" placeholder="Partner, recipient, candidate"></label>
+          <label>Sort<select id="partner-sort"><option value="fit">Best fit</option><option value="priority">Priority</option><option value="recent">Recently updated</option><option value="name">Name A–Z</option><option value="confidence">Confidence</option><option value="stage">Next step</option><option value="fit_asc">Lowest fit</option></select></label>
+        </div>
+      </div>
+      <details class="partner-more-filters">
+        <summary>More filters</summary>
+        <div class="partner-filter-drawer">
           <label>Partner type<select id="partner-type-filter"><option value="">All partner types</option></select></label>
           <label>Recipient<select id="partner-recipient-filter"><option value="">All recipients</option><option value="recommended">Recommended (verified recipient)</option><option value="named_recipient">Named recipient</option><option value="role_inbox_fallback">Team inbox fallback</option><option value="has_recipient">Recipient chosen</option><option value="needs_recipient">Needs recipient</option><option value="has_candidates">Candidates found</option><option value="needs_candidates">Needs candidates</option></select></label>
           <label>Region<select id="partner-region-filter"><option value="">All regions</option></select></label>
           <button id="clear-partner-filters" class="secondary-button" type="button" hidden>Clear filters</button>
         </div>
-      </div>
+      </details>
       <p id="partner-filter-empty" class="empty-state" hidden>No active prospects match this view. Clear the filters to return to all active prospects.</p>
       <div id="prospects" class="partner-list" aria-live="polite">Loading partner work…</div>
     </section>
   </div>
 
   <div class="partner-tab-panel" id="partner-tab-sent" data-partner-panel="sent" role="tabpanel" aria-labelledby="partner-tab-btn-sent" hidden>
-    <section class="panel partner-sent-intro" aria-labelledby="sent-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">Sent / Outreach</p>
-          <h2 id="sent-title">Sent pitches, replies &amp; follow-ups</h2>
-          <p class="tool-copy">Approved emails move here automatically. Track delivery, opens, clicks and outcomes, draft a follow-up when it is due, and keep sent work out of the active pipeline.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel partner-outreach-overview" id="partner-outreach-overview" aria-labelledby="partner-outreach-overview-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">Engagement</p>
-          <h2 id="partner-outreach-overview-title">Partner email &amp; link tracking</h2>
-          <p class="tool-copy">Delivery status, first-party opens, link clicks, and the URLs sent to partners. Only aggregate engagement is recorded — no tracking pixels or links are used in unapproved drafts, previews, or rendered approval checks.</p>
-        </div>
-      </div>
-      <div id="partner-outreach-overview-body" class="partner-overview-body" aria-live="polite">Loading outreach engagement…</div>
-    </section>
-
     <section class="panel" id="partner-sent-list-panel" aria-labelledby="sent-list-title">
-      <div class="partner-queue-heading">
-        <div><p class="eyebrow">Outreach history</p><h2 id="sent-list-title">Sent pitches</h2><p id="outreach-count" class="muted-copy"></p></div>
-        <div class="partner-queue-tools partner-outreach-tools">
-          <label>Find a sent pitch<input id="outreach-search" type="search" placeholder="Search partner, recipient, or subject"></label>
-          <label>Sort by<select id="outreach-sort"><option value="follow_up">Follow-up due first</option><option value="recent">Most recently sent</option><option value="name">Name A–Z</option><option value="fit">Best fit first</option></select></label>
-          <button id="clear-outreach-filters" class="secondary-button" type="button" hidden>Clear sent filters</button>
+      <div class="partner-queue-heading partner-heading-compact">
+        <div><p class="eyebrow">Outreach</p><h2 id="sent-list-title">Sent &amp; in progress</h2><p id="outreach-count" class="muted-copy"></p></div>
+        <div class="partner-queue-tools partner-queue-tools-simple">
+          <label>Search<input id="outreach-search" type="search" placeholder="Partner, recipient, subject"></label>
+          <label>Sort<select id="outreach-sort"><option value="follow_up">Follow-up due first</option><option value="recent">Most recent</option><option value="name">Name A–Z</option><option value="fit">Best fit</option></select></label>
         </div>
       </div>
-      <div id="partner-outreach-filters" class="partner-outreach-status-filters" role="group" aria-label="Filter sent pitches">
-        <button class="partner-outreach-filter is-active" type="button" data-outreach-filter="all" aria-pressed="true"><span>All sent</span><strong data-outreach-count="all">0</strong></button>
-        <button class="partner-outreach-filter" type="button" data-outreach-filter="follow_up" aria-pressed="false"><span>Follow-up due</span><strong data-outreach-count="follow_up">0</strong></button>
+      <div class="partner-outreach-filter-row">
+        <div id="partner-outreach-filters" class="partner-outreach-status-filters" role="group" aria-label="Filter outreach">
+          <button class="partner-outreach-filter is-active" type="button" data-outreach-filter="all" aria-pressed="true"><span>All</span><strong data-outreach-count="all">0</strong></button>
+          <button class="partner-outreach-filter" type="button" data-outreach-filter="follow_up" aria-pressed="false"><span>Follow-up due</span><strong data-outreach-count="follow_up">0</strong></button>
+        </div>
+        <button id="clear-outreach-filters" class="secondary-button" type="button" hidden>Clear</button>
       </div>
       <p id="outreach-empty" class="empty-state" hidden>No sent pitches match this view.</p>
-      <div id="outreach-prospects" class="partner-list" aria-live="polite">Loading sent pitches…</div>
+      <div id="outreach-prospects" class="partner-list" aria-live="polite">Loading outreach…</div>
     </section>
+
+    <details class="panel partner-overview-details" id="partner-outreach-overview">
+      <summary><span><strong>Tracking overview</strong><small>Delivery, opens, clicks and links</small></span></summary>
+      <div id="partner-outreach-overview-body" class="partner-overview-body" aria-live="polite">Loading outreach engagement…</div>
+    </details>
   </div>
 
   <div class="partner-tab-panel" id="partner-tab-discover" data-partner-panel="discover" role="tabpanel" aria-labelledby="partner-tab-btn-discover" hidden>
     <section class="panel partner-engine" aria-labelledby="partner-engine-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">Autopilot</p>
-          <h2 id="partner-engine-title">Research and drafting run for you</h2>
-          <p class="tool-copy">Each cycle imports suggestions, enriches public sources, finds recipients, scores fit, and drafts pitches. Recipient choice and final approval stay with you.</p>
-        </div>
+      <div class="section-heading partner-heading-compact">
+        <div><p class="eyebrow">Autopilot</p><h2 id="partner-engine-title">Research and drafting</h2><p class="tool-copy">Runs in the background. You keep recipient choice and final approval.</p></div>
         <button id="partner-engine-run" class="primary-button" type="button">Run autopilot now</button>
       </div>
-      <div id="partner-engine-status" class="partner-engine-status" aria-live="polite">Loading engine status…</div>
+      <div id="partner-engine-status" class="partner-engine-status" aria-live="polite">Loading autopilot status…</div>
     </section>
 
     <section class="panel" id="partner-tools" aria-labelledby="partner-tools-title">
-      <div class="section-heading">
-        <div><p class="eyebrow">Sources</p><h2 id="partner-tools-title">Add and discover partners</h2></div>
-        <p>Use one route at a time. Every new record enters the review queue before outreach.</p>
+      <div class="section-heading partner-heading-compact">
+        <div><p class="eyebrow">Add partners</p><h2 id="partner-tools-title">Research sources</h2></div>
       </div>
       <p id="message" class="message" aria-live="polite"></p>
-      <div class="partner-tool-grid">
-        <details class="partner-tool" open>
-          <summary><span><strong>Add one prospect</strong><small>Start from an organisation or known contact</small></span></summary>
+      <div class="partner-tool-grid partner-tool-grid-simple">
+        <details class="partner-tool">
+          <summary><span><strong>Add one prospect</strong><small>Organisation and contact</small></span></summary>
           <form id="prospect-form" class="guest-form partner-tool-body">
             <label>Organisation<input name="organisation_name" required></label>
             <label>Partner type<select name="partner_type"><option value="author_publisher">Author / publisher</option><option value="wellbeing">Well-being</option><option value="faith_community">Faith / community</option><option value="leadership">Leadership</option><option value="education_tool">Education tool</option><option value="charity">Charity</option><option value="other">Other</option></select></label>
@@ -168,7 +143,7 @@
           </form>
         </details>
         <details class="partner-tool">
-          <summary><span><strong>Import Apollo CSV</strong><small>Preview verified business contacts before import</small></span></summary>
+          <summary><span><strong>Import Apollo CSV</strong><small>Preview then import</small></span></summary>
           <div class="partner-tool-body">
             <p id="apollo-provider-status">Checking Apollo availability…</p>
             <form id="apollo-import-form" class="guest-form">
@@ -179,38 +154,30 @@
           </div>
         </details>
         <details class="partner-tool">
-          <summary><span><strong>Research suggestions</strong><small>Timely public signals worth reviewing</small></span></summary>
+          <summary><span><strong>Research suggestions</strong><small>Timely public signals</small></span></summary>
           <div class="partner-tool-body">
-            <p>Import a signal to retain its public sources. Nothing is contacted automatically.</p>
+            <p>Import a signal to retain its sources. Nothing is contacted automatically.</p>
             <div id="suggestions" class="suggestion-grid" aria-live="polite">Loading suggestions…</div>
           </div>
         </details>
       </div>
     </section>
 
-    <section class="panel partner-lookalikes" aria-labelledby="partner-lookalike-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">Lookalike discovery</p>
-          <h2 id="partner-lookalike-title">Find more partners like your best fits</h2>
-          <p class="tool-copy">Grounded in your strongest prospects and Mirror Talk’s verified reach. Queries are research prompts, not verified organisations — verify every source before adding a prospect.</p>
-        </div>
-      </div>
+    <details class="panel partner-lookalikes" aria-labelledby="partner-lookalike-title">
+      <summary><span><strong id="partner-lookalike-title">Find more partners like your best fits</strong><small>Regional and lookalike research prompts</small></span></summary>
       <div id="partner-region-coverage" class="partner-region-coverage" aria-live="polite"></div>
-      <div id="partner-lookalikes" aria-live="polite">Loading lookalike segments…</div>
-    </section>
-  </div>
+      <div id="partner-lookalikes" aria-live="polite">Loading lookalike prompts…</div>
+    </details>
 
-  <div class="partner-tab-panel" id="partner-tab-insights" data-partner-panel="insights" role="tabpanel" aria-labelledby="partner-tab-btn-insights" hidden>
-    <section class="panel" aria-labelledby="performance-title">
-      <div class="section-heading"><div><p class="eyebrow">Learning loop</p><h2 id="performance-title">Pitch performance</h2></div><p>Results are attributed to the exact selected template and angle.</p></div>
+    <details class="panel partner-performance-panel">
+      <summary><span><strong id="performance-title">Pitch performance</strong><small>Results by template and angle</small></span></summary>
       <div id="pitch-performance">Loading outcomes…</div>
-    </section>
+    </details>
   </div>
 </main>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261217.1" defer></script>
-<script src="/static/partners-workflow.js?v=20261225.1"></script>
-<script src="/static/partners.js?v=20261225.1"></script>
+<script src="/static/partners-workflow.js?v=20261225.2"></script>
+<script src="/static/partners.js?v=20261225.2"></script>
 </body>
 </html>

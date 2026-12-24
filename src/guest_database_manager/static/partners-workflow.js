@@ -120,7 +120,49 @@
       : {action: 'open', label: 'Open pitch studio'};
   };
 
-  const api = {stageFor, matchesFilters, nextStepFor, sortProspects};
+  const progressFor = (item) => {
+    const stage = stageFor(item);
+    const drafts = (item.drafts || []).filter((draft) => draft.status !== 'retired');
+    const recipients = item.outreach_recipients || [];
+    const outboxStatuses = [item.outreach?.outbox?.status, ...recipients.map((entry) => entry.outbox?.status)].filter(Boolean);
+    const hasSent = outboxStatuses.includes('sent') || recipients.some((entry) => entry.outbox?.status === 'sent');
+    const hasQueued = outboxStatuses.some((status) => ['pending', 'sending', 'retrying'].includes(status))
+      || (drafts.some((draft) => Boolean(draft.outbox_id)) && !hasSent);
+    const hasDraft = drafts.some((draft) => ['draft', 'approved'].includes(String(draft.status || '')) || draft.outbox_id) || hasQueued || hasSent;
+    const hasApproved = drafts.some((draft) => draft.status === 'approved' || draft.outbox_id) || hasQueued || hasSent;
+    const recipientDone = Boolean(item.contact_name && item.contact_email) && item.readiness?.needs_recipient !== true;
+    const evidenceDone = item.readiness?.needs_independent_source !== true;
+    const labels = {contact: 'Recipient', research: 'Verify recipient', sources: 'Evidence', pitch: hasDraft ? 'Review & approve' : 'Draft pitch', outreach: hasSent ? 'Sent' : 'Delivery', follow_up: 'Follow-up'};
+    const summaries = {
+      contact: 'Needs a verified recipient',
+      research: 'Recipient needs verification',
+      sources: 'Needs a second independent source',
+      pitch: hasDraft ? (hasApproved ? 'Approved — ready to queue' : 'Draft ready for your review') : 'Ready to draft pitch',
+      outreach: hasSent ? 'Sent — track replies and follow-ups' : 'Queued for delivery',
+      follow_up: 'Sent — follow-up due',
+    };
+    const stageIndex = {contact: 0, research: 0, sources: 1, pitch: hasDraft ? 3 : 2, outreach: 4, follow_up: 4}[stage] ?? 0;
+    const steps = [
+      {key: 'recipient', label: 'Recipient', done: recipientDone},
+      {key: 'evidence', label: 'Evidence', done: evidenceDone},
+      {key: 'draft', label: 'Draft', done: hasDraft},
+      {key: 'approval', label: 'Approval', done: hasApproved},
+      {key: 'sent', label: 'Sent', done: hasSent},
+    ].map((step, index) => ({...step, state: step.done ? 'done' : index === stageIndex ? 'current' : 'todo'}));
+    return {
+      stage,
+      steps,
+      currentStep: Math.min(steps.length, stageIndex + 1),
+      totalSteps: steps.length,
+      label: labels[stage] || 'Next step',
+      summary: hasSent
+        ? (stage === 'follow_up' ? 'Sent — follow-up due' : 'Sent — track replies and follow-ups')
+        : (hasQueued ? 'Queued for delivery' : (summaries[stage] || '')),
+      complete: steps.every((step) => step.done),
+    };
+  };
+
+  const api = {stageFor, matchesFilters, nextStepFor, progressFor, sortProspects};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (root) root.PartnerWorkflow = api;
 }(typeof window !== 'undefined' ? window : undefined));

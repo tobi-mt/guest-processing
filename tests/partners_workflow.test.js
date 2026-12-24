@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {stageFor, matchesFilters, nextStepFor, sortProspects} = require('../src/guest_database_manager/static/partners-workflow.js');
+const {stageFor, matchesFilters, nextStepFor, sortProspects, progressFor} = require('../src/guest_database_manager/static/partners-workflow.js');
 
 const base = {
   organisation_name: 'Hope Press',
@@ -205,4 +205,19 @@ test('unfinished drafts for another recipient stay actionable after one recipien
     {id: 1, status: 'approved', outbox_id: 10},
     {id: 3, status: 'draft', outbox_id: null, follow_up_of_draft_id: 1},
   ]}), 'outreach');
+});
+
+
+test('progressFor reports a clear current step and summary for every stage', () => {
+  const ready = {...base, contact_name: 'Ava Stone', contact_email: 'ava@hope.example', contact_research: [{}], readiness: {needs_independent_source: false}};
+  const draft = progressFor({...ready, drafts: [{id: 1, status: 'draft', body: 'Hello Ava'}]});
+  assert.equal(draft.currentStep, 4);
+  assert.equal(draft.totalSteps, 5);
+  assert.equal(draft.summary, 'Draft ready for your review');
+  const approved = progressFor({...ready, drafts: [{id: 1, status: 'approved', outbox_id: 99}]});
+  assert.equal(approved.summary, 'Queued for delivery');
+  const sent = progressFor({...ready, outreach: {is_outreach: true, outbox: {status: 'sent'}, follow_up: {due: false}}, drafts: [{id: 1, status: 'approved', outbox_id: 99}]});
+  assert.equal(sent.summary, 'Sent — track replies and follow-ups');
+  assert.equal(sent.currentStep, 5);
+  assert.equal(progressFor({...base, contact_name: '', contact_email: '', readiness: {needs_recipient: true, needs_independent_source: true}}).summary, 'Needs a verified recipient');
 });

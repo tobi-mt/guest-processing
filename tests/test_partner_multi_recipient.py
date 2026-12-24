@@ -192,3 +192,16 @@ def test_partner_ui_exposes_multi_recipient_workflow_controls():
     assert "recipient-picker" in partners_js
     assert "recipient-draft-group" in partners_js
     assert "pendingRecipientDrafts" in workflow_js
+
+
+def test_partner_page_progress_and_calm_workspace_markers():
+    static = Path(__file__).resolve().parents[1] / "src" / "guest_database_manager" / "static"
+    html = (static / "partners.html").read_text(encoding="utf-8")
+    partners_js = (static / "partners.js").read_text(encoding="utf-8")
+    workflow_js = (static / "partners-workflow.js").read_text(encoding="utf-8")
+    assert "partner-page-simple" in html
+    assert "partner-progress" in partners_js
+    assert "progressHtmlFor" in partners_js
+    assert "const progressFor" in workflow_js
+    assert "scrollIntoView" not in partners_js
+    assert "Step ${escape(progress.currentStep)} of ${escape(progress.totalSteps)}" in partners_js

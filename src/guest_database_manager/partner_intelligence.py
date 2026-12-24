@@ -5185,10 +5185,11 @@ class PartnerIntelligence:
             + "</div></body></html>"
         )
 
-    def _pitch_link_keywords(self, prospect: Dict[str, Any]) -> List[str]:
+    def _pitch_link_keywords(self, prospect: Dict[str, Any], *, context_text: str = "") -> List[str]:
         parts = [
             _text(prospect.get("organisation_name")),
             _text(prospect.get("research_summary")),
+            _text(context_text),
         ]
         parts.extend(_text(item.get("fact_text")) for item in _fit_evidence(prospect.get("evidence") or []))
         parts.extend(_text(item.get("fact_text")) for item in (prospect.get("contact_research") or []))
@@ -5197,17 +5198,34 @@ class PartnerIntelligence:
             "that", "this", "with", "from", "have", "will", "your", "their", "about", "into",
             "they", "them", "were", "been", "also", "more", "than", "when", "what", "which",
             "would", "could", "should", "through", "after", "before", "over", "under", "between",
-            "current", "new", "announced", "published", "author", "book", "books", "work", "works",
-            "mirror", "talk", "conversation", "partner", "partnership", "partners", "programme",
-            "program", "community", "people", "organization", "organisation", "company",
+            "where", "there", "these", "those", "being", "such", "some", "other", "many", "most",
+            "much", "very", "just", "like", "only", "even", "still", "well", "make", "made",
+            "take", "taken", "takes", "work", "works", "working", "across", "including", "within",
+            "without", "among", "along", "because", "while", "during", "since", "until", "against",
+            "again", "further", "then", "once", "here", "does", "did", "doing", "done", "having",
+            "current", "new", "announced", "published", "author", "book", "books",
+            "mirror", "talk", "soulful", "conversation", "conversations", "podcast", "episode",
+            "episodes", "listeners", "audience", "guest", "show", "interview", "discussion",
+            "partner", "partnership", "partners", "programme", "program", "project", "initiative",
+            "organization", "organisation", "company", "people", "person", "someone", "anyone",
+            "mental", "health", "wellbeing", "well-being", "wellness", "care", "support",
+            "community", "communities", "help", "hope", "life", "lives", "living", "faith",
+            "love", "caregiver", "caregivers", "therapy", "therapist", "therapists", "counsel",
+            "counselling", "counseling", "services", "service", "resources", "resource",
+            "please", "email", "write", "warm", "regards", "hello", "thank", "thanks",
+            "tobi", "outline", "proposed", "useful", "short", "time", "times", "today",
+            "week", "weeks", "month", "months", "year", "years", "first", "last", "many",
+            "discuss", "explore", "conversation", "understand", "understanding", "approach",
+            "practical", "clear", "thoughtful", "important", "meaningful", "genuine", "natural",
+            "possible", "potential", "share", "sharing", "learn", "learning", "experience",
         }
-        words = re.findall(r"[a-z][a-z0-9'-]{3,}", text)
+        words = re.findall(r"[a-zà-ÿ][a-zà-ÿ0-9'-]{3,}", text)
         seen: List[str] = []
         for word in words:
             if word in stop or word in seen:
                 continue
             seen.append(word)
-            if len(seen) >= 80:
+            if len(seen) >= 140:
                 break
         return seen
 
@@ -5225,7 +5243,9 @@ class PartnerIntelligence:
             cut = cut.rsplit(" ", 1)[0]
         return cut.rstrip(" ,.;:-—") + "…"
 
-    def _relevant_episode_links(self, prospect: Dict[str, Any], *, limit: int = 2) -> List[tuple[str, str]]:
+    def _relevant_episode_links(
+        self, prospect: Dict[str, Any], *, context_text: str = "", limit: int = 2
+    ) -> List[tuple[str, str]]:
         try:
             episodes = self.database.list_episodes()
         except Exception:
@@ -5233,7 +5253,7 @@ class PartnerIntelligence:
         if not episodes:
             return []
         base = self.public_base_url()
-        keywords = self._pitch_link_keywords(prospect)
+        keywords = self._pitch_link_keywords(prospect, context_text=context_text)
         today = datetime.now(timezone.utc).date().isoformat()
         scored = []
         for episode in episodes:
@@ -5254,14 +5274,20 @@ class PartnerIntelligence:
                 continue
             if _text(episode.get("release_status")).lower() in {"cancelled", "archived"}:
                 continue
-            haystack = " ".join([
-                title,
+            title_text = title.casefold()
+            guest_text = _text(episode.get("guest_name")).casefold()
+            body_text = " ".join([
                 _text(episode.get("published_description") or episode.get("description")),
                 _text(episode.get("topic")),
                 _text(episode.get("category")),
-                _text(episode.get("guest_name")),
+                _text(episode.get("transcript_excerpt") or episode.get("transcript_text") or "")[:4000],
             ]).casefold()
-            score = sum(1 for keyword in keywords if keyword in haystack)
+            score = 0
+            for keyword in keywords:
+                if keyword in guest_text or keyword in title_text:
+                    score += 3
+                elif keyword in body_text:
+                    score += 1
             scored.append((score, release_date, episode_id, title))
         if not scored:
             return []
@@ -5279,9 +5305,9 @@ class PartnerIntelligence:
             links.append((self._short_episode_title(title), f"{base}/listen/{episode_id}"))
         return links
 
-    def _pitch_links_block(self, prospect: Dict[str, Any]) -> str:
+    def _pitch_links_block(self, prospect: Dict[str, Any], *, context_text: str = "") -> str:
         base = self.public_base_url()
-        episodes = self._relevant_episode_links(prospect)
+        episodes = self._relevant_episode_links(prospect, context_text=context_text)
         lines = ["You can get a feel for the show here:", f"Mirror Talk — {base}"]
         for title, url in episodes:
             lines.append(f"Listen to “{title}” — {url}")
@@ -5353,7 +5379,9 @@ class PartnerIntelligence:
         clean = "\n\n".join(paragraphs).strip()
         clean = self._normalize_pitch_signoff(clean)
         if prospect:
-            clean = self._insert_before_signoff(clean, self._pitch_links_block(prospect))
+            clean = self._insert_before_signoff(
+                clean, self._pitch_links_block(prospect, context_text=str(body or "")[:4000])
+            )
         return re.sub(r"\n{3,}", "\n\n", clean).strip()
 
     def polish_existing_drafts(self, *, actor: str, dry_run: bool = False) -> Dict[str, Any]:

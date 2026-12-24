@@ -200,3 +200,33 @@ def test_outbox_delivery_uses_tracked_partner_html(tmp_path: Path, monkeypatch):
     assert "/api/partner-outreach/track/open" in captured["html_body"]
     assert "/api/partner-outreach/track/click" in captured["html_body"]
     assert "get a feel for the show" in captured["body"]
+
+
+def test_pitch_links_use_the_draft_context_to_match_podcast_episodes(tmp_path, monkeypatch):
+    service = GuestWebService(tmp_path / "context-links.db")
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.example")
+    matching = service.create_episode({
+        "guest_name": "Xenia Brandstetter",
+        "episode_title": "When Wellness Becomes Overwhelming",
+        "description": "A conversation about wellness pressure and access to care.",
+        "release_date": "2026-01-10",
+    })
+    unrelated = service.create_episode({
+        "guest_name": "Brent Freeman",
+        "episode_title": "How to Build a Purpose-Driven Business",
+        "description": "A business conversation about profit, joy and social impact.",
+        "release_date": "2026-01-15",
+    })
+    prospect = service.create_partner_prospect({
+        "organisation_name": "Embrace",
+        "website": "https://embrace.example",
+        "partner_type": "charity",
+        "research_summary": "Lebanese mental health NGO providing care access and crisis support.",
+    }, actor="tester")
+    body = "Hello team,\n\nOur conversation with Xenia Brandstetter explored how pursuing wellness can become overwhelming.\n\nWould a short proposed outline be useful?\n\nWarmly,\nTobi"
+    finalized = service.partner_intelligence._finalize_pitch_body(body, prospect)
+    assert "outline" not in finalized.casefold()
+    assert "Warm regards," in finalized
+    assert "https://go.mirrortalkpodcast.example" in finalized
+    assert f"/listen/{matching['id']}" in finalized
+    assert f"/listen/{unrelated['id']}" not in finalized
