@@ -16,7 +16,6 @@ from typing import Any, Dict, Optional
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.scheduling_intelligence import (
     amplification_timing_observations,
-    audience_timezone,
 )
 
 DEFAULT_LOOPS = (
@@ -270,8 +269,7 @@ class GrowthLoops:
                    SELECT arm, COUNT(*) AS samples, AVG(value) AS score
                    FROM latest WHERE rn=1 GROUP BY arm"""
             ).fetchall()
-            local_tz = audience_timezone(conn)
-            amplification_rows = amplification_timing_observations(conn, local_tz)
+            amplification_rows = amplification_timing_observations(conn)
         arm_totals: Dict[str, list[float]] = {}
         for row in rows:
             arm = str(row["arm"] or "")
@@ -309,13 +307,15 @@ class GrowthLoops:
                     (platform, weekday, hour),
                 ).fetchone()
                 conn.execute(
-                    """INSERT INTO social_time_slots (platform, weekday, hour, prior, learned, samples, updated_at)
-                       VALUES (?, ?, ?, 1.0, ?, ?, CURRENT_TIMESTAMP)
+                    """INSERT INTO social_time_slots
+                       (platform, weekday, hour, prior, learned, samples, effective_samples, updated_at)
+                       VALUES (?, ?, ?, 1.0, ?, ?, ?, CURRENT_TIMESTAMP)
                        ON CONFLICT(platform, weekday, hour) DO UPDATE SET
                          learned=excluded.learned,
                          samples=excluded.samples,
+                         effective_samples=excluded.effective_samples,
                          updated_at=CURRENT_TIMESTAMP""",
-                    (platform, weekday, hour, learned, int(samples)),
+                    (platform, weekday, hour, learned, int(samples), float(samples)),
                 )
                 conn.commit()
             updated += 1
@@ -443,7 +443,10 @@ class GrowthLoops:
                 self.log_decision(
                     loop_name="social_timing",
                     subject=f"{name} experiment",
-                    action="experiment_arm_preference",
+                    action=(
+                        "experiment_arm_preference_reverted"
+                        if before else "experiment_arm_preference"
+                    ),
                     before={"preferred": before},
                     after={"preferred": best, "means": {k: round(v, 4) for k, v in means.items()}},
                     evidence={
@@ -454,6 +457,38 @@ class GrowthLoops:
                     confidence=round(confidence, 4),
                 )
                 decisions += 1
+            reverted: list[str] = []
+            for name, groups in grouped.items():
+                preferred = existing_preferred.get(name)
+                if not preferred or preferred not in groups:
+                    continue
+                pref_values = groups[preferred]
+                if len(pref_values) < arm_minimum:
+                    continue
+                pref_mean = sum(pref_values) / len(pref_values)
+                for other, values in groups.items():
+                    if other == preferred or len(values) < arm_minimum:
+                        continue
+                    other_mean = sum(values) / len(values)
+                    if other_mean >= pref_mean * 1.15 and (other_mean - pref_mean) >= 0.05:
+                        existing_preferred[name] = other
+                        preferred_arms[name] = other
+                        reverted.append(name)
+                        self.log_decision(
+                            loop_name="social_timing",
+                            subject=f"{name} experiment",
+                            action="experiment_arm_preference_reverted",
+                            before={"preferred": preferred},
+                            after={"preferred": other, "means": {k: round(sum(v) / len(v), 4) for k, v in groups.items()}},
+                            evidence={
+                                "rule": "guard: revert when another arm beats the preferred arm by 15% and 0.05 absolute lift",
+                                "samples": {k: len(v) for k, v in groups.items()},
+                                "minimum_samples_per_arm": arm_minimum,
+                            },
+                            confidence=round(min(1.0, min(len(pref_values), len(values)) / (arm_minimum * 3)), 4),
+                        )
+                        decisions += 1
+                        break
             cta_experiment: Dict[str, Any] = {
                 "signups": {}, "exposures": {}, "signup_rate_pct": {},
             }
@@ -465,6 +500,16 @@ class GrowthLoops:
                          AND created_at >= datetime('now', '-30 days')
                        GROUP BY arm"""
                 ).fetchall()
+                funnel_signup_rows = conn.execute(
+                    """SELECT json_extract(metadata_json, '$.cta_arm') AS arm,
+                              COUNT(*) AS n
+                       FROM funnel_events
+                       WHERE event_type='email_signup'
+                         AND json_extract(metadata_json, '$.cta_arm') IN ('listen_only', 'subscribe_alerts')
+                         AND COALESCE(json_extract(metadata_json, '$.subscriber_new'), 1) = 1
+                         AND created_at >= datetime('now', '-30 days')
+                       GROUP BY json_extract(metadata_json, '$.cta_arm')"""
+                ).fetchall()
                 exposure_rows = conn.execute(
                     """SELECT cta_arm, COUNT(*) AS n FROM amplification_posts
                        WHERE status='sent' AND cta_arm IN ('listen_only', 'subscribe_alerts')
@@ -472,8 +517,12 @@ class GrowthLoops:
                        GROUP BY cta_arm"""
                 ).fetchall()
             except sqlite3.Error:
-                signup_rows, exposure_rows = [], []
+                signup_rows, funnel_signup_rows, exposure_rows = [], [], []
             signups = {str(row["arm"]): int(row["n"] or 0) for row in signup_rows}
+            for row in funnel_signup_rows:
+                arm = str(row["arm"] or "")
+                if arm:
+                    signups[arm] = max(signups.get(arm, 0), int(row["n"] or 0))
             exposures = {str(row["cta_arm"]): int(row["n"] or 0) for row in exposure_rows}
             if exposures:
                 cta_experiment = {
@@ -524,7 +573,7 @@ class GrowthLoops:
                         confidence=round(confidence, 4),
                     )
                     decisions += 1
-            if preferred_arms:
+            if preferred_arms or reverted:
                 loop_settings["preferred_arms"] = existing_preferred
                 conn.execute(
                     "UPDATE growth_loops SET settings_json=?, updated_at=CURRENT_TIMESTAMP WHERE name='social_timing'",
@@ -540,6 +589,7 @@ class GrowthLoops:
             "experiment_samples": arm_samples,
             "cta_experiment": cta_experiment,
             "preferred_arms": preferred_arms,
+            "reverted_preferences": reverted,
         }
 
     # ---------------------------------------------------------- domain runners
@@ -678,33 +728,152 @@ class GrowthLoops:
         }
 
     def _run_amplification(self, loop: Dict[str, Any]) -> Dict[str, Any]:
-        """Amplification learns from tracked clicks per platform."""
-        since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        """Learn which platforms turn tracked clicks into landing, listen and signup outcomes."""
         items: list[Dict[str, Any]] = []
+        decisions = 0
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             try:
-                rows = conn.execute(
-                    """SELECT platform, COUNT(*) AS n FROM amplification_clicks
-                       WHERE clicked_at >= ? AND is_bot = 0 AND is_unique = 1
-                       GROUP BY platform""",
-                    (since,),
+                click_rows = conn.execute(
+                    """SELECT platform, COUNT(*) AS clicks
+                       FROM amplification_clicks
+                       WHERE clicked_at >= datetime('now', '-30 days')
+                         AND is_bot = 0 AND is_unique = 1
+                       GROUP BY platform"""
                 ).fetchall()
-                for row in rows:
-                    items.append({
-                        "entity_type": "click",
-                        "metric": "tracked_clicks_30d",
-                        "value": float(row["n"]),
-                        "arm": str(row["platform"] or "unknown"),
-                        "source": "amplification_clicks",
-                    })
+                funnel_rows = conn.execute(
+                    """SELECT platform, event_type,
+                              SUM(CASE WHEN is_bot = 0 AND is_unique = 1 THEN 1 ELSE 0 END) AS n
+                       FROM funnel_events
+                       WHERE created_at >= datetime('now', '-30 days')
+                       GROUP BY platform, event_type"""
+                ).fetchall()
+                settings_row = conn.execute(
+                    "SELECT settings_json FROM growth_loops WHERE name='amplification'"
+                ).fetchone()
             except sqlite3.Error:
-                pass
-        recorded = self._record_domain_signals(loop, items)
+                click_rows, funnel_rows, settings_row = [], [], None
+            try:
+                settings = json.loads(str(settings_row[0] or "{}")) if settings_row else {}
+            except (TypeError, ValueError):
+                settings = {}
+            funnel: Dict[str, Dict[str, int]] = {}
+            for row in funnel_rows:
+                platform = str(row["platform"] or "").strip().lower()
+                if not platform:
+                    continue
+                bucket = funnel.setdefault(platform, {})
+                bucket[str(row["event_type"] or "")] = int(row["n"] or 0)
+            rates: Dict[str, dict[str, float]] = {}
+            for row in click_rows:
+                platform = str(row["platform"] or "").strip().lower()
+                clicks = int(row["clicks"] or 0)
+                if not platform or clicks <= 0:
+                    continue
+                events = funnel.get(platform, {})
+                views = int(events.get("landing_view", 0))
+                listens = int(events.get("listen_click", 0))
+                plays = int(events.get("player_play", 0))
+                shares = int(events.get("share_click", 0))
+                signups = int(events.get("email_signup", 0))
+                rates[platform] = {
+                    "clicks": clicks,
+                    "landing_views": views,
+                    "listen_clicks": listens,
+                    "player_plays": plays,
+                    "share_clicks": shares,
+                    "signups": signups,
+                    "landing_rate_pct": round(views * 100.0 / clicks, 2),
+                    "listen_rate_pct": round(listens * 100.0 / views, 2) if views else 0.0,
+                    "player_rate_pct": round(plays * 100.0 / views, 2) if views else 0.0,
+                    "signup_rate_pct": round(signups * 100.0 / views, 2) if views else 0.0,
+                }
+                items.extend([
+                    {"entity_type": "platform", "entity_id": None, "metric": "tracked_clicks_30d",
+                     "value": float(clicks), "arm": platform, "source": "amplification_clicks"},
+                    {"entity_type": "platform", "entity_id": None, "metric": "landing_view_rate_pct",
+                     "value": float(rates[platform]["landing_rate_pct"]), "arm": platform,
+                     "source": "funnel_events"},
+                    {"entity_type": "platform", "entity_id": None, "metric": "listen_click_rate_pct",
+                     "value": float(rates[platform]["listen_rate_pct"]), "arm": platform,
+                     "source": "funnel_events"},
+                    {"entity_type": "platform", "entity_id": None, "metric": "player_play_rate_pct",
+                     "value": float(rates[platform]["player_rate_pct"]), "arm": platform,
+                     "source": "funnel_events"},
+                    {"entity_type": "platform", "entity_id": None, "metric": "signup_rate_pct",
+                     "value": float(rates[platform]["signup_rate_pct"]), "arm": platform,
+                     "source": "funnel_events"},
+                ])
+            recorded = self._record_domain_signals(loop, items)
+            minimum = max(3, int(loop.get("min_samples") or 10))
+            eligible = {
+                platform: metrics for platform, metrics in rates.items()
+                if metrics["clicks"] >= minimum and metrics["landing_views"] >= minimum
+            }
+            changed = False
+            if len(eligible) >= 2:
+                best = max(eligible, key=lambda name: (eligible[name]["listen_rate_pct"], eligible[name]["landing_rate_pct"]))
+                worst = min(eligible, key=lambda name: (eligible[name]["listen_rate_pct"], eligible[name]["landing_rate_pct"]))
+                best_rate = eligible[best]["listen_rate_pct"]
+                worst_rate = eligible[worst]["listen_rate_pct"]
+                previous_best = str(settings.get("best_platform") or "")
+                previous_worst = str(settings.get("underperforming_platform") or "")
+                if (
+                    best_rate >= max(worst_rate * 1.2, worst_rate + 1.0)
+                    and (previous_best != best or previous_worst != worst)
+                ):
+                    settings["best_platform"] = best
+                    settings["underperforming_platform"] = worst
+                    changed = True
+                    self.log_decision(
+                        loop_name="amplification",
+                        subject="platform conversion preference",
+                        action="platform_conversion_preference",
+                        before={"preferred": previous_best, "deprioritized": previous_worst},
+                        after={"preferred": best, "deprioritized": worst},
+                        evidence={
+                            "rule": "at least 20% higher listen-click rate and 1 percentage point lift with minimum clicks/views",
+                            "minimum_clicks": minimum,
+                            "platforms": {
+                                platform: {
+                                    "clicks": rates[platform]["clicks"],
+                                    "landing_views": rates[platform]["landing_views"],
+                                    "listen_rate_pct": rates[platform]["listen_rate_pct"],
+                                    "signup_rate_pct": rates[platform]["signup_rate_pct"],
+                                }
+                                for platform in (best, worst)
+                            },
+                        },
+                        confidence=round(min(1.0, min(eligible[best]["clicks"], eligible[worst]["clicks"]) / float(minimum * 3)), 4),
+                    )
+                    decisions += 1
+            for platform, metrics in rates.items():
+                if metrics["clicks"] >= minimum and metrics["landing_views"] == 0:
+                    leak_key = f"leak:{platform}"
+                    if settings.get(leak_key) != metrics["clicks"]:
+                        settings[leak_key] = metrics["clicks"]
+                        changed = True
+                        self.log_decision(
+                            loop_name="amplification",
+                            subject=f"{platform} landing funnel",
+                            action="landing_funnel_leak",
+                            after={"platform": platform, "clicks": metrics["clicks"], "landing_views": 0},
+                            evidence={"rule": "clicks exist but no landing views were recorded"},
+                            confidence=0.5,
+                        )
+                        decisions += 1
+            if changed:
+                conn.execute(
+                    "UPDATE growth_loops SET settings_json=?, updated_at=CURRENT_TIMESTAMP WHERE name='amplification'",
+                    (json.dumps(settings, ensure_ascii=False),),
+                )
+                conn.commit()
         return {
-            "status": "ok" if recorded else "skipped",
-            "reason": "" if recorded else "no_clicks",
+            "status": "ok" if recorded or decisions else "skipped",
+            "reason": "" if recorded or decisions else "no_clicks",
             "signals_recorded": recorded,
+            "decisions": decisions,
+            "platform_rates": rates,
         }
 
     def _alerts(self, loops: list[Dict[str, Any]], signal_counts: Dict[str, int]) -> list[Dict[str, Any]]:
@@ -764,7 +933,93 @@ class GrowthLoops:
                             pass
             except sqlite3.Error:
                 pass
-        return alerts[:20]
+            try:
+                failed_deliveries = int(conn.execute(
+                    "SELECT COUNT(*) FROM social_clip_post_deliveries WHERE status='failed'"
+                ).fetchone()[0] or 0)
+                if failed_deliveries:
+                    alerts.append({
+                        "level": "warning", "type": "delivery_failed",
+                        "subject": "social_studio",
+                        "message": f"{failed_deliveries} clip account delivery attempt{'s' if failed_deliveries != 1 else ''} failed and need retry.",
+                    })
+                failed_amp_deliveries = int(conn.execute(
+                    "SELECT COUNT(*) FROM amplification_post_deliveries WHERE status='failed'"
+                ).fetchone()[0] or 0)
+                if failed_amp_deliveries:
+                    alerts.append({
+                        "level": "warning", "type": "delivery_failed",
+                        "subject": "amplification",
+                        "message": f"{failed_amp_deliveries} amplification account delivery attempt{'s' if failed_amp_deliveries != 1 else ''} failed.",
+                    })
+                failed_clips = int(conn.execute(
+                    "SELECT COUNT(*) FROM social_clip_posts WHERE status='failed'"
+                ).fetchone()[0] or 0)
+                if failed_clips:
+                    alerts.append({
+                        "level": "warning", "type": "queue_failure",
+                        "subject": "social_clips",
+                        "message": f"{failed_clips} scheduled clip post{'s' if failed_clips != 1 else ''} failed and need review.",
+                    })
+                failed_amp = int(conn.execute(
+                    "SELECT COUNT(*) FROM amplification_posts WHERE status='failed'"
+                ).fetchone()[0] or 0)
+                if failed_amp:
+                    alerts.append({
+                        "level": "warning", "type": "queue_failure",
+                        "subject": "amplification",
+                        "message": f"{failed_amp} amplification post{'s' if failed_amp != 1 else ''} failed (often a provider access or approval blocker).",
+                    })
+                stale_clips = int(conn.execute(
+                    """SELECT COUNT(*) FROM social_clip_posts
+                       WHERE (status='sending' AND (next_attempt_at IS NULL OR datetime(next_attempt_at) <= CURRENT_TIMESTAMP))
+                          OR (status='scheduled' AND attempts >= 2
+                              AND datetime(next_attempt_at) <= CURRENT_TIMESTAMP)"""
+                ).fetchone()[0] or 0)
+                if stale_clips:
+                    alerts.append({
+                        "level": "warning", "type": "queue_stale",
+                        "subject": "social_clips",
+                        "message": f"{stale_clips} clip post{'s' if stale_clips != 1 else ''} appear stalled or overdue for retry.",
+                    })
+                blocked_rows = conn.execute(
+                    """SELECT provider_status, platform, COUNT(*) AS n
+                       FROM amplification_posts
+                       WHERE status='queued' AND provider_status IN ('HELD', 'STEP_UP')
+                       GROUP BY provider_status, platform"""
+                ).fetchall()
+                for row in blocked_rows:
+                    count = int(row["n"] or 0)
+                    reason = "awaiting an identity step-up" if row["provider_status"] == "STEP_UP" else "waiting for the account to be connected"
+                    alerts.append({
+                        "level": "info", "type": "publishing_blocked",
+                        "subject": str(row["platform"] or "unknown"),
+                        "message": f"{count} {row['platform']} post{'s' if count != 1 else ''} {'are' if count != 1 else 'is'} {reason}.",
+                    })
+                rate_limited = int(conn.execute(
+                    """SELECT
+                         (SELECT COUNT(*) FROM amplification_posts
+                          WHERE last_error LIKE '%rate limit%'
+                            AND created_at >= datetime('now', '-1 day'))
+                       + (SELECT COUNT(*) FROM social_clip_posts
+                          WHERE last_error LIKE '%rate limit%'
+                            AND created_at >= datetime('now', '-1 day'))
+                       + (SELECT COUNT(*) FROM social_clip_post_deliveries
+                          WHERE error LIKE '%rate limit%'
+                            AND updated_at >= datetime('now', '-1 day'))
+                       + (SELECT COUNT(*) FROM amplification_post_deliveries
+                          WHERE error LIKE '%rate limit%'
+                            AND updated_at >= datetime('now', '-1 day'))"""
+                ).fetchone()[0] or 0)
+                if rate_limited:
+                    alerts.append({
+                        "level": "warning", "type": "provider_rate_limited",
+                        "subject": "publishing",
+                        "message": f"Rate-limit responses were recorded on {rate_limited} post{'s' if rate_limited != 1 else ''} in the last 24 hours.",
+                    })
+            except sqlite3.Error:
+                pass
+        return alerts[:40]
 
     # --------------------------------------------------------------- overview
     def overview(self) -> Dict[str, Any]:

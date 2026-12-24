@@ -763,7 +763,11 @@ class InstagramPublisher:
         except requests.RequestException as exc:
             raise PublisherError("Instagram could not publish the post.") from exc
         if not published.ok:
-            raise PublisherError(f"Instagram rejected the publish (HTTP {published.status_code}).")
+            detail = _meta_graph_error_detail(published)
+            raise PublisherError(
+                f"Instagram rejected the publish (HTTP {published.status_code})"
+                + (f": {detail}" if detail else "") + "."
+            )
         media_id = str((published.json() or {}).get("id") or "")
         permalink = ""
         if media_id:
@@ -810,7 +814,11 @@ class InstagramPublisher:
             except requests.RequestException as exc:
                 raise PublisherError("Instagram could not start the image upload.") from exc
             if not created.ok:
-                raise PublisherError(f"Instagram rejected the image upload (HTTP {created.status_code}).")
+                detail = _meta_graph_error_detail(created)
+                raise PublisherError(
+                    f"Instagram rejected the image upload (HTTP {created.status_code})"
+                    + (f": {detail}" if detail else "") + "."
+                )
             creation_id = str((created.json() or {}).get("id") or "")
             if not creation_id:
                 raise PublisherError("Instagram did not return a container id.")
@@ -831,8 +839,10 @@ class InstagramPublisher:
             except requests.RequestException as exc:
                 raise PublisherError("Instagram could not start a carousel image upload.") from exc
             if not created.ok:
+                detail = _meta_graph_error_detail(created)
                 raise PublisherError(
-                    f"Instagram rejected carousel image {index + 1} (HTTP {created.status_code})."
+                    f"Instagram rejected carousel image {index + 1} (HTTP {created.status_code})"
+                    + (f": {detail}" if detail else "") + "."
                 )
             child_id = str((created.json() or {}).get("id") or "")
             if not child_id:
@@ -853,7 +863,11 @@ class InstagramPublisher:
         except requests.RequestException as exc:
             raise PublisherError("Instagram could not assemble the carousel.") from exc
         if not parent.ok:
-            raise PublisherError(f"Instagram rejected the carousel (HTTP {parent.status_code}).")
+            detail = _meta_graph_error_detail(parent)
+            raise PublisherError(
+                f"Instagram rejected the carousel (HTTP {parent.status_code})"
+                + (f": {detail}" if detail else "") + "."
+            )
         creation_id = str((parent.json() or {}).get("id") or "")
         if not creation_id:
             raise PublisherError("Instagram did not return a carousel container id.")
@@ -878,7 +892,11 @@ class InstagramPublisher:
         except requests.RequestException as exc:
             raise PublisherError("Instagram could not start the upload.") from exc
         if not created.ok:
-            raise PublisherError(f"Instagram rejected the upload (HTTP {created.status_code}).")
+            detail = _meta_graph_error_detail(created)
+            raise PublisherError(
+                f"Instagram rejected the upload (HTTP {created.status_code})"
+                + (f": {detail}" if detail else "") + "."
+            )
         creation_id = str((created.json() or {}).get("id") or "")
         if not creation_id:
             raise PublisherError("Instagram did not return a container id.")
@@ -908,7 +926,11 @@ class InstagramPublisher:
         except requests.RequestException as exc:
             raise PublisherError("Instagram could not publish the reel.") from exc
         if not published.ok:
-            raise PublisherError(f"Instagram rejected the publish (HTTP {published.status_code}).")
+            detail = _meta_graph_error_detail(published)
+            raise PublisherError(
+                f"Instagram rejected the publish (HTTP {published.status_code})"
+                + (f": {detail}" if detail else "") + "."
+            )
         media_id = str((published.json() or {}).get("id") or "")
         return {
             "provider": "instagram",
@@ -2159,6 +2181,29 @@ def _deep_find(payload: Any, names: tuple[str, ...], *, depth: int = 0) -> str:
             if found:
                 return found
     return ""
+
+
+def _meta_graph_error_detail(response: requests.Response) -> str:
+    """Return a safe, human-readable Meta Graph error summary without tokens."""
+    try:
+        payload = response.json() or {}
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    error = payload.get("error")
+    if isinstance(error, dict):
+        parts = []
+        for key in ("message", "error_user_msg", "error_user_title"):
+            value = _text(error.get(key))
+            if value:
+                parts.append(value)
+        code = _text(error.get("code"))
+        subcode = _text(error.get("error_subcode"))
+        if code:
+            parts.append(f"code {code}" + (f"/{subcode}" if subcode else ""))
+        return "; ".join(parts)[:260]
+    return _response_detail(response, ("message", "error_description", "error"))
 
 
 def _response_detail(response: requests.Response, keys: tuple[str, ...] = ("message", "error", "detail", "description")) -> str:

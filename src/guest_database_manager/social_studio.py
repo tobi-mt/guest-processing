@@ -185,6 +185,22 @@ class SocialStudio:
                    ORDER BY p.scheduled_for DESC, p.id DESC
                    LIMIT 200"""
             ).fetchall()]
+            queue_ids = [int(post["id"]) for post in queue]
+            deliveries: Dict[int, list[Dict[str, Any]]] = {}
+            if queue_ids:
+                placeholders = ",".join("?" for _ in queue_ids)
+                for row in conn.execute(
+                    f"""SELECT clip_post_id, account_id, account_label, status, error,
+                               provider, provider_post_id, provider_permalink, attempts,
+                               next_attempt_at
+                        FROM social_clip_post_deliveries
+                        WHERE clip_post_id IN ({placeholders})
+                        ORDER BY id""",
+                    queue_ids,
+                ).fetchall():
+                    deliveries.setdefault(int(row["clip_post_id"]), []).append(dict(row))
+            for post in queue:
+                post["deliveries"] = deliveries.get(int(post["id"]), [])
         by_guest: Dict[str, int] = {}
         for clip in clips:
             key = clip.get("guest_name") or clip.get("initials") or "Unassigned"
@@ -540,7 +556,9 @@ class SocialStudio:
             ).fetchall()
             for row in rows:
                 cursor = conn.execute(
-                    """UPDATE social_clip_posts SET status='sending', attempts=attempts+1
+                    """UPDATE social_clip_posts
+                       SET status='sending', attempts=attempts+1,
+                           next_attempt_at=datetime('now', '+15 minutes')
                        WHERE id=? AND status='scheduled'""",
                     (int(row["id"]),),
                 )
@@ -548,6 +566,41 @@ class SocialStudio:
                     claimed.append(dict(row))
             conn.commit()
         return claimed
+
+    def recover_stale_sending_posts(self, *, limit: int = 50) -> int:
+        """Requeue clip posts whose worker lease expired without a confirmed result."""
+        recovered = 0
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = conn.execute(
+                """SELECT id, attempts FROM social_clip_posts
+                   WHERE status='sending'
+                     AND (next_attempt_at IS NULL
+                          OR datetime(next_attempt_at) <= CURRENT_TIMESTAMP)
+                   ORDER BY id LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+            for row in rows:
+                attempts = int(row["attempts"] or 0)
+                if attempts >= 3:
+                    conn.execute(
+                        """UPDATE social_clip_posts
+                           SET status='failed', next_attempt_at=NULL,
+                               last_error='Publishing was interrupted before the provider confirmed the result. Requeue this post after checking the channel.'
+                           WHERE id=? AND status='sending'""",
+                        (int(row["id"]),),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE social_clip_posts
+                           SET status='scheduled', next_attempt_at=CURRENT_TIMESTAMP,
+                               last_error='Publishing was interrupted; retrying safely.'
+                           WHERE id=? AND status='sending'""",
+                        (int(row["id"]),),
+                    )
+                recovered += 1
+            conn.commit()
+        return recovered
 
     def staging_needs(self, *, within_hours: int = 36) -> list[Dict[str, Any]]:
         """Scheduled posts close enough to need media staged before publishing."""
@@ -609,7 +662,7 @@ class SocialStudio:
         with connect_database(self.db_path) as conn:
             conn.row_factory = __import__("sqlite3").Row
             rows = conn.execute(
-                """SELECT p.id, p.platform, p.provider_post_id, p.sent_at, p.experiment_arm,
+                """SELECT p.id, p.platform, p.provider, p.provider_post_id, p.sent_at, p.experiment_arm,
                           p.metric_score, p.metrics_at, p.slot_learned_at,
                           c.guest_name, c.topic
                    FROM social_clip_posts p
@@ -667,7 +720,8 @@ class SocialStudio:
         with connect_database(self.db_path) as conn:
             conn.execute(
                 """UPDATE social_clip_posts
-                   SET status='posted', sent_at=CURRENT_TIMESTAMP, last_error='',
+                   SET status='posted', sent_at=CURRENT_TIMESTAMP, next_attempt_at=NULL,
+                       last_error='',
                        provider_post_id=?, provider_permalink=?, provider=CASE
                          WHEN ? != '' THEN ? ELSE provider END
                    WHERE id=?""",
@@ -765,11 +819,81 @@ class SocialStudio:
                    WHERE d.status = 'failed'
                      AND d.attempts < 3
                      AND p.status = 'posted'
-                     AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= CURRENT_TIMESTAMP)
+                     AND (d.next_attempt_at IS NULL
+                          OR datetime(d.next_attempt_at) <= CURRENT_TIMESTAMP)
                    ORDER BY d.id LIMIT ?""",
                 (max(1, int(limit)),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def retry_delivery(self, post_id: int, *, account_id: Optional[int] = None) -> Dict[str, Any]:
+        """Make failed per-account clip deliveries due for the worker again."""
+        with connect_database(self.db_path) as conn:
+            params: list[Any] = [int(post_id)]
+            sql = """UPDATE social_clip_post_deliveries
+                     SET attempts=0, next_attempt_at=CURRENT_TIMESTAMP, error='',
+                         updated_at=CURRENT_TIMESTAMP
+                     WHERE clip_post_id=? AND status='failed'"""
+            if account_id is not None:
+                sql += " AND account_id=?"
+                params.append(int(account_id))
+            cursor = conn.execute(sql, params)
+            conn.commit()
+            return {"post_id": int(post_id), "queued": int(cursor.rowcount or 0)}
+
+    def record_delivery_metrics(self, post_id: int, rows: list[Dict[str, Any]]) -> None:
+        """Persist per-account clip engagement snapshots for learning and reporting."""
+        if not rows:
+            return
+        captured_date = datetime.now(timezone.utc).date().isoformat()
+        with connect_database(self.db_path) as conn:
+            for item in rows:
+                conn.execute(
+                    """INSERT INTO social_clip_delivery_metrics
+                       (clip_post_id, delivery_id, platform, account_id, account_label,
+                        provider, provider_post_id, captured_date, impressions, views,
+                        likes, comments, shares, saves, score, raw_json, source, error,
+                        captured_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                       ON CONFLICT(clip_post_id, account_id, captured_date) DO UPDATE SET
+                         delivery_id=excluded.delivery_id,
+                         platform=excluded.platform,
+                         account_label=excluded.account_label,
+                         provider=excluded.provider,
+                         provider_post_id=excluded.provider_post_id,
+                         impressions=excluded.impressions,
+                         views=excluded.views,
+                         likes=excluded.likes,
+                         comments=excluded.comments,
+                         shares=excluded.shares,
+                         saves=excluded.saves,
+                         score=excluded.score,
+                         raw_json=excluded.raw_json,
+                         source=excluded.source,
+                         error=excluded.error,
+                         captured_at=CURRENT_TIMESTAMP""",
+                    (
+                        int(post_id),
+                        int(item["delivery_id"]) if item.get("delivery_id") is not None else None,
+                        _clean(item.get("platform"))[:40],
+                        int(item.get("account_id") or 0),
+                        _clean(item.get("account_label"))[:120],
+                        _clean(item.get("provider"))[:80],
+                        _clean(item.get("provider_post_id"))[:200],
+                        str(item.get("captured_date") or captured_date)[:10],
+                        item.get("impressions"),
+                        item.get("views"),
+                        item.get("likes"),
+                        item.get("comments"),
+                        item.get("shares"),
+                        item.get("saves"),
+                        float(item.get("score") if item.get("score") is not None else 0.2),
+                        json.dumps(item.get("raw") or {}, ensure_ascii=False)[:4000],
+                        _clean(item.get("source"))[:80],
+                        _clean(item.get("error"))[:500],
+                    ),
+                )
+            conn.commit()
 
     def finish_delivery(
         self,

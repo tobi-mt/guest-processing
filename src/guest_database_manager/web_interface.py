@@ -1359,11 +1359,47 @@ class GuestWebService:
         """Return decrypted first-party Bluesky credentials when connected."""
         return self._first_party_account_credentials("bluesky")
 
-    @staticmethod
-    def _render_platform_short_video(platform: str, slides: list[Dict[str, Any]]) -> bytes:
-        """Render the same animated vertical short format used for YouTube Shorts."""
+    def _render_platform_short_video(
+        self, episode_id: int, platform: str, slides: list[Dict[str, Any]]
+    ) -> bytes:
+        """Render and cache the animated vertical Short video once per unique artwork set."""
         video_size = tuple(media_pack(platform).get("video_size") or (1080, 1920))
-        return render_pack_short(slides, size=video_size)
+        digest = hashlib.sha256()
+        digest.update(f"{platform}:{video_size[0]}x{video_size[1]}:short-v1".encode("utf-8"))
+        for slide in slides:
+            png = slide.get("png") or b""
+            digest.update(len(png).to_bytes(8, "big"))
+            digest.update(bytes(png))
+        cache_key = digest.hexdigest()[:24]
+        cache_base = Path(
+            os.environ.get("MIRROR_TALK_SHORT_VIDEO_CACHE_DIR", "").strip()
+            or (Path(self.db_path).parent / "short_video_cache")
+        )
+        db_scope = hashlib.sha256(str(Path(self.db_path).resolve()).encode("utf-8")).hexdigest()[:16]
+        cache_root = cache_base / db_scope
+        cache_path = cache_root / f"{platform}-{video_size[0]}x{video_size[1]}-{cache_key}.mp4"
+        try:
+            if cache_path.is_file() and cache_path.stat().st_size > 0:
+                return cache_path.read_bytes()
+        except OSError:
+            pass
+        video = render_pack_short(slides, size=video_size)
+        try:
+            cache_root.mkdir(parents=True, exist_ok=True)
+            temporary = cache_root / f".{cache_path.stem}.{os.getpid()}.{id(slides)}.part"
+            temporary.write_bytes(video)
+            temporary.replace(cache_path)
+            cached = sorted(
+                cache_root.glob("*.mp4"), key=lambda item: item.stat().st_mtime, reverse=True
+            )
+            for old in cached[200:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return video
 
     def _direct_social_publish(
         self,
@@ -1424,7 +1460,7 @@ class GuestWebService:
         )
         youtube_video = b""
         if platform == "youtube":
-            youtube_video = self._render_platform_short_video("youtube", slides)
+            youtube_video = self._render_platform_short_video(episode_id, "youtube", slides)
         youtube_app = self.provider_apps.get("youtube") if platform == "youtube" else None
         youtube_title = ""
         if platform == "youtube":
@@ -1688,10 +1724,12 @@ class GuestWebService:
                     raise PublisherError(
                         f"Connect the Mirror Talk {normalized.upper()} channel in Buffer before publishing."
                     )
-                slides = self.content_amplification.publish_slides(episode_id, normalized)
+                slides = self.content_amplification.publish_slides(
+                    episode_id, "youtube" if normalized == "tiktok" else normalized
+                )
                 body = validate_publish_payload(normalized, body, slides)
                 if normalized == "tiktok":
-                    video = self._render_platform_short_video(normalized, slides)
+                    video = self._render_platform_short_video(episode_id, normalized, slides)
                     result = buffer_client.create_post(normalized, body, videos=[video])
                 else:
                     result = buffer_client.create_post(
@@ -1974,12 +2012,15 @@ class GuestWebService:
                                     provider_post_id = str(result.get("provider_post_id") or "")
                                     provider_permalink = str(result.get("provider_permalink") or "")
                                 elif has_buffer:
+                                    episode_id = int(post["episode_id"])
                                     slides = self.content_amplification.publish_slides(
-                                        int(post["episode_id"]), platform, experiment=experiment
+                                        episode_id,
+                                        "youtube" if platform == "tiktok" else platform,
+                                        experiment=experiment,
                                     )
                                     caption = validate_publish_payload(platform, caption, slides)
                                     if platform == "tiktok":
-                                        video = self._render_platform_short_video(platform, slides)
+                                        video = self._render_platform_short_video(episode_id, platform, slides)
                                         result = buffer_client.create_post(
                                             platform,
                                             caption,
@@ -2313,6 +2354,10 @@ class GuestWebService:
                 except Exception:
                     logger.exception("Social Studio public link refresh failed")
                 try:
+                    self.social_studio.recover_stale_sending_posts(limit=50)
+                except Exception:
+                    logger.exception("Social Studio stale sending recovery failed")
+                try:
                     if self._first_party_account_credentials("linkedin"):
                         self.social_studio.release_holds("linkedin")
                         self.content_amplification.release_holds("linkedin")
@@ -2551,117 +2596,222 @@ class GuestWebService:
         self.social_studio.mark_handed_off(post_id, reference=f"make:{post_id}")
         return True
 
-    def _refresh_social_metrics(self) -> int:
-        """Measure posted clips across connected first-party channels and feed the loop."""
-        measured = 0
-        accounts = {
-            account["platform"]: account for account in self.social_accounts.list()
-            if account["platform"] in {
-                "bluesky", "youtube", "facebook", "instagram", "threads",
-            } and account["status"] == "connected"
+    def _normalized_metric_counts(self, raw: Dict[str, Any]) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        aliases = {
+            "likes": "likes",
+            "comments": "comments",
+            "replies": "comments",
+            "shares": "shares",
+            "reposts": "shares",
+            "saves": "saves",
+            "impressions": "impressions",
+            "impressions_unique": "impressions",
+            "views": "views",
+            "plays": "views",
         }
-        if not accounts:
-            return 0
-        bluesky = (
-            BlueskyPublisher(self.social_accounts.credentials(int(accounts["bluesky"]["id"])))
-            if "bluesky" in accounts else None
-        )
-        youtube = None
-        if "youtube" in accounts:
+        for key, target in aliases.items():
+            if key not in raw or raw.get(key) is None:
+                continue
+            try:
+                value = max(0, int(raw.get(key) or 0))
+            except (TypeError, ValueError):
+                continue
+            if target in counts:
+                counts[target] = max(counts[target], value)
+            else:
+                counts[target] = value
+        return counts
+
+    def _fetch_clip_metrics(
+        self,
+        target: Dict[str, Any],
+        accounts: Dict[str, Dict[int, Dict[str, Any]]],
+        buffer_client: Any,
+    ) -> Dict[str, Any]:
+        platform = str(target.get("platform") or "").lower()
+        provider = str(target.get("provider") or platform).lower()
+        provider_post_id = str(target.get("provider_post_id") or "")
+        if not provider_post_id:
+            raise PublisherError("A provider post id is required to read metrics.")
+        if provider == "buffer" or (platform in {"x", "tiktok"} and not accounts.get(platform)):
+            if not buffer_client:
+                raise PublisherError("Buffer credentials are not configured for metrics.")
+            return buffer_client.get_post_metrics(provider_post_id)
+        platform_accounts = accounts.get(platform) or {}
+        account = platform_accounts.get(int(target.get("account_id") or 0))
+        if not account and target.get("account_id") and platform_accounts:
+            account = platform_accounts.get(int(target["account_id"]))
+        if not account and platform_accounts:
+            account = next(iter(platform_accounts.values()))
+        if not account:
+            raise PublisherError(f"No connected {platform} account can read metrics.")
+        credentials = account["credentials"]
+        if platform == "bluesky":
+            return BlueskyPublisher(credentials).metrics(provider_post_id)
+        if platform == "youtube":
             app = self.provider_apps.get("youtube")
-            if app:
-                youtube = YouTubePublisher(
-                    self.social_accounts.credentials(int(accounts["youtube"]["id"])), app=app
-                )
-        facebook = (
-            FacebookPublisher(self.social_accounts.credentials(int(accounts["facebook"]["id"])))
-            if "facebook" in accounts else None
-        )
-        instagram = (
-            InstagramPublisher(self.social_accounts.credentials(int(accounts["instagram"]["id"])))
-            if "instagram" in accounts else None
-        )
-        threads = (
-            ThreadsPublisher(self.social_accounts.credentials(int(accounts["threads"]["id"])))
-            if "threads" in accounts else None
-        )
+            if not app:
+                raise PublisherError("YouTube app credentials are not configured.")
+            return YouTubePublisher(credentials, app=app).metrics(provider_post_id)
+        if platform == "facebook":
+            return FacebookPublisher(credentials).metrics(provider_post_id)
+        if platform == "instagram":
+            return InstagramPublisher(credentials).metrics(provider_post_id)
+        if platform == "threads":
+            return ThreadsPublisher(credentials).metrics(provider_post_id)
+        if platform == "linkedin":
+            return LinkedInPublisher(credentials).metrics(provider_post_id)
+        if platform in {"x", "tiktok"} and buffer_client:
+            return buffer_client.get_post_metrics(provider_post_id)
+        raise PublisherError(f"Metrics are not available for {platform}.")
+
+    def _refresh_social_metrics(self) -> int:
+        """Measure every connected clip delivery and feed the timing loop."""
+        accounts: Dict[str, Dict[int, Dict[str, Any]]] = {}
+        for account in self.social_accounts.list():
+            platform = str(account.get("platform") or "").lower()
+            if platform not in {
+                "bluesky", "youtube", "facebook", "instagram", "threads",
+                "linkedin", "x", "tiktok",
+            } or account.get("status") != "connected":
+                continue
+            try:
+                credentials = self.social_accounts.credentials(int(account["id"]))
+            except Exception:
+                continue
+            accounts.setdefault(platform, {})[int(account["id"])] = {
+                "id": int(account["id"]),
+                "account_label": str(account.get("account_label") or ""),
+                "credentials": credentials,
+            }
+        buffer_client = self._buffer_social_client()
+        if not accounts and not buffer_client:
+            return 0
         with connect_database(self.db_path) as tz_conn:
-            local_tz = audience_timezone(tz_conn)
+            platform_timezones = {
+                platform: audience_timezone(tz_conn, platform)
+                for platform in (
+                    "bluesky", "youtube", "facebook", "instagram", "threads",
+                    "linkedin", "x", "tiktok",
+                )
+            }
+            local_tz = platform_timezones.get("bluesky") or audience_timezone(tz_conn)
+        measured = 0
         for post in self.social_studio.posts_needing_metrics(limit=10):
+            post_id = int(post["id"])
             platform = str(post.get("platform") or "").lower()
             provider_id = str(post.get("provider_post_id") or "")
-            signal_meta: Dict[str, Any] = {}
-            try:
-                if platform == "bluesky" and bluesky:
-                    counts = bluesky.metrics(provider_id)
-                    interactions = counts["likes"] * 3 + counts["reposts"] * 5 + counts["replies"] * 2
-                    extra = {
-                        "likes": counts["likes"], "comments": counts["replies"],
-                        "shares": counts["reposts"] + counts.get("quotes", 0),
-                    }
-                    score = min(2.0, 0.2 + interactions / 25.0)
-                elif platform == "youtube" and youtube:
-                    raw = youtube.metrics(provider_id)
-                    counts = {"likes": raw["likes"], "reposts": 0, "replies": raw["comments"]}
-                    interactions = raw["likes"] * 3 + raw["comments"] * 2 + raw["views"] / 50.0
-                    extra = {"views": raw["views"], "likes": raw["likes"], "comments": raw["comments"]}
-                    score = min(2.0, 0.2 + interactions / 25.0)
-                elif platform in {"facebook", "instagram", "threads"}:
-                    publisher = {"facebook": facebook, "instagram": instagram, "threads": threads}.get(platform)
-                    if not publisher:
+            deliveries = self.social_studio.list_post_deliveries(post_id)
+            targets: list[Dict[str, Any]] = []
+            if deliveries:
+                for delivery in deliveries:
+                    if delivery.get("status") != "posted":
                         continue
-                    raw = publisher.metrics(provider_id)
-                    metrics_map = {k: int(v) for k, v in raw.items() if v is not None}
-                    counts = {
-                        "likes": int(metrics_map.get("likes") or 0),
-                        "reposts": int(metrics_map.get("shares") or 0),
-                        "replies": int(metrics_map.get("comments") or 0),
-                    }
-                    extra = metrics_map
-                    score = social_engagement_score(metrics_map)
-                else:
-                    continue
-            except PublisherError:
+                    delivery_provider_id = str(delivery.get("provider_post_id") or "")
+                    if not delivery_provider_id:
+                        continue
+                    targets.append({
+                        "delivery_id": int(delivery["id"]),
+                        "account_id": int(delivery.get("account_id") or 0),
+                        "account_label": str(delivery.get("account_label") or ""),
+                        "provider": str(delivery.get("provider") or platform).lower(),
+                        "provider_post_id": delivery_provider_id,
+                        "platform": platform,
+                    })
+            elif provider_id:
+                platform_accounts = accounts.get(platform) or {}
+                first_account = next(iter(platform_accounts.values()), None)
+                targets.append({
+                    "delivery_id": None,
+                    "account_id": int(first_account["id"]) if first_account else 0,
+                    "account_label": str(first_account["account_label"]) if first_account else (
+                        "Buffer" if str(post.get("provider") or "") == "buffer" else ""
+                    ),
+                    "provider": str(post.get("provider") or platform).lower(),
+                    "provider_post_id": provider_id,
+                    "platform": platform,
+                })
+            if not targets:
                 continue
-            signal_meta = {"measured": True, **extra}
+            totals = {"likes": 0, "comments": 0, "shares": 0, "saves": 0, "impressions": 0, "views": 0}
+            metric_rows: list[Dict[str, Any]] = []
+            for target in targets:
+                try:
+                    raw = self._fetch_clip_metrics(target, accounts, buffer_client)
+                except PublisherError as exc:
+                    metric_rows.append({
+                        **target,
+                        "score": 0.2,
+                        "raw": {},
+                        "error": str(exc)[:500],
+                        "source": target["provider"],
+                    })
+                    continue
+                counts = self._normalized_metric_counts(raw)
+                if not counts:
+                    continue
+                score = social_engagement_score(counts)
+                for key in totals:
+                    totals[key] += int(counts.get(key) or 0)
+                metric_rows.append({
+                    "delivery_id": target["delivery_id"],
+                    "account_id": target["account_id"],
+                    "account_label": target["account_label"],
+                    "platform": platform,
+                    "provider": target["provider"],
+                    "provider_post_id": target["provider_post_id"],
+                    "impressions": counts.get("impressions"),
+                    "views": counts.get("views"),
+                    "likes": counts.get("likes"),
+                    "comments": counts.get("comments"),
+                    "shares": counts.get("shares"),
+                    "saves": counts.get("saves"),
+                    "score": score,
+                    "raw": raw,
+                    "source": target["provider"],
+                    "error": "",
+                })
+            if metric_rows:
+                self.social_studio.record_delivery_metrics(post_id, metric_rows)
+            if not any(not row.get("error") and row.get("raw") for row in metric_rows):
+                continue
+            score = social_engagement_score(totals)
+            self.social_studio.record_metrics(
+                post_id,
+                likes=totals["likes"],
+                reposts=totals["shares"],
+                replies=totals["comments"],
+                score=score,
+            )
             sent_at = str(post.get("sent_at") or "")
             try:
                 posted_at = datetime.fromisoformat(sent_at).replace(tzinfo=timezone.utc)
             except ValueError:
                 posted_at = datetime.now(timezone.utc)
-            self.social_studio.record_metrics(
-                int(post["id"]),
-                likes=counts["likes"],
-                reposts=counts["reposts"],
-                replies=counts["replies"],
-                score=score,
-            )
             if not post.get("slot_learned_at"):
-                # Feed the timing model exactly once per published post so daily
-                # metric refreshes cannot masquerade as independent samples.
                 self.social_ingest.learn_from_post(
-                    platform=str(post["platform"]), posted_at=posted_at, score=score
+                    platform=platform, posted_at=posted_at, score=score
                 )
-                local = posted_at.astimezone(local_tz)
+                local = posted_at.astimezone(platform_timezones.get(platform, local_tz))
                 self.growth_loops.record_signal(
                     domain="social",
                     entity_type="social_post",
-                    entity_id=int(post["id"]),
+                    entity_id=post_id,
                     metric="score",
                     value=score,
-                    arm=f"{post['platform']}|{local.weekday()}|{local.hour}",
-                    source=str(post["platform"]),
+                    arm=f"{platform}|{local.weekday()}|{local.hour}",
+                    source=platform,
                     meta={
+                        "measured": True,
                         "style": str(post.get("experiment_arm") or "default"),
                         "experiment_arm": str(post.get("experiment_arm") or ""),
-                        **signal_meta,
+                        **totals,
                     },
                 )
-                self.social_studio.mark_slot_learned(int(post["id"]))
+                self.social_studio.mark_slot_learned(post_id)
             measured += 1
         if measured:
-            # Re-derive slots from independent observations so timezone evidence,
-            # amplification clicks, and refreshed metrics stay in one coherent model.
             self.social_ingest.rebuild_slot_model_from_posts()
         return measured
 
@@ -2995,6 +3145,21 @@ class GuestWebService:
             provider_post_id=str(result.get("provider_post_id") or ""),
             provider_permalink=str(result.get("provider_permalink") or ""),
             provider="buffer",
+        )
+        self.social_studio.record_post_deliveries(
+            int(post["id"]),
+            [{
+                "account_id": 0,
+                "platform": platform,
+                "account_label": "Buffer",
+                "provider": "buffer",
+                "provider_post_id": str(result.get("provider_post_id") or ""),
+                "provider_permalink": str(result.get("provider_permalink") or ""),
+                "status": "posted",
+                "error": "",
+                "attempts": 1,
+                "next_attempt_at": None,
+            }],
         )
         self.social_media.delete_post(post_id)
         if not self.social_studio.clip_has_pending_posts(clip_id):
@@ -12285,7 +12450,9 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 episode_id = int(query.get("episode", "0"))
             except (TypeError, ValueError):
                 episode_id = 0
-            if event not in {"listen_click", "follow_click", "subscribe_click"} or episode_id <= 0:
+            if event not in {
+                "listen_click", "follow_click", "subscribe_click", "player_play", "share_click",
+            } or episode_id <= 0:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid funnel link"})
                 return
             record = self.service.content_amplification.episode_record(episode_id)
@@ -14943,6 +15110,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             "/api/social/schedule-window",
             "/api/social/clips/import",
             "/api/social/posts/cancel",
+            "/api/social/deliveries/retry",
         }:
             if not self._enforce_dashboard_security(required_role="operator", require_csrf=True):
                 return
@@ -14960,6 +15128,15 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                         raise SocialStudioError("A valid post id is required.")
                     self.service.social_studio.cancel_post(post_id, actor=actor)
                     result = {"cancelled": post_id}
+                elif self.path == "/api/social/deliveries/retry":
+                    post_id = int(payload.get("post_id") or 0)
+                    if post_id <= 0:
+                        raise SocialStudioError("A valid post id is required.")
+                    raw_account = payload.get("account_id")
+                    account_id = int(raw_account) if raw_account not in (None, "") else None
+                    result = self.service.social_studio.retry_delivery(
+                        post_id, account_id=account_id
+                    )
                 elif self.path == "/api/social/schedule-window":
                     platforms = payload.get("platforms") or list(ACTIVE_SOCIAL_PLATFORMS)
                     start_raw = _normalize_text(payload.get("start_date"))
@@ -16743,7 +16920,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             return "viewer"
         if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
-            "/api/social/posts/cancel", "/api/social/accounts", "/api/social/ingest",
+            "/api/social/posts/cancel", "/api/social/deliveries/retry",
+            "/api/social/accounts", "/api/social/ingest",
             "/api/growth/cycle", "/api/growth/experiments/ensure",
             "/api/system/catalog/reconcile",
             "/api/system/metadata-hygiene/apply"}:

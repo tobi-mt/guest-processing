@@ -598,13 +598,22 @@ def test_instagram_clip_partial_failure_retries_only_the_failed_account(temp_db,
     assert by_label["@thereelconvos"]["attempts"] == 1
     assert service.social_media.exists(clip_id)
 
+    recent_iso = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
     with temp_db._connect() as conn:
         conn.execute(
             """UPDATE social_clip_post_deliveries
-               SET next_attempt_at='2000-01-01T00:00:00+00:00'
-               WHERE status='failed'"""
+               SET next_attempt_at=?
+               WHERE status='failed'""",
+            (recent_iso,),
         )
         conn.commit()
+    assert len(studio.due_failed_deliveries()) == 1
+    queue_row = next(row for row in studio.library()["queue"] if int(row["id"]) == int(post["id"]))
+    failed_delivery = next(item for item in queue_row["deliveries"] if item["status"] == "failed")
+    assert failed_delivery["account_label"] == "@thereelconvos"
+    queued = studio.retry_delivery(int(post["id"]), account_id=int(failed_delivery["account_id"]))
+    assert queued["queued"] == 1
+    assert len(studio.due_failed_deliveries()) == 1
     fail_second["enabled"] = False
     calls.clear()
     service._retry_failed_clip_deliveries()
@@ -612,3 +621,55 @@ def test_instagram_clip_partial_failure_retries_only_the_failed_account(temp_db,
     deliveries = studio.list_post_deliveries(int(post["id"]))
     assert all(item["status"] == "posted" for item in deliveries)
     assert not service.social_media.exists(clip_id)
+
+
+def test_stale_sending_clip_posts_are_recovered_with_a_bounded_retry(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [{
+            "source_filename": "GD - Stale.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Stale clip",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_stale",
+        }],
+        actor="test",
+    )
+    clip_id = studio.library()["clips"][0]["id"]
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, attempts,
+                idempotency_key, next_attempt_at)
+               VALUES (?, 'threads', 'Recover me', '2026-12-23T09:00:00+00:00', 'sending', 1,
+                       'stale-1', '2026-12-23T09:15:00+00:00')""",
+            (clip_id,),
+        )
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, attempts,
+                idempotency_key, next_attempt_at)
+               VALUES (?, 'threads', 'Exhausted', '2026-12-23T09:00:00+00:00', 'sending', 3,
+                       'stale-3', '2026-12-23T09:15:00+00:00')""",
+            (clip_id,),
+        )
+        conn.commit()
+    assert studio.recover_stale_sending_posts(limit=10) == 2
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        rows = {
+            row["idempotency_key"]: dict(row)
+            for row in conn.execute(
+                "SELECT idempotency_key, status, last_error, next_attempt_at FROM social_clip_posts"
+            ).fetchall()
+        }
+    assert rows["stale-1"]["status"] == "scheduled"
+    assert "retrying safely" in rows["stale-1"]["last_error"]
+    assert rows["stale-3"]["status"] == "failed"
+    assert "interrupted" in rows["stale-3"]["last_error"].lower()
+    assert rows["stale-3"]["next_attempt_at"] is None

@@ -1367,8 +1367,18 @@ class ContentAmplification:
         digest = int(
             hashlib.sha256(f"{name}:{episode_id}:{day}".encode("utf-8")).hexdigest()[:8], 16
         )
+        exploration_pct = 15
+        try:
+            with connect_database(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT exploration_rate FROM growth_loops WHERE name='social_timing'"
+                ).fetchone()
+            if row and row[0] is not None:
+                exploration_pct = max(0, min(100, int(round(float(row[0]) * 100))))
+        except Exception:
+            exploration_pct = 15
         preferred = self._preferred_arm(name)
-        if preferred in arms and digest % 100 < 85:
+        if preferred in arms and digest % 100 < 100 - exploration_pct:
             return preferred
         return arms[digest % len(arms)]
 
@@ -1772,8 +1782,8 @@ class ContentAmplification:
                 """SELECT * FROM amplification_posts
                    WHERE status = 'queued'
                      AND COALESCE(provider_status, '') != 'STEP_UP'
-                     AND (next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)
-                     AND (scheduled_for IS NULL OR scheduled_for <= CURRENT_TIMESTAMP)
+                     AND (next_attempt_at IS NULL OR datetime(next_attempt_at) <= CURRENT_TIMESTAMP)
+                     AND (scheduled_for IS NULL OR datetime(scheduled_for) <= CURRENT_TIMESTAMP)
                    ORDER BY id LIMIT ?""",
                 (max(1, int(limit)),),
             ).fetchall()
@@ -1797,7 +1807,7 @@ class ContentAmplification:
             rows = conn.execute(
                 """SELECT id, attempts FROM amplification_posts
                    WHERE status = 'sending'
-                     AND (next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)
+                     AND (next_attempt_at IS NULL OR datetime(next_attempt_at) <= CURRENT_TIMESTAMP)
                    ORDER BY id LIMIT ?""",
                 (max(1, int(limit)),),
             ).fetchall()
@@ -1929,7 +1939,8 @@ class ContentAmplification:
                    JOIN amplification_posts p ON p.id = d.post_id
                    WHERE d.status = 'failed'
                      AND p.status = 'sent'
-                     AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= CURRENT_TIMESTAMP)
+                     AND (d.next_attempt_at IS NULL
+                          OR datetime(d.next_attempt_at) <= CURRENT_TIMESTAMP)
                    ORDER BY d.id LIMIT ?""",
                 (max(1, int(limit)),),
             ).fetchall()

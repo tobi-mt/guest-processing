@@ -459,3 +459,212 @@ def test_tiktok_amplification_posts_the_animated_short_video(temp_db, monkeypatc
     assert kwargs["videos"] == [b"fake-tiktok-short-mp4"]
     assert "images" not in kwargs
     assert "link in bio" in body.lower()
+
+
+def test_instagram_publish_reel_surfaces_meta_error_detail(monkeypatch):
+    import pytest
+
+    from guest_database_manager import social_providers
+    from guest_database_manager.social_providers import InstagramPublisher, PublisherError
+
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        if url.endswith("/media"):
+            return FakeResponse({"id": "container-1"})
+        if url.endswith("/media_publish"):
+            return FakeResponse({
+                "error": {
+                    "message": "Media publish failed",
+                    "error_user_msg": "This account cannot publish right now.",
+                    "code": 9007,
+                    "error_subcode": 2207052,
+                }
+            }, status=400)
+        raise AssertionError(url)
+
+    def fake_get(url, **kwargs):
+        return FakeResponse({"status_code": "FINISHED"})
+
+    monkeypatch.setattr(social_providers.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(social_providers.requests, "post", fake_post)
+    monkeypatch.setattr(social_providers.requests, "get", fake_get)
+    publisher = InstagramPublisher({"ig_user_id": "17841400001", "page_token": "token"})
+    with pytest.raises(PublisherError) as excinfo:
+        publisher.publish_reel(video_url="https://go.mirrortalkpodcast.com/media/clip.mp4", caption="Caption")
+    message = str(excinfo.value)
+    assert "HTTP 400" in message
+    assert "Media publish failed" in message
+    assert "code 9007/2207052" in message
+
+
+def test_buffer_publisher_reads_and_normalizes_post_metrics(monkeypatch):
+    from guest_database_manager.buffer_social import BufferPublisher
+
+    def fake_post(url, **kwargs):
+        assert url == "https://api.buffer.com"
+        query = kwargs["json"]["query"]
+        assert "BufferPostMetrics" in query
+        return FakeResponse({"data": {"post": {
+            "id": "buf-post-1",
+            "metricsUpdatedAt": "2026-12-24T10:00:00Z",
+            "metrics": [
+                {"name": "Impressions", "type": "impressions", "unit": "count", "value": 120},
+                {"name": "Likes", "type": "likes", "unit": "count", "value": 9},
+                {"name": "Replies", "type": "comments", "unit": "count", "value": 2},
+                {"name": "Reposts", "type": "shares", "unit": "count", "value": 3},
+                {"name": "Video Views", "type": "views", "unit": "count", "value": 80},
+            ],
+        }}})
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    publisher = BufferPublisher({"organization_id": "org-1", "api_key": "buffer-key"})
+    metrics = publisher.get_post_metrics("buf-post-1")
+    assert metrics["impressions"] == 120
+    assert metrics["likes"] == 9
+    assert metrics["comments"] == 2
+    assert metrics["shares"] == 3
+    assert metrics["views"] == 80
+    assert metrics["metrics_updated_at"] == "2026-12-24T10:00:00Z"
+
+
+def test_metrics_refresh_collects_per_account_deliveries_and_all_providers(temp_db, monkeypatch):
+    from guest_database_manager.db_connection import connect_database
+    from guest_database_manager.social_providers import InstagramPublisher, LinkedInPublisher
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "metrics-delivery-key")
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.com")
+    service = GuestWebService(temp_db.db_path)
+    ig_main = service.social_accounts.save(
+        platform="instagram", account_label="@mirrortalk.podcast", username="17841400001",
+        credentials={"ig_user_id": "17841400001", "page_id": "page", "page_token": "token-1"},
+    )
+    ig_second = service.social_accounts.save(
+        platform="instagram", account_label="@thereelconvos", username="17841400002",
+        credentials={"ig_user_id": "17841400002", "page_id": "page", "page_token": "token-2"},
+    )
+    service.social_accounts.save(
+        platform="linkedin", account_label="Mirror Talk Company Page", username="123",
+        credentials={"access_token": "li-token", "author_urn": "urn:li:organization:123"},
+    )
+    episode = service.create_episode({
+        "guest_name": "Metrics Guest", "episode_title": "Metrics Episode",
+        "release_status": "released", "production_status": "released",
+    })
+    studio = service.social_studio
+    studio.import_clips(
+        [
+            {"source_filename": f"MG - Clip {index}.mp4", "initials": "MG", "guest_name": "Metrics Guest",
+             "episode_id": episode["id"], "topic": f"Metric {index}", "duration_seconds": 40,
+             "bundle_upload_id": f"u_m_{index}"}
+            for index in range(1, 4)
+        ],
+        actor="test",
+    )
+    clip_ids = [int(clip["id"]) for clip in studio.library()["clips"]]
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, idempotency_key,
+                provider, provider_post_id, sent_at)
+               VALUES (?, 'instagram', 'Instagram caption', '2026-12-23T09:00:00+00:00',
+                       'posted', 'metrics-ig', 'instagram', 'ig-primary-media',
+                       datetime('now', '-2 days'))""",
+            (clip_ids[0],),
+        )
+        ig_post_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, idempotency_key,
+                provider, provider_post_id, sent_at)
+               VALUES (?, 'x', 'X clip caption', '2026-12-23T09:00:00+00:00',
+                       'posted', 'metrics-x', 'buffer', 'buffer-x-post',
+                       datetime('now', '-2 days'))""",
+            (clip_ids[1],),
+        )
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, idempotency_key,
+                provider, provider_post_id, sent_at)
+               VALUES (?, 'linkedin', 'LinkedIn clip caption', '2026-12-23T09:00:00+00:00',
+                       'posted', 'metrics-li', 'linkedin', 'urn:li:share:9',
+                       datetime('now', '-2 days'))""",
+            (clip_ids[2],),
+        )
+        conn.commit()
+    studio.record_post_deliveries(ig_post_id, [
+        {"account_id": ig_main["id"], "platform": "instagram", "account_label": "@mirrortalk.podcast",
+         "provider": "instagram", "provider_post_id": "media-main", "provider_permalink": "https://instagram.com/reel/main/",
+         "status": "posted", "attempts": 1},
+        {"account_id": ig_second["id"], "platform": "instagram", "account_label": "@thereelconvos",
+         "provider": "instagram", "provider_post_id": "media-second", "provider_permalink": "https://instagram.com/reel/second/",
+         "status": "posted", "attempts": 1},
+    ])
+
+    def fake_ig_metrics(self, media_id):
+        if media_id == "media-main":
+            return {"likes": 10, "comments": 2, "shares": 1, "views": 100, "saves": 3}
+        return {"likes": 4, "comments": 0, "shares": 0, "views": 50, "saves": 1}
+
+    class FakeBufferMetrics:
+        def get_post_metrics(self, post_id):
+            assert post_id == "buffer-x-post"
+            return {"likes": 3, "comments": 1, "shares": 2, "views": 40}
+
+    monkeypatch.setattr(InstagramPublisher, "metrics", fake_ig_metrics)
+    monkeypatch.setattr(LinkedInPublisher, "metrics", lambda self, post_id: {"likes": 5, "comments": 1})
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: FakeBufferMetrics())
+
+    assert service._refresh_social_metrics() >= 3
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        ig_deliveries = conn.execute(
+            """SELECT account_id, likes, comments, shares, views, score, error
+               FROM social_clip_delivery_metrics
+               WHERE clip_post_id=? ORDER BY account_id""",
+            (ig_post_id,),
+        ).fetchall()
+        assert len(ig_deliveries) == 2
+        assert {int(row["account_id"]) for row in ig_deliveries} == {int(ig_main["id"]), int(ig_second["id"])}
+        ig_post = conn.execute(
+            "SELECT metric_likes, metric_replies, metric_reposts, metric_score FROM social_clip_posts WHERE id=?",
+            (ig_post_id,),
+        ).fetchone()
+        assert int(ig_post["metric_likes"]) == 14
+        assert int(ig_post["metric_replies"]) == 2
+        assert int(ig_post["metric_reposts"]) == 1
+        assert float(ig_post["metric_score"]) > 0.2
+        source_rows = conn.execute(
+            """SELECT platform, provider, likes, comments, shares, views
+               FROM social_clip_delivery_metrics
+               WHERE clip_post_id != ? ORDER BY platform""",
+            (ig_post_id,),
+        ).fetchall()
+        by_platform = {row["platform"]: row for row in source_rows}
+        assert by_platform["x"]["provider"] == "buffer"
+        assert int(by_platform["x"]["likes"]) == 3
+        assert int(by_platform["x"]["views"]) == 40
+        assert by_platform["linkedin"]["provider"] == "linkedin"
+        assert int(by_platform["linkedin"]["likes"]) == 5
+
+
+def test_short_video_rendering_is_cached_for_identical_slides(temp_db, monkeypatch):
+    from guest_database_manager import web_interface
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    calls = []
+
+    def fake_render(slides, *, size):
+        calls.append((len(slides), tuple(size)))
+        return b"fake-short-video-mp4"
+
+    monkeypatch.setattr(web_interface, "render_pack_short", fake_render)
+    slides = [{"png": b"slide-one"}, {"png": b"slide-two"}]
+    first = service._render_platform_short_video(999, "tiktok", slides)
+    second = service._render_platform_short_video(999, "tiktok", slides)
+    assert first == second == b"fake-short-video-mp4"
+    assert calls == [(2, (1080, 1920))]

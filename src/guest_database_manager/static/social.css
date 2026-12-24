@@ -1486,3 +1486,51 @@
     transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease, transform 140ms ease;
   }
 }
+
+.queue-deliveries {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.delivery-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 246, 236, 0.16);
+  background: rgba(255, 246, 236, 0.06);
+  color: #efe0d3;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.delivery-chip.posted {
+  border-color: rgba(99, 206, 155, 0.34);
+  background: rgba(99, 206, 155, 0.12);
+  color: #b9f1d3;
+}
+
+.delivery-chip.failed {
+  border-color: rgba(255, 115, 115, 0.45);
+  background: rgba(255, 115, 115, 0.14);
+  color: #ffd0d0;
+}
+
+.queue-retry-button {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 120, 70, 0.45);
+  background: rgba(255, 120, 70, 0.14);
+  color: #ffd4bf;
+  font-size: 11.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.queue-retry-button:hover { background: rgba(255, 120, 70, 0.24); }
+.queue-retry-button:disabled { opacity: 0.55; cursor: wait; }

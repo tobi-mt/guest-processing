@@ -4,17 +4,22 @@
   const audio = document.querySelector("[data-episode-audio]");
   const playerCard = document.querySelector("[data-player]");
 
+  function sendTrack(url) {
+    const target = url || "";
+    if (!target) return;
+    try {
+      fetch(target, { keepalive: true, headers: { Accept: "application/json" } }).catch(function () {});
+    } catch (error) {
+      // Playback and sharing must never depend on analytics.
+    }
+  }
+
   function trackListen(once) {
     if (!audio) return;
-    const url = audio.getAttribute("data-track") || "";
-    if (!url) return;
     if (once && audio.dataset.tracked === "1") return;
     audio.dataset.tracked = "1";
-    try {
-      fetch(url, { keepalive: true, headers: { Accept: "application/json" } }).catch(function () {});
-    } catch (error) {
-      // Playback must never depend on analytics.
-    }
+    sendTrack(audio.getAttribute("data-track"));
+    sendTrack(audio.getAttribute("data-play-track"));
   }
 
   function formatTime(seconds) {
@@ -158,6 +163,7 @@
       const original = button.querySelector("span");
       const originalLabel = original ? original.textContent : "";
       function success() {
+        sendTrack(button.getAttribute("data-track"));
         button.classList.add("is-copied");
         if (original) original.textContent = "Copied!";
         setCopyStatus("Episode link copied to your clipboard.");
@@ -179,10 +185,23 @@
     });
   });
 
+  document.querySelectorAll("a[data-track]").forEach(function (link) {
+    link.addEventListener("click", function () {
+      sendTrack(link.getAttribute("data-track"));
+    });
+  });
+
+  document.querySelectorAll("form[data-subscribe-track]").forEach(function (form) {
+    form.addEventListener("submit", function () {
+      sendTrack(form.getAttribute("data-subscribe-track"));
+    });
+  });
+
   const nativeShare = document.querySelector("[data-native-share]");
   if (nativeShare && navigator.share) {
     nativeShare.hidden = false;
     nativeShare.addEventListener("click", function () {
+      sendTrack(nativeShare.getAttribute("data-track"));
       const url = nativeShare.getAttribute("data-share-url") || window.location.href;
       const title = nativeShare.getAttribute("data-share-title") || document.title;
       navigator.share({ title: title, text: nativeShare.getAttribute("data-share-text") || title, url: url }).catch(function () {});

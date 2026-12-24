@@ -36,7 +36,7 @@ BOT_UA_PATTERN = re.compile(
 
 EVENT_TYPES = (
     "click", "landing_view", "listen_click", "follow_click",
-    "subscribe_click", "email_signup",
+    "subscribe_click", "email_signup", "player_play", "share_click",
 )
 
 PLATFORM_FALLBACKS = {
@@ -284,6 +284,8 @@ class FunnelStore:
         listens = totals["listen_click"]["unique_valid"]
         follows = totals["follow_click"]["unique_valid"]
         signups = totals["email_signup"]["unique_valid"]
+        player_plays = totals["player_play"]["unique_valid"]
+        shares = totals["share_click"]["unique_valid"]
 
         def rate(numerator: int, denominator: int) -> Optional[float]:
             if denominator <= 0:
@@ -301,6 +303,8 @@ class FunnelStore:
                 "landing_to_listen_click": rate(listens, views),
                 "landing_to_follow_click": rate(follows, views),
                 "landing_to_email_signup": rate(signups, views),
+                "landing_to_player_play": rate(player_plays, views),
+                "landing_to_share_click": rate(shares, views),
             },
             "note": (
                 "Unique, bot-filtered first-party events only. Email addresses are never "
@@ -395,10 +399,21 @@ def render_listen_page(
     }
     if resolved_campaign:
         primary_params["campaign"] = resolved_campaign
+    def tracking_link(event_name: str, target: str, platform: str = "landing") -> str:
+        params = {
+            "event": event_name,
+            "episode": episode_id,
+            "platform": platform,
+            "target": target,
+            "respond": "json",
+        }
+        if resolved_campaign:
+            params["campaign"] = resolved_campaign
+        return "/go?" + urlencode(params)
+
     primary = "/go?" + urlencode(primary_params)
-    track_url = "/go?" + urlencode({
-        **primary_params, "target": "player", "respond": "json",
-    })
+    track_url = tracking_link("listen_click", "player")
+    play_track_url = tracking_link("player_play", "player")
     canonical_episode = plain_line(episode_url)
     spotify_episode = bool(
         re.match(r"^https://open\.spotify\.com/(?:intl-[a-z]{2}/)?episode/", canonical_episode)
@@ -422,44 +437,53 @@ def render_listen_page(
             "X",
             "Share on X",
             "https://twitter.com/intent/tweet?" + urlencode({"text": share_text, "url": canonical_page}),
+            "share_x",
         ),
         (
             "Facebook",
             "Share on Facebook",
             "https://www.facebook.com/sharer/sharer.php?" + encoded_url,
+            "share_facebook",
         ),
         (
             "LinkedIn",
             "Share on LinkedIn",
             "https://www.linkedin.com/sharing/share-offsite/?" + encoded_url,
+            "share_linkedin",
         ),
         (
             "WhatsApp",
             "Share on WhatsApp",
             "https://wa.me/?" + urlencode({"text": f"{share_text} {canonical_page}"}),
+            "share_whatsapp",
         ),
         (
             "Email",
             "Share by email",
             "mailto:?" + urlencode({"subject": share_title, "body": f"{share_text}\n\n{canonical_page}"}),
+            "share_email",
         ),
     )
     share_buttons = "".join(
         f'<a class="share-button" href="{html_escape(href, quote=True)}"'
+        + f' data-track="{html_escape(tracking_link("share_click", key), quote=True)}"'
         + (' target="_blank" rel="noopener noreferrer"' if href.startswith("http") else "")
         + f">{html_escape(label)}</a>"
-        for label, _aria, href in share_links
+        for label, _aria, href, key in share_links
     )
     copy_block = (
         '<button class="share-button" type="button" data-copy-url="'
         + html_escape(canonical_page, quote=True)
+        + '" data-track="'
+        + html_escape(tracking_link("share_click", "copy_link"), quote=True)
         + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9h10v11H9V9Zm-4 2V4h10v2H7v5H5Z"/></svg><span>Copy link</span></button>'
     )
     native_share = (
         f'<button class="share-button" type="button" data-native-share hidden '
         f'data-share-url="{html_escape(canonical_page, quote=True)}" '
         f'data-share-title="{html_escape(share_title, quote=True)}" '
-        f'data-share-text="{html_escape(share_text, quote=True)}">'
+        f'data-share-text="{html_escape(share_text, quote=True)}" '
+        f'data-track="{html_escape(tracking_link("share_click", "native_share"), quote=True)}">'
         '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 7 8h3v7h4V8h3l-5-5Zm-7 13v4h14v-4h-2v2H7v-2H5Z"/></svg>'
         "<span>Share…</span></button>"
     )
@@ -518,7 +542,7 @@ def render_listen_page(
         )
         player_html = f"""
       <div class="player-wrap">
-        <audio class="native-audio" data-episode-audio controls preload="metadata" src="{html_escape(audio_url, quote=True)}" data-track="{html_escape(track_url, quote=True)}">
+        <audio class="native-audio" data-episode-audio controls preload="metadata" src="{html_escape(audio_url, quote=True)}" data-track="{html_escape(track_url, quote=True)}" data-play-track="{html_escape(play_track_url, quote=True)}">
           Your browser cannot play audio here. <a href="{html_escape(primary, quote=True)}">Listen to this episode</a>.
         </audio>
         <div class="player-card" data-player hidden>
@@ -652,7 +676,7 @@ def render_listen_page(
       <h2 id="subscribe-title">Never miss a conversation</h2>
       <p>Get new Mirror Talk episodes and thoughtful notes by email. No spam; unsubscribe any time.</p>
     </div>
-    <form class="subscribe-form" method="post" action="/api/newsletter/subscribe">
+    <form class="subscribe-form" method="post" action="/api/newsletter/subscribe" data-subscribe-track="{html_escape(tracking_link('subscribe_click', 'listen_form', platform='email'), quote=True)}">
       <input type="hidden" name="episode_id" value="{episode_id}">
       <input type="hidden" name="source" value="listen-page">
       {f'<input type="hidden" name="cta_arm" value="{html_escape(resolved_cta_arm, quote=True)}">' if resolved_cta_arm else ''}
@@ -670,6 +694,6 @@ def render_listen_page(
     <a href="https://mirrortalkpodcast.com/" target="_blank" rel="noopener">mirrortalkpodcast.com</a>
   </footer>
 </main>
-<script src="/static/listen.js?v=20261223.6" defer></script>
+<script src="/static/listen.js?v=20261224.1" defer></script>
 </body>
 </html>"""

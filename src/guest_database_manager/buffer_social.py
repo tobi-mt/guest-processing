@@ -59,15 +59,26 @@ class BufferPublisher:
         }
 
     def _graphql(self, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        try:
-            response = requests.post(
-                BUFFER_GRAPHQL_URL,
-                headers=self._headers(),
-                json={"query": query, "variables": variables or {}},
-                timeout=60,
-            )
-        except requests.RequestException as exc:
-            raise PublisherError("Buffer could not be reached.") from exc
+        response = None
+        for attempt in range(2):
+            try:
+                response = requests.post(
+                    BUFFER_GRAPHQL_URL,
+                    headers=self._headers(),
+                    json={"query": query, "variables": variables or {}},
+                    timeout=60,
+                )
+            except requests.RequestException as exc:
+                raise PublisherError("Buffer could not be reached.") from exc
+            if response.status_code != 429 or attempt == 1:
+                break
+            retry_after = 1
+            try:
+                retry_after = max(1, min(8, int(float(response.headers.get("Retry-After") or 1))))
+            except (TypeError, ValueError):
+                retry_after = 1
+            time.sleep(retry_after)
+        assert response is not None
         if response.status_code == 401:
             raise PublisherError("Buffer rejected the API key (HTTP 401).")
         if response.status_code == 429:
@@ -267,6 +278,56 @@ class BufferPublisher:
             if state == "failed":
                 raise PublisherError("Buffer could not process the video.")
         raise PublisherError("Buffer did not finish downloading the video in time.")
+
+    def get_post_metrics(self, post_id: str) -> Dict[str, Any]:
+        """Read Buffer's network metrics for a sent post and normalize common counters."""
+        post_id = _text(post_id)
+        if not post_id:
+            raise PublisherError("A Buffer post id is required to read metrics.")
+        data = self._graphql(
+            """query BufferPostMetrics($input: PostInput!) {
+                 post(input: $input) {
+                   id metricsUpdatedAt
+                   metrics { name type unit value }
+                 }
+               }""",
+            {"input": {"id": post_id}},
+        )
+        post = data.get("post") or {}
+        if not _text(post.get("id")):
+            raise PublisherError("Buffer did not return the requested post metrics.")
+        metrics: Dict[str, Any] = {}
+        raw: Dict[str, float] = {}
+        for item in post.get("metrics") or []:
+            if not isinstance(item, dict):
+                continue
+            name = _text(item.get("name"))
+            metric_type = _text(item.get("type"))
+            try:
+                value = float(item.get("value") or 0)
+            except (TypeError, ValueError):
+                continue
+            raw[name or metric_type or "metric"] = value
+            label = f"{name} {metric_type}".casefold()
+            key = ""
+            if any(token in label for token in ("like", "reaction", "favorite")):
+                key = "likes"
+            elif any(token in label for token in ("comment", "reply")):
+                key = "comments"
+            elif any(token in label for token in ("share", "repost", "retweet")):
+                key = "shares"
+            elif any(token in label for token in ("save", "bookmark")):
+                key = "saves"
+            elif any(token in label for token in ("view", "play", "video")):
+                key = "views"
+            elif any(token in label for token in ("impression", "reach")):
+                key = "impressions"
+            if key:
+                metrics[key] = max(0, int(round(value)))
+        if raw:
+            metrics["raw"] = raw
+        metrics["metrics_updated_at"] = _text(post.get("metricsUpdatedAt"))
+        return metrics
 
     def get_post(self, post_id: str) -> Dict[str, Any]:
         """Read a Buffer post's current publishing state."""

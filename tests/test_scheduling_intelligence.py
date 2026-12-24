@@ -482,3 +482,86 @@ def test_social_timing_api_reports_model_provenance(monkeypatch, temp_db):
         assert {item["platform"] for item in payload["platforms"]} >= {"bluesky", "youtube", "instagram"}
         assert all(item["source"] in {"weekday_learned", "platform_learned", "prior"} for item in payload["platforms"])
         assert all("week_ahead" in item for item in payload["platforms"])
+
+
+def test_slot_model_recency_weights_newer_posts_without_losing_raw_samples(temp_db):
+    from guest_database_manager.social_studio import SocialStudio
+
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    old_time = now - timedelta(days=210)
+    studio = SocialStudio(temp_db.db_path)
+    episode_id, _ = temp_db.upsert_episode({
+        "guest_name": "Recency Guest", "episode_title": "Recency",
+        "release_date": "2026-12-01", "release_status": "released",
+    })
+    studio.import_clips(
+        [{
+            "source_filename": "RG - Recency.mp4", "initials": "RG", "guest_name": "Recency Guest",
+            "episode_id": episode_id, "topic": "Recency", "duration_seconds": 40,
+            "bundle_upload_id": "u_recency",
+        }],
+        actor="test",
+    )
+    clip_id = int(studio.library()["clips"][0]["id"])
+    with connect_database(temp_db.db_path) as conn:
+        for key, sent_at, score in (
+            ("recency-old", old_time.isoformat(), 0.2),
+            ("recency-new", now.isoformat(), 2.0),
+        ):
+            conn.execute(
+                """INSERT INTO social_clip_posts
+                   (clip_id, platform, text, scheduled_for, status, idempotency_key,
+                    provider_post_id, sent_at, metric_score, metrics_at)
+                   VALUES (?, 'bluesky', 'Caption', ?, 'posted', ?, 'at://post',
+                           ?, ?, CURRENT_TIMESTAMP)""",
+                (clip_id, sent_at, key, sent_at, score),
+            )
+        conn.commit()
+        rebuilt = rebuild_slot_model(conn, tz=timezone.utc)
+        row = conn.execute(
+            """SELECT learned, samples, effective_samples FROM social_time_slots
+               WHERE platform='bluesky'"""
+        ).fetchone()
+    assert rebuilt["observations"] == 2
+    assert row[1] == 2
+    assert 0.5 < float(row[2]) < 2.0
+    # Simple average would be 1.1; recency weighting pulls toward the fresh 2.0.
+    assert float(row[0]) > 1.6
+
+
+def test_choose_best_slot_uses_daypart_fallback_when_exact_hours_are_sparse(temp_db):
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT INTO social_time_slots (platform, weekday, hour, prior, learned, samples)
+               VALUES ('bluesky', 0, 9, 1.0, 1.8, 2)"""
+        )
+        conn.execute(
+            """INSERT INTO social_time_slots (platform, weekday, hour, prior, learned, samples)
+               VALUES ('bluesky', 0, 10, 1.0, 1.9, 2)"""
+        )
+        conn.commit()
+        choice = choose_best_slot(conn, "bluesky", date(2026, 12, 15))
+    assert choice["source"] == "daypart_learned"
+    assert choice["hierarchy"] == "daypart:morning"
+    assert choice["hour"] == 10
+    assert choice["samples"] == 4
+
+
+def test_platform_timezone_override_is_isolated_to_that_platform(temp_db, monkeypatch):
+    from guest_database_manager.scheduling_intelligence import audience_timezone, timing_insights
+
+    monkeypatch.delenv(AUDIENCE_TZ_ENV, raising=False)
+    monkeypatch.setenv("MIRROR_TALK_AUDIENCE_TZ_TIKTOK", "Asia/Tokyo")
+    _add_country_evidence(temp_db)
+    with connect_database(temp_db.db_path) as conn:
+        assert str(audience_timezone(conn)) == "America/New_York"
+        assert str(audience_timezone(conn, "tiktok")) == "Asia/Tokyo"
+        tiktok_profile = audience_profile(conn, "tiktok")
+        instagram_profile = audience_profile(conn, "instagram")
+        insights = timing_insights(conn, platforms=["tiktok", "instagram"])
+    assert tiktok_profile["source"] == "platform_environment"
+    assert tiktok_profile["timezone"] == "Asia/Tokyo"
+    assert instagram_profile["timezone"] == "America/New_York"
+    by_platform = {item["platform"]: item for item in insights["platforms"]}
+    assert by_platform["tiktok"]["timezone"] == "Asia/Tokyo"
+    assert by_platform["instagram"]["timezone"] == "America/New_York"

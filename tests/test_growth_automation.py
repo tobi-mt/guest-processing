@@ -761,3 +761,47 @@ def test_listen_page_uses_rss_cover_audio_fallback_and_share_metadata(temp_db):
     assert "with Richard G. Riccardi" in html
     csp = response.headers["Content-Security-Policy"]
     assert "style-src 'self' 'unsafe-inline'" in csp
+
+
+def test_listen_page_tracks_player_plays_share_clicks_and_subscribe_intent(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(service)
+    with temp_db._connect() as conn:
+        conn.execute(
+            "UPDATE episodes SET audio_enclosure_url=? WHERE id=?",
+            ("https://anchor.fm/s/test/podcast/play/1/episode.mp3", episode["id"]),
+        )
+        conn.commit()
+    browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36"
+    with running_server(temp_db.db_path) as base_url:
+        session = requests.Session()
+        session.headers["User-Agent"] = browser
+        landing = session.get(f"{base_url}/listen/{episode['id']}", timeout=10)
+        html = landing.text
+        assert "data-play-track=" in html
+        assert "event=player_play" in html
+        assert "event=share_click" in html
+        assert "data-subscribe-track=" in html
+        assert "event=subscribe_click" in html
+        for event, target in (
+            ("player_play", "player"),
+            ("share_click", "copy_link"),
+            ("share_click", "share_x"),
+            ("subscribe_click", "listen_form"),
+        ):
+            response = session.get(
+                f"{base_url}/go",
+                params={
+                    "event": event, "episode": episode["id"], "platform": "landing",
+                    "target": target, "respond": "json",
+                },
+                timeout=10,
+            )
+            assert response.status_code == 200
+            assert response.json() == {"ok": True}
+    summary = service.funnel.summary()
+    assert summary["events"]["player_play"]["unique_valid"] == 1
+    assert summary["events"]["share_click"]["unique_valid"] == 2
+    assert summary["events"]["subscribe_click"]["unique_valid"] == 1
+    assert "landing_to_player_play" in summary["conversion_rates_pct"]
+    assert "landing_to_share_click" in summary["conversion_rates_pct"]

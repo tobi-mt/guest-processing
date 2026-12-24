@@ -215,3 +215,178 @@ def test_social_timing_logs_arm_preference_after_minimum_measured_samples(temp_d
     )
     assert decision["loop"] == "social_timing"
     assert decision["after"]["preferred"] == "curiosity"
+
+
+def test_social_timing_reverts_a_preference_when_another_arm_clearly_wins(temp_db):
+    import json as _json
+    from guest_database_manager.db_connection import connect_database
+
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            "UPDATE growth_loops SET settings_json=? WHERE name='social_timing'",
+            (_json.dumps({"preferred_arms": {"copy_arm": "curiosity"}}),),
+        )
+        conn.commit()
+    for index in range(4):
+        loops.record_signal(
+            domain="social", entity_type="amplification_post", entity_id=index, metric="score",
+            value=0.5, arm="bluesky|1|10", source="meta_graph",
+            meta={"measured": True, "copy_arm": "curiosity"},
+        )
+        loops.record_signal(
+            domain="social", entity_type="amplification_post", entity_id=index + 10, metric="score",
+            value=1.2, arm="bluesky|1|10", source="meta_graph",
+            meta={"measured": True, "copy_arm": "editorial"},
+        )
+    result = loops.run_cycle()
+    social = next(item for item in result["results"] if item["loop"] == "social_timing")
+    assert social["preferred_arms"]["copy_arm"] == "editorial"
+    overview = loops.overview()
+    reverted = next(
+        (item for item in overview["recent_decisions"]
+         if item["action"] == "experiment_arm_preference_reverted"),
+        None,
+    )
+    assert reverted is not None
+    assert reverted["before"]["preferred"] == "curiosity"
+    assert reverted["after"]["preferred"] == "editorial"
+
+
+def test_amplification_loop_turns_click_to_listen_conversion_into_a_decision(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    episode_id, _ = temp_db.upsert_episode({
+        "guest_name": "Funnel Guest", "episode_title": "Funnel",
+        "release_date": "2026-12-20", "release_status": "released",
+    })
+    with connect_database(temp_db.db_path) as conn:
+        for platform, clicks, listens in (("threads", 20, 12), ("facebook", 20, 2)):
+            campaign = f"amplify_episode_{episode_id}"
+            for index in range(clicks):
+                conn.execute(
+                    """INSERT INTO amplification_clicks
+                       (episode_id, platform, campaign, destination, clicked_at,
+                        is_bot, is_unique)
+                       VALUES (?, ?, ?, 'https://example.com/listen', CURRENT_TIMESTAMP, 0, 1)""",
+                    (episode_id, platform, campaign),
+                )
+                conn.execute(
+                    """INSERT INTO funnel_events
+                       (event_type, episode_id, platform, campaign, target, visitor_hash,
+                        is_bot, is_unique)
+                       VALUES ('landing_view', ?, ?, ?, '', ?, 0, 1)""",
+                    (episode_id, platform, campaign, f"{platform}-{index}"),
+                )
+            for index in range(listens):
+                conn.execute(
+                    """INSERT INTO funnel_events
+                       (event_type, episode_id, platform, campaign, target, visitor_hash,
+                        is_bot, is_unique)
+                       VALUES ('listen_click', ?, ?, ?, 'player', ?, 0, 1)""",
+                    (episode_id, platform, campaign, f"{platform}-listen-{index}"),
+                )
+        conn.commit()
+    result = loops.run_cycle()
+    amplification = next(item for item in result["results"] if item["loop"] == "amplification")
+    assert amplification["status"] == "ok"
+    assert amplification["decisions"] >= 1
+    assert amplification["platform_rates"]["threads"]["listen_rate_pct"] == 60.0
+    assert amplification["platform_rates"]["facebook"]["listen_rate_pct"] == 10.0
+    overview = loops.overview()
+    decision = next(
+        item for item in overview["recent_decisions"]
+        if item["action"] == "platform_conversion_preference"
+    )
+    assert decision["after"]["preferred"] == "threads"
+    assert decision["after"]["deprioritized"] == "facebook"
+
+
+def test_alerts_surface_failed_deliveries_queue_and_blocked_posts(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    loops = GrowthLoops(temp_db.db_path)
+    episode_id, _ = temp_db.upsert_episode({
+        "guest_name": "Alert Guest", "episode_title": "Alert",
+        "release_date": "2026-12-20", "release_status": "released",
+    })
+    with connect_database(temp_db.db_path) as conn:
+        clip_id = conn.execute(
+            """INSERT INTO social_clips
+               (source_filename, initials, guest_name, episode_id, topic, duration_seconds,
+                status, review_status)
+               VALUES ('AG - Alert.mp4', 'AG', 'Alert Guest', ?, 'Alert', 30, 'ready', 'ok')""",
+            (episode_id,),
+        ).lastrowid
+        post_id = conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, idempotency_key, last_error)
+               VALUES (?, 'instagram', 'Caption', CURRENT_TIMESTAMP, 'failed', 'alert-failed',
+                       'Publishing was interrupted')""",
+            (clip_id,),
+        ).lastrowid
+        conn.execute(
+            """INSERT INTO social_clip_post_deliveries
+               (clip_post_id, account_id, platform, account_label, status, error, attempts)
+               VALUES (?, 99, 'instagram', '@thereelconvos', 'failed',
+                       'Buffer rate limit reached; retry later.', 1)""",
+            (post_id,),
+        )
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, idempotency_key, status, provider_status)
+               VALUES (?, 'linkedin', ?, 'Held', 'alert-held', 'queued', 'HELD')""",
+            (episode_id, f"amplify_episode_{episode_id}"),
+        )
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, idempotency_key, status, provider_status)
+               VALUES (?, 'substack', ?, 'Step up', 'alert-stepup', 'queued', 'STEP_UP')""",
+            (episode_id, f"amplify_episode_{episode_id}"),
+        )
+        conn.commit()
+    types = {alert["type"] for alert in loops.overview()["alerts"]}
+    assert {"delivery_failed", "queue_failure", "publishing_blocked", "provider_rate_limited"}.issubset(types)
+
+
+def test_cta_experiment_reads_signup_outcomes_from_funnel_events(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    episode_id, _ = temp_db.upsert_episode({
+        "guest_name": "CTA Guest", "episode_title": "CTA",
+        "release_date": "2026-12-20", "release_status": "released",
+    })
+    with connect_database(temp_db.db_path) as conn:
+        for index, arm in enumerate(
+            ["listen_only"] * 4 + ["subscribe_alerts"] * 4
+        ):
+            conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, idempotency_key, status,
+                    provider_status, cta_arm, sent_at)
+                   VALUES (?, 'threads', ?, 'Caption', ?, 'sent', 'POSTED', ?,
+                           datetime('now', '-1 hour'))""",
+                (episode_id, f"amplify_episode_{episode_id}", f"cta-{index}", arm),
+            )
+        for index in range(2):
+            conn.execute(
+                """INSERT INTO funnel_events
+                   (event_type, episode_id, platform, campaign, target, visitor_hash,
+                    is_bot, is_unique, metadata_json)
+                   VALUES ('email_signup', ?, 'email', ?, 'listen-page', ?, 0, 1, ?)""",
+                (
+                    episode_id, f"amplify_episode_{episode_id}", f"visitor-{index}",
+                    '{"cta_arm": "subscribe_alerts", "subscriber_new": true}',
+                ),
+            )
+        conn.commit()
+    result = loops.run_cycle()
+    social = next(item for item in result["results"] if item["loop"] == "social_timing")
+    assert social["cta_experiment"]["signups"]["subscribe_alerts"] == 2
+    assert social["cta_experiment"]["exposures"] == {"listen_only": 4, "subscribe_alerts": 4}
+    assert social["preferred_arms"]["cta_arm"] == "subscribe_alerts"

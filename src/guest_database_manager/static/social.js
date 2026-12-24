@@ -510,6 +510,17 @@
       const link = post.provider_permalink
         ? `<a class="inline-link" href="${escape(post.provider_permalink)}" target="_blank" rel="noopener">View post</a>`
         : '';
+      const deliveries = Array.isArray(post.deliveries) ? post.deliveries : [];
+      const deliveryHtml = deliveries.length
+        ? `<div class="queue-deliveries">${deliveries.map((delivery) => {
+          const failed = delivery.status === 'failed';
+          const label = delivery.account_label || (delivery.provider === 'buffer' ? 'Buffer' : 'Account');
+          const retry = failed && delivery.account_id !== null && delivery.account_id !== undefined
+            ? `<button class="queue-retry-button" type="button" data-retry-delivery="${post.id}" data-account-id="${delivery.account_id}" title="${escape(delivery.error || 'Retry this account')}">Retry ${escape(label)}</button>`
+            : '';
+          return `<span class="delivery-chip ${failed ? 'failed' : 'posted'}" title="${escape(delivery.error || '')}">${escape(label)} · ${escape(failed ? 'failed' : delivery.status)}</span>${retry}`;
+        }).join('')}</div>`
+        : '';
       const action = post.status === 'scheduled'
         ? `<button class="ghost-button" type="button" data-cancel-post="${post.id}">Cancel</button>`
         : '';
@@ -518,6 +529,7 @@
         <div class="queue-main">
           <div class="queue-heading">${platformMarkHtml(post.platform)}<div><strong>${escape(post.topic || 'Mirror Talk clip')}</strong><small>${escape(post.guest_name || 'Mirror Talk')} · ${escape(platformLabel(post.platform))}</small></div></div>
           <div class="queue-meta"><span class="queue-status ${escape(statusKey)}">${escape(statusLabel)}</span>${link}${note}</div>
+          ${deliveryHtml}
         </div>
         <div class="queue-action">${action}</div>
       </article>`;
@@ -813,8 +825,13 @@
         target.innerHTML = '<p class="empty-state">No timing model data yet.</p>';
         return;
       }
-      const sourceLabel = {weekday_learned: 'Learned by weekday', platform_learned: 'Pooled platform evidence', prior: 'Audience prior'};
-      target.innerHTML = `<p class="field-hint">${escape(payload.evidence_note || '')} · ${escape(payload.timezone || '')}${payload.audience_profile?.note ? ` — ${escape(payload.audience_profile.note)}` : ''} · ${Number(payload.learned_slots || 0)}/${Number(payload.model_rows || 0)} learned slots</p><div class="timing-grid">${platforms.map((item) => `<article class="timing-card"><p class="eyebrow">${escape(labels[item.platform] || item.platform)}</p><h3>${escape(item.local_time || '')} <small>local</small></h3><p class="field-hint">${escape(sourceLabel[item.source] || item.source)} · ${escape(item.confidence)}${Number(item.samples || 0) ? ` · ${Number(item.samples)} measured` : ''}</p><p>${escape(item.reason || '')}</p><details><summary>Next 7 days</summary><ul>${(item.week_ahead || []).map((day) => `<li>${escape(day.date)} · ${escape(day.local_time)} · ${escape(sourceLabel[day.source] || day.source)}</li>`).join('')}</ul></details></article>`).join('')}</div>`;
+      const sourceLabel = {
+        weekday_learned: 'Learned by weekday + adjacent hours',
+        platform_learned: 'Pooled platform evidence',
+        daypart_learned: 'Daypart evidence',
+        prior: 'Audience prior',
+      };
+      target.innerHTML = `<p class="field-hint">${escape(payload.evidence_note || '')} · ${escape(payload.timezone || '')}${payload.audience_profile?.note ? ` — ${escape(payload.audience_profile.note)}` : ''} · ${Number(payload.learned_slots || 0)}/${Number(payload.model_rows || 0)} learned slots</p><div class="timing-grid">${platforms.map((item) => `<article class="timing-card"><p class="eyebrow">${escape(labels[item.platform] || item.platform)}${item.timezone ? ` · ${escape(item.timezone)}` : ''}</p><h3>${escape(item.local_time || '')} <small>local</small></h3><p class="field-hint">${escape(sourceLabel[item.source] || item.source)} · ${escape(item.confidence)}${Number(item.samples || 0) ? ` · ${Number(item.samples)} measured` : ''}${Number(item.effective_samples || 0) ? ` · ${Number(item.effective_samples).toFixed(1)} effective` : ''}</p><p>${escape(item.reason || '')}</p><details><summary>Next 7 days</summary><ul>${(item.week_ahead || []).map((day) => `<li>${escape(day.date)} · ${escape(day.local_time)} · ${escape(sourceLabel[day.source] || day.source)}</li>`).join('')}</ul></details></article>`).join('')}</div>`;
     } catch (error) {
       target.textContent = error.message;
     }
@@ -953,6 +970,25 @@
   });
 
   $('#social-queue').addEventListener('click', async (event) => {
+    const retry = event.target.closest('[data-retry-delivery]');
+    if (retry) {
+      retry.disabled = true;
+      try {
+        const result = await request('/api/social/deliveries/retry', {
+          method: 'POST',
+          body: JSON.stringify({
+            post_id: Number(retry.dataset.retryDelivery),
+            account_id: Number(retry.dataset.accountId),
+          }),
+        });
+        message(`Retry queued for ${Number(result.queued || 1)} account.`, 'success');
+        await load();
+      } catch (error) {
+        retry.disabled = false;
+        message(error.message, 'error');
+      }
+      return;
+    }
     const button = event.target.closest('[data-cancel-post]');
     if (!button) return;
     try {
