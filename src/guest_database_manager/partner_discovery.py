@@ -6,6 +6,7 @@ these independently researched seed signals give the team a safe initial queue.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -91,13 +92,14 @@ DISCOVERY_REGION_EDITIONS: dict[str, dict[str, object]] = {
 }
 
 REGIONAL_QUERY_SPECS: tuple[tuple[str, str], ...] = (
-    ("leading mental health advocate {terms} new book {year}", "public_figure"),
-    ("award-winning author resilience faith memoir {terms} {year}", "public_figure"),
-    ("wellbeing brand mental health campaign partnership {terms} {year}", "brand"),
+    ("mental health advocate new book {terms} {year}", "public_figure"),
+    ("award-winning author {terms} faith memoir {year}", "public_figure"),
+    ("wellness brand mental health campaign partnership {terms} {year}", "brand"),
+    ("mental health charity founder {terms} {year}", "charity"),
 )
 
 REGIONAL_LOOKALIKE_SPECS: tuple[tuple[str, str], ...] = (
-    ("{terms} mental health advocate podcast interview {year}", "public_figure"),
+    ("mental health advocate {terms} podcast interview {year}", "public_figure"),
     ("{terms} wellness brand social impact partnership {year}", "brand"),
 )
 
@@ -119,6 +121,9 @@ DISCOVERY_HIGH_PROFILE_TERMS = (
     "national bestseller", "celebrated", "acclaimed", "renowned", "pioneering",
     "trailblazing", "honorary doctorate", "knighted", "leading expert", "leading voice",
     "leading advocate", "industry leader", "thought leader",
+    "advocate", "founder", "ceo", "chief executive", "professor", "psychologist",
+    "therapist", "counsellor", "counselor", "researcher", "novelist", "journalist",
+    "managing director", "medical director", "executive director", "president", "chair",
 )
 DISCOVERY_TRUSTED_PUBLISHERS = (
     # Global wires and established international outlets
@@ -378,6 +383,67 @@ def fetch_discovery_feed(
     return parse_discovery_feed(raw)
 
 
+DISCOVERY_PROFILE_PATTERNS = (
+    re.compile(
+        r"\b(?:leading|prominent|influential|celebrated|acclaimed|renowned|pioneering|trailblazing|"
+        r"award-winning|best-selling|bestselling|world-renowned|globally recognized)\s+"
+        r"(?:[a-z-]+\s+){0,3}(?:author|advocate|expert|voice|figure|actor|actress|musician|singer|"
+        r"songwriter|athlete|olympian|speaker|founder|ceo|leader|psychologist|therapist|doctor|"
+        r"creator|designer|chef|presenter|journalist|broadcaster)\b",
+        flags=re.I,
+    ),
+)
+DISCOVERY_ANNOUNCEMENT_TERMS = (
+    "announces", "announced", "launches", "launched", "releases", "released",
+    "unveils", "unveiled", "named", "wins", "won", "honored", "honoured", "awarded",
+    "receives", "received", "joins", "joined", "partners", "partnered", "celebrates",
+    "celebrated", "introduces", "introduced", "appoints", "appointed", "publishes",
+    "published", "debuts", "opens",
+)
+NON_NAME_WORDS = {
+    "would", "could", "should", "says", "said", "adds", "add", "needs", "need",
+    "forced", "forces", "announces", "announced", "launches", "launched", "releases",
+    "released", "unveils", "unveiled", "named", "wins", "won", "awarded", "receives",
+    "received", "joins", "joined", "celebrates", "discusses", "talks", "shares",
+    "shared", "opens", "opened", "hosts", "hosted", "introduces", "appointed",
+    "publishes", "published", "ministers", "minister", "government", "refugees",
+    "refugee", "hockey", "fest", "festival", "mental", "campaign", "program",
+    "programme", "initiative", "podcast", "interview", "book", "memoir", "latest",
+    "news", "report", "reports", "update", "live", "watch", "video", "photos",
+    "list", "best", "top", "more", "most", "new", "first", "last", "today", "week",
+    "year", "as", "at", "on", "in", "to", "of", "for", "and", "or", "but", "the",
+    "a", "an", "this", "that", "these", "those", "it", "its", "we", "our", "you",
+    "your", "they", "their", "he", "she", "his", "her", "from", "with", "after",
+    "before", "over", "under", "amid", "against", "into", "about", "by", "is",
+    "are", "was", "were", "be", "been", "being", "has", "have", "had", "do",
+    "does", "did", "not", "no", "yes", "here", "there", "how", "why", "what",
+    "when", "where", "who", "which", "up", "down", "out", "off", "again",
+    "men", "women", "people", "children", "kids", "youth", "students", "families",
+    "patients", "workers", "volunteers", "advocates", "founders", "leaders",
+    "experts", "researchers", "doctors", "therapists", "nurses", "teachers",
+    "parents", "carers", "caregivers", "communities", "charities", "brands",
+    "companies", "organisations", "organizations", "friend", "friends",
+}
+NAME_CONNECTORS = {"of", "the", "and", "for", "&", "de", "la", "van", "von", "da", "di", "du", "el", "al", "bin", "st", "saint"}
+
+
+def _token_is_name_like(token: str, index: int, total: int) -> bool:
+    raw = token.strip(".,'’\"()")
+    if not raw:
+        return False
+    low = raw.casefold()
+    if any(char.isdigit() for char in raw):
+        return False
+    if low in NAME_CONNECTORS:
+        return 0 < index < total - 1
+    if low in NON_NAME_WORDS:
+        return False
+    letters = [char for char in raw if char.isalpha()]
+    if not letters:
+        return False
+    return any(char.isupper() for char in raw) or any(not char.isascii() for char in letters)
+
+
 def extract_candidate_name(title: str) -> str:
     """Conservatively extract the subject name from a discovery headline."""
     import re
@@ -429,11 +495,14 @@ def extract_candidate_name(title: str) -> str:
         "inside", "exclusive", "breaking", "new", "review", "best", "top", "list", "photos", "video",
     }:
         return ""
-    if not (2 <= len(text) <= 80) or not (1 <= len(text.split()) <= 6):
+    if not (2 <= len(text) <= 80) or not (1 <= len(text.split()) <= 5):
         return ""
     if any(term in text.casefold() for term in DISCOVERY_BLOCKED_TERMS):
         return ""
     if not re.search(r"[^\W\d_]", text):
+        return ""
+    tokens = text.split()
+    if not all(_token_is_name_like(token, index, len(tokens)) for index, token in enumerate(tokens)):
         return ""
     return text
 
@@ -460,7 +529,11 @@ def classify_discovery_item(
     if not any(term in title_text for term in DISCOVERY_THEME_TERMS):
         return None, "theme_mismatch"
     publisher_hit = any(term in publisher.casefold() for term in DISCOVERY_TRUSTED_PUBLISHERS)
-    profile_hit = any(term in title_text for term in DISCOVERY_HIGH_PROFILE_TERMS) or publisher_hit
+    profile_hit = (
+        any(term in title_text for term in DISCOVERY_HIGH_PROFILE_TERMS)
+        or any(pattern.search(title_text) for pattern in DISCOVERY_PROFILE_PATTERNS)
+        or (publisher_hit and any(term in title_text for term in DISCOVERY_ANNOUNCEMENT_TERMS))
+    )
     if not profile_hit:
         return None, "not_high_profile"
     published = _parse_published(item.get("published_at"))

@@ -60,13 +60,14 @@ def test_discovery_rotates_across_regions_and_tags_imported_prospects(tmp_path: 
     intelligence = PartnerIntelligence(GuestDatabase(tmp_path / "regions.db"))
     seen_urls: list[str] = []
     counter = {"n": 0}
+    suffixes = ("Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet", "Kilo", "Lima")
 
     def fake_fetch(url: str):
         seen_urls.append(url)
         counter["n"] += 1
         n = counter["n"]
         return [{
-            "title": f"Bestselling author Jane Hope Z{n} announces new memoir on resilience and faith",
+            "title": f"Bestselling author Jane Hope {suffixes[n - 1]} announces new memoir on resilience and faith",
             "link": f"https://news.example/jane-hope-{n}",
             "published_at": _recent_pubdate(1),
             "summary": "The memoir explores faith, family, resilience, and hope.",
@@ -165,3 +166,89 @@ def test_english_first_scoring_accepts_multilingual_evidence_and_regional_source
     assert reason == ""
     assert candidate["candidate_name"] == "Ada Okafor"
     assert extract_candidate_name("अमरा ओकाफोर") == "अमरा ओकाफोर"
+
+
+def test_discovery_rejects_generic_news_headlines_and_fragments():
+    publisher_cases = [
+        ("Bill would add mental health services across Canada", "CBC"),
+        ("Hockey Fest 2026 raises money for mental health programs", "City of Owen Sound"),
+        ("Health ministers say Ottawa needs to fund mental health care", "CTV News"),
+        ("Refugees forced to wait for mental health support", "CBC"),
+        ("As B.C. expands mental health coverage, advocates welcome move", "CBC"),
+    ]
+    for title, publisher in publisher_cases:
+        item = {
+            "title": title,
+            "link": "https://news.example/story",
+            "published_at": _recent_pubdate(1),
+            "publisher": publisher,
+            "summary": "A general news report about mental health services.",
+        }
+        candidate, reason = classify_discovery_item(item, partner_type_hint="public_figure", max_age_days=90)
+        assert candidate is None, (title, reason)
+        assert reason in {"not_high_profile", "no_subject_name"}
+    for fragment in ("Bill would add mental health", "Health ministers say Ottawa needs", "Hockey Fest 2026", "Refugees forced", "As B.C"):
+        assert extract_candidate_name(fragment) == ""
+    # A real regional profile announcement still passes with a proper name.
+    regional = {
+        "title": "Leading mental health advocate Ada Okafor announces new book on resilience and faith",
+        "link": "https://punchng.com/ada-okafor-book",
+        "published_at": _recent_pubdate(2),
+        "publisher": "Premium Times",
+        "summary": "The book focuses on family, hope, and community healing.",
+    }
+    candidate, reason = classify_discovery_item(regional, partner_type_hint="public_figure", max_age_days=90)
+    assert reason == "" and candidate["candidate_name"] == "Ada Okafor"
+
+
+def test_removal_is_limited_to_unreviewed_discovery_only_prospects(tmp_path: Path):
+    intelligence = PartnerIntelligence(GuestDatabase(tmp_path / "removal.db"))
+    item = {
+        "title": "Bestselling author Jane Hope announces new memoir on resilience and faith",
+        "link": "https://news.example/jane-hope-memoir",
+        "published_at": _recent_pubdate(1),
+        "publisher": "Premium Times",
+        "summary": "The memoir explores faith, family, and resilience.",
+    }
+    summary = intelligence.run_discovery_cycle(
+        actor="tester", max_queries=1, max_imports=1, fetcher=lambda url: [item],
+    )
+    assert summary["imported"] == 1
+    imported_id = summary["imports"][0]["prospect_id"]
+    removed = intelligence.remove_unreviewed_discovery_prospects(
+        [imported_id, 999999], actor="tester", reason="false positive",
+    )
+    assert removed["removed_ids"] == [imported_id]
+    assert {item["reason"] for item in removed["skipped"]} == {"not_found"}
+    assert all(prospect["id"] != imported_id for prospect in intelligence.list_prospects())
+    assert intelligence.discovery_status()["item_counts"].get("removed", 0) == 1
+    assert any(
+        event["event_type"] == "prospect_removed"
+        for event in intelligence.database.list_audit_events("partner_prospect", imported_id)
+    )
+
+    manual = intelligence.create_prospect({
+        "organisation_name": "Manual Press", "partner_type": "author_publisher",
+        "research_summary": "A human-entered prospect that must never be removed by discovery cleanup.",
+    }, actor="tester")
+    intelligence.add_evidence(manual["id"], {
+        "source_url": "https://manual.example/about", "source_title": "About",
+        "fact_text": "Manual Press publishes resilience and faith books for communities.",
+    }, actor="tester")
+    refused = intelligence.remove_unreviewed_discovery_prospects([manual["id"]], actor="tester")
+    assert refused["removed_ids"] == []
+    assert refused["skipped"] == [{"id": manual["id"], "reason": "not_unreviewed_discovery_record"}]
+    assert intelligence.get_prospect(manual["id"]) is not None
+
+
+def test_discovery_rejects_possessive_common_noun_candidates():
+    item = {
+        "title": "Friend's injury inspires Pembroke athlete to be mental health advocate",
+        "link": "https://news.example/pembroke-athlete",
+        "published_at": _recent_pubdate(1),
+        "publisher": "The Patriot Ledger",
+        "summary": "The athlete now speaks about mental health and recovery.",
+    }
+    candidate, reason = classify_discovery_item(item, partner_type_hint="public_figure", max_age_days=90)
+    assert candidate is None
+    assert reason == "no_subject_name"

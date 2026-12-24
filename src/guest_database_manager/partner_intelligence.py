@@ -3213,6 +3213,58 @@ class PartnerIntelligence:
             }
         return {"counts": counts, "total": sum(counts.values())}
 
+    def remove_unreviewed_discovery_prospects(
+        self, prospect_ids: List[Any], *, actor: str, reason: str = ""
+    ) -> Dict[str, Any]:
+        """Remove discovery-only research records with no drafts, outcomes, or recipient research."""
+        removed_ids: List[int] = []
+        skipped: List[Dict[str, Any]] = []
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            for prospect_id in sorted({int(value) for value in (prospect_ids or []) if str(value).isdigit()})[:50]:
+                prospect = conn.execute(
+                    "SELECT * FROM partner_prospects WHERE id = ?", (prospect_id,)
+                ).fetchone()
+                if not prospect:
+                    skipped.append({"id": prospect_id, "reason": "not_found"})
+                    continue
+                providers = {
+                    _text(row[0]).lower()
+                    for row in conn.execute(
+                        "SELECT DISTINCT COALESCE(provider, '') FROM partner_evidence WHERE prospect_id = ?",
+                        (prospect_id,),
+                    ).fetchall()
+                }
+                discovery_item = conn.execute(
+                    "SELECT 1 FROM partner_discovery_items WHERE prospect_id = ? AND status = 'imported' LIMIT 1",
+                    (prospect_id,),
+                ).fetchone()
+                protected = any(
+                    conn.execute(sql, (prospect_id,)).fetchone()
+                    for sql in (
+                        "SELECT 1 FROM partner_pitch_drafts WHERE prospect_id = ? LIMIT 1",
+                        "SELECT 1 FROM partner_outreach_outcomes WHERE prospect_id = ? LIMIT 1",
+                        "SELECT 1 FROM partner_contact_research WHERE prospect_id = ? LIMIT 1",
+                        "SELECT 1 FROM partner_inbound_messages WHERE prospect_id = ? LIMIT 1",
+                    )
+                )
+                if protected or not discovery_item or not providers or not providers <= {"discovery_feed"}:
+                    skipped.append({"id": prospect_id, "reason": "not_unreviewed_discovery_record"})
+                    continue
+                conn.execute(
+                    "UPDATE partner_discovery_items SET status = 'removed', prospect_id = NULL WHERE prospect_id = ?",
+                    (prospect_id,),
+                )
+                conn.execute("DELETE FROM partner_prospects WHERE id = ?", (prospect_id,))
+                self.database._append_audit_event_conn(
+                    conn, entity_type="partner_prospect", entity_id=prospect_id,
+                    event_type="prospect_removed", actor=actor, source="partner_intelligence",
+                    before=dict(prospect), after={"reason": _text(reason)[:240]},
+                )
+                removed_ids.append(prospect_id)
+            conn.commit()
+        return {"removed_ids": removed_ids, "removed": len(removed_ids), "skipped": skipped}
+
     def refresh_discovery_queries(self, *, actor: str = "partner-discovery") -> Dict[str, Any]:
         """Ensure fresh current-year and lookalike discovery queries exist; never duplicates."""
         candidates = list(default_discovery_queries())
@@ -3235,7 +3287,13 @@ class PartnerIntelligence:
         except Exception:
             pass
         inserted = 0
+        deactivated = 0
         seen: set[str] = set()
+        current_regional = {
+            _text(item.get("query_text")).casefold()
+            for item in candidates
+            if normalize_region(item.get("region")) not in {"", "global"}
+        }
         with self.database._connect() as conn:
             for item in candidates:
                 query_text = _text(item.get("query_text"))
@@ -3255,17 +3313,29 @@ class PartnerIntelligence:
                     ),
                 )
                 inserted += int(bool(cursor.rowcount))
+            if current_regional:
+                stale_rows = conn.execute(
+                    """SELECT id, query_text FROM partner_discovery_queries
+                       WHERE active = 1 AND source IN ('regional_news_rss', 'regional_lookalike_query')"""
+                ).fetchall()
+                for row in stale_rows:
+                    if _text(row[1]).casefold() not in current_regional:
+                        conn.execute(
+                            "UPDATE partner_discovery_queries SET active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            (int(row[0]),),
+                        )
+                        deactivated += 1
             active = int(conn.execute(
                 "SELECT COUNT(*) FROM partner_discovery_queries WHERE active = 1"
             ).fetchone()[0])
             conn.commit()
-        if inserted:
+        if inserted or deactivated:
             self.database.append_audit_event(
                 entity_type="partner_discovery", entity_id=0, event_type="queries_refreshed",
                 actor=actor, source="partner_intelligence",
-                after={"inserted": inserted, "active_queries": active},
+                after={"inserted": inserted, "deactivated": deactivated, "active_queries": active},
             )
-        return {"inserted": inserted, "active_queries": active}
+        return {"inserted": inserted, "deactivated": deactivated, "active_queries": active}
 
     def discovery_status(self) -> Dict[str, Any]:
         with self.database._connect() as conn:

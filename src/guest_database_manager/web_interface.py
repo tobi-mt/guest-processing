@@ -4191,6 +4191,13 @@ class GuestWebService:
             value = default
         return max(low, min(high, value))
 
+    def remove_partner_discovery_prospects(
+        self, prospect_ids: list[Any], *, actor: str, reason: str = ""
+    ) -> Dict[str, Any]:
+        return self.partner_intelligence.remove_unreviewed_discovery_prospects(
+            prospect_ids, actor=actor, reason=reason
+        )
+
     def run_partner_discovery_cycle(self, *, actor: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         payload = payload or {}
         return self.partner_intelligence.run_discovery_cycle(
@@ -15418,6 +15425,23 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             try:
                 result = self.service.run_partner_discovery_cycle(
                     actor=actor, payload=self._read_json_payload()
+                )
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path == "/api/partners/discovery/remove":
+            payload = self._read_json_payload()
+            prospect_ids = payload.get("prospect_ids") or []
+            if not isinstance(prospect_ids, list):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prospect_ids must be a list."})
+                return
+            actor = str((self._session_claims() or {}).get("sub") or "operator")
+            try:
+                result = self.service.remove_partner_discovery_prospects(
+                    prospect_ids, actor=actor, reason=_normalize_text(payload.get("reason"))
                 )
             except PartnerIntelligenceError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
