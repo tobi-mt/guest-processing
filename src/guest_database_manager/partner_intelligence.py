@@ -16,7 +16,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from html import escape as html_escape, unescape as html_unescape
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from guest_database_manager.database import GuestDatabase
@@ -345,7 +345,9 @@ def _normalise_contact(value: Any) -> str:
 
 def _is_generic_contact_name(value: Any) -> bool:
     name = re.sub(r"\s+", " ", _text(value)).casefold()
-    return not name or name in TEAM_CONTACT_NAMES
+    if not name or name in TEAM_CONTACT_NAMES:
+        return True
+    return bool(re.search(r"\b(team|office|inbox|desk|department|enquiries|enquiry|relations)\b", name))
 
 
 def _is_role_inbox_email(value: Any) -> bool:
@@ -1582,10 +1584,18 @@ class PartnerIntelligence:
         name = re.sub(r"^(?:(?:Dr|Mr|Mrs|Ms|Prof)\.?\s+)", "", name, flags=re.I)
         if not name or _is_generic_contact_name(name):
             return False
-        if any(term in name.casefold() for term in ("press", "publishing", "group", "team", "department", "office", "contact", "privacy", "policy", "terms", "support")):
+        if any(term in name.casefold() for term in (
+            "press", "publishing", "group", "team", "department", "office", "contact",
+            "privacy", "policy", "terms", "support", "founder", "director", "chief",
+            "executive", "manager", "head", "officer", "lead", "president", "chair",
+            "trustee", "board", "partnership", "communications", "marketing", "advisory",
+            "council", "committee", "program", "programme",
+        )):
             return False
         parts = name.split()
         if not 2 <= len(parts) <= 3:
+            return False
+        if any(part.isupper() for part in parts):
             return False
         return all(re.fullmatch(r"[A-Z][A-Za-z'’\-]+", part) for part in parts)
 
@@ -1597,6 +1607,223 @@ class PartnerIntelligence:
         lowered = role.casefold()
         return any(term in lowered for term in ROLE_TITLE_TERMS)
 
+    @staticmethod
+    def _email_role_from_local(local: str) -> str:
+        value = re.sub(r"[^a-z0-9]", "", str(local or "").casefold())
+        if not value:
+            return ""
+        if value.startswith("corporate"):
+            return "Corporate partnerships team"
+        if any(term in value for term in ("press", "media", "journal")):
+            return "Press / media team"
+        if "partner" in value or "collaborat" in value or "sponsor" in value:
+            return "Partnerships team"
+        if any(term in value for term in ("communication", "comms", "publicrelation")):
+            return "Communications team"
+        if "marketing" in value:
+            return "Marketing team"
+        if "fundrais" in value:
+            return "Fundraising team"
+        if "supporter" in value or value in {"friends"}:
+            return "Supporter care team"
+        if value in {"education", "schools", "training"}:
+            return "Education team"
+        if value in {"clinic", "clinical", "counselling", "counseling"}:
+            return "Clinical team"
+        if value in {"donations", "donate", "giving"}:
+            return "Donations team"
+        if value in {"research", "policy", "campaigns", "campaign"}:
+            return f"{value.title()} team"
+        if value in {"orders", "events", "volunteers", "volunteer"}:
+            return f"{value.title()} team"
+        if value in {"wales", "scotland", "ni", "northernireland"}:
+            return f"{'Northern Ireland' if value in {'ni', 'northernireland'} else value.title()} team"
+        if value in {"founder", "cofounder"}:
+            return "Founder"
+        if value in {
+            "hello", "info", "information", "contact", "enquiries", "enquiry", "general",
+            "admin", "office", "reception", "team", "mail", "email", "connect", "support",
+            "help", "ask",
+        }:
+            return "General enquiries"
+        return ""
+
+    @staticmethod
+    def _wordpress_contact_pages(api_root: str, host: str) -> List[tuple[str, str, str]]:
+        """Read a bounded set of WordPress REST pages that may hold public contact details."""
+        pages: List[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        root = _text(api_root).rstrip("/")
+        if not root or not root.startswith(("http://", "https://")):
+            return pages
+        if not root.endswith("/wp/v2/pages"):
+            root = f"{root}/wp/v2/pages"
+        queries = ("contact", "partnerships", "media enquiries", "press", "leadership")
+        for term in queries:
+            if len(pages) >= 8:
+                break
+            url = (
+                f"{root}?search={quote_plus(term)}&per_page=2"
+                "&_fields=link,title,content,excerpt,acf,modified"
+            )
+            try:
+                request = Request(
+                    url,
+                    headers={"User-Agent": "MirrorTalkPartnerResearch/1.0", "Accept": "application/json"},
+                )
+                with urlopen(request, timeout=6) as response:
+                    raw = response.read(600_000).decode("utf-8", errors="ignore")
+                items = json.loads(raw)
+                if not isinstance(items, list):
+                    continue
+            except Exception:
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                link = _text(item.get("link"))
+                parsed = urlparse(link)
+                if (
+                    parsed.scheme not in {"http", "https"}
+                    or (parsed.hostname or "").casefold().removeprefix("www.") != host
+                    or link in seen
+                ):
+                    continue
+                lower_link = link.casefold()
+                if any(term in lower_link for term in (
+                    "sample-page", "hello-world", "privacy-policy", "cookie-policy",
+                    "terms-and-conditions", "terms-of-use", "disclaimer", "wp-login",
+                )):
+                    continue
+                seen.add(link)
+                pieces: List[str] = []
+
+                def collect(value: Any) -> None:
+                    if isinstance(value, dict):
+                        for child in value.values():
+                            collect(child)
+                    elif isinstance(value, list):
+                        for child in value:
+                            collect(child)
+                    elif isinstance(value, str) and len(value.strip()) > 2:
+                        pieces.append(value)
+
+                content = item.get("content")
+                if isinstance(content, dict):
+                    pieces.append(str(content.get("rendered") or ""))
+                excerpt = item.get("excerpt")
+                if isinstance(excerpt, dict):
+                    pieces.append(str(excerpt.get("rendered") or ""))
+                collect(item.get("acf"))
+                fragment = "\n".join(pieces)[:180_000]
+                if not fragment.strip():
+                    continue
+                title_value = item.get("title")
+                title_text = (
+                    title_value.get("rendered", "") if isinstance(title_value, dict) else str(title_value or "")
+                )
+                pages.append((link, fragment, PartnerIntelligence._visible_text(title_text)))
+        return pages
+
+    @staticmethod
+    def _candidate_quality(candidate: Dict[str, Any]) -> tuple:
+        confidence = {"high": 3, "medium": 2, "low": 1}
+        role = _text(candidate.get("role_title")).casefold()
+        role_rank = 2 if any(term in role for term in DECISION_MAKER_ROLE_TERMS) else (
+            1 if role and role not in {"published organisation contact", "published contact", "general enquiries"} else 0
+        )
+        return (
+            1 if candidate.get("selected_at") else 0,
+            confidence.get(_text(candidate.get("confidence")).lower(), 0),
+            1 if _text(candidate.get("contact_name")) else 0,
+            role_rank,
+            1 if _text(candidate.get("provider")).lower() in {"public_web", "first_party_jsonld"} else 0,
+            len(_text(candidate.get("evidence_text"))),
+            int(candidate.get("id") or 0),
+        )
+
+    def _upsert_public_candidate(
+        self,
+        conn: sqlite3.Connection,
+        prospect_id: int,
+        *,
+        contact_name: str,
+        contact_email: str,
+        role_title: str,
+        confidence: str,
+        source_url: str,
+        evidence_text: str,
+    ) -> int:
+        """Consolidate one published email into a single best candidate row."""
+        conn.row_factory = sqlite3.Row
+        rows = [
+            dict(row) for row in conn.execute(
+                """SELECT * FROM partner_contact_candidates
+                   WHERE prospect_id = ? AND lower(trim(contact_email)) = ?""",
+                (prospect_id, contact_email.casefold()),
+            ).fetchall()
+        ]
+        incoming = {
+            "prospect_id": prospect_id,
+            "contact_name": contact_name,
+            "contact_email": contact_email,
+            "role_title": role_title,
+            "confidence": confidence,
+            "source_url": source_url,
+            "evidence_text": evidence_text,
+            "provider": "public_web",
+            "verification_status": "published",
+            "selected_at": None,
+        }
+        if not rows:
+            cursor = conn.execute(
+                """INSERT INTO partner_contact_candidates
+                   (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
+                    evidence_text, provider, verification_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'public_web', 'published')""",
+                (prospect_id, contact_name, contact_email, role_title, confidence, source_url, evidence_text),
+            )
+            return int(bool(cursor.rowcount))
+        winner = max(rows, key=self._candidate_quality)
+        incoming_quality = self._candidate_quality(incoming)
+        winner_quality = self._candidate_quality(winner)
+        merged = dict(winner)
+        if incoming_quality > winner_quality:
+            merged.update({
+                "contact_name": contact_name or _text(winner.get("contact_name")),
+                "role_title": role_title or _text(winner.get("role_title")),
+                "confidence": confidence,
+                "source_url": source_url,
+                "evidence_text": evidence_text,
+                "provider": "public_web",
+            })
+        else:
+            if not _text(winner.get("contact_name")) and _text(contact_name):
+                merged["contact_name"] = contact_name
+            if _text(winner.get("role_title")).casefold() in {
+                "", "published contact", "published organisation contact", "general enquiries",
+            } and role_title:
+                merged["role_title"] = role_title
+        changed = any(str(merged.get(key) or "") != str(winner.get(key) or "") for key in (
+            "contact_name", "role_title", "confidence", "source_url", "evidence_text", "provider",
+        ))
+        conn.execute(
+            """UPDATE partner_contact_candidates
+               SET contact_name = ?, role_title = ?, confidence = ?, source_url = ?,
+                   evidence_text = ?, provider = ?
+               WHERE id = ?""",
+            (
+                merged.get("contact_name") or "", merged.get("role_title") or "",
+                merged.get("confidence") or "medium", merged.get("source_url") or "",
+                merged.get("evidence_text") or "", merged.get("provider") or "public_web",
+                int(winner["id"]),
+            ),
+        )
+        for row in rows:
+            if row["id"] != winner["id"]:
+                conn.execute("DELETE FROM partner_contact_candidates WHERE id = ?", (int(row["id"]),))
+        return 1 if changed or len(rows) > 1 else 0
+
     @classmethod
     def _extract_public_contact_context(cls, page_html: str, email: str) -> tuple[str, str]:
         """Extract a named contact and role only when clearly tied to the published email."""
@@ -1606,11 +1833,14 @@ class PartnerIntelligence:
             return "", ""
         marker = page.casefold().find(email_key)
         if marker >= 0:
-            segment = page[max(0, marker - 1600):marker]
-            headings = list(re.finditer(
-                r"(?is)<(?:h[2-4]|strong|b)[^>]*>\s*([^<]{3,70}?)\s*</(?:h[2-4]|strong|b)>",
-                segment,
-            ))
+            segment = page[max(0, marker - 800):marker]
+            headings = [
+                heading for heading in re.finditer(
+                    r"(?is)<(?:h[2-4]|strong|b)[^>]*>\s*([^<]{3,70}?)\s*</(?:h[2-4]|strong|b)>",
+                    segment,
+                )
+                if marker - (max(0, marker - 800) + heading.end()) <= 500
+            ]
             for heading in reversed(headings):
                 name = cls._visible_text(heading.group(1))
                 if not cls._looks_like_person_name(name):
@@ -1623,8 +1853,6 @@ class PartnerIntelligence:
                 role = cls._visible_text(role_match.group(1)) if role_match else ""
                 if role and cls._looks_like_role(role):
                     return name, role
-                if not role:
-                    return name, "Published contact"
         for raw in re.findall(r"(?is)<script[^>]+type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>", page):
             try:
                 data = json.loads(html_unescape(raw).strip())
@@ -1678,6 +1906,30 @@ class PartnerIntelligence:
                 role, name = candidate.group(1).strip(), candidate.group(2).strip()
                 if cls._looks_like_person_name(name) and cls._looks_like_role(role):
                     return name, role
+        if plain:
+            plain_key = email_key
+            idx = plain.casefold().find(plain_key)
+            if idx >= 0:
+                before = plain[max(0, idx - 220):idx]
+                role_match = re.search(
+                    r"(?:contact|email|e-mail)\s+(founder|co-founder|chief executive|ceo|executive director|director|head of [a-z &]{2,40}|partnerships|press|media)\s*[:：-]?\s*$",
+                    before, flags=re.I,
+                )
+                if role_match:
+                    role_label = role_match.group(1).strip()
+                    role_label = role_label if any(ch.isupper() for ch in role_label[1:]) else role_label.title()
+                    local = email_key.split("@", 1)[0]
+                    generic_locals = {"info", "hello", "contact", "team", "admin", "office", "press", "media", "partnerships", "partners"}
+                    name = local.split(".", 1)[0].title() if re.fullmatch(r"[A-Za-z]{3,18}", local) and local.casefold() not in generic_locals else ""
+                    return name, role_label
+                near = plain[max(0, idx - 110):idx]
+                if re.search(
+                    r"(?:press|media)\s+(?:enquir|inquir|contact|office|request|team|release)|"
+                    r"for\s+(?:press|media|journalists)|journalists?\b|imprensa|prensa|presse|"
+                    r"pressekontakt|pressestelle|medienkontakt",
+                    near, flags=re.I,
+                ):
+                    return "", "Press / media team"
         return "", ""
 
     @staticmethod
@@ -1689,7 +1941,13 @@ class PartnerIntelligence:
         seen_maps: set[str] = set()
         found: List[str] = []
         maps_read = 0
-        while queue and maps_read < 5 and len(found) < 20:
+        strong_terms = (
+            "contact", "get-in-touch", "partner", "press", "media", "newsroom", "team",
+            "people", "leadership", "board", "governance", "trustee", "management",
+            "executive", "our-organisation", "who-we-are", "founder", "staff", "directory",
+            "imprensa", "contato", "prensa", "presse", "kontakt", "contacto",
+        )
+        while queue and maps_read < 4 and len(found) < 12:
             sitemap_url = queue.pop(0)
             if sitemap_url in seen_maps:
                 continue
@@ -1710,7 +1968,7 @@ class PartnerIntelligence:
             locs = [html_unescape(item).strip() for item in re.findall(
                 r"<loc[^>]*>\s*(.*?)\s*</loc>", raw, flags=re.I | re.S
             )]
-            for loc in locs[:150]:
+            for loc in locs[:200]:
                 if not loc.startswith(("http://", "https://")):
                     continue
                 parsed = urlparse(loc)
@@ -1719,29 +1977,34 @@ class PartnerIntelligence:
                     continue
                 lower_path = parsed.path.casefold()
                 if loc.casefold().endswith(".xml") or "sitemap" in lower_path:
-                    if len(queue) < 5 and loc not in seen_maps:
+                    if len(queue) < 4 and loc not in seen_maps and loc not in queue:
                         queue.append(loc)
                     continue
-                if any(term in lower_path for term in (
-                    "contact", "team", "people", "leadership", "partner", "press", "media",
-                    "about", "who-we-are", "staff", "board", "management", "newsroom",
-                    "communications", "expert", "spokes", "ambassador", "directory",
-                )) and loc not in found:
+                if any(term in lower_path for term in strong_terms) and loc not in found:
                     found.append(loc)
-        return found[:20]
+        return found[:12]
 
     @staticmethod
     def _page_contact_links(final_url: str, page_html: str, host: str) -> List[tuple[int, str]]:
         """Find internal contact/people/partnership/press links, promoting likely pages."""
         strong_terms = (
-            "contact", "partner", "team", "people", "leadership", "press", "media", "board",
-            "trustee", "management", "executive", "communications", "newsroom", "spokes",
-            "expert", "staff", "directory", "ambassador", "founder",
+            "contact", "contact-us", "contacto", "contato", "get-in-touch", "partner",
+            "partnership", "team", "people", "our-people", "leadership", "press", "media",
+            "newsroom", "media-centre", "media-center", "board", "directors", "trustee",
+            "governance", "management", "executive", "communications", "spokes", "expert",
+            "staff", "directory", "ambassador", "founder", "who-we-are", "our-organisation",
+            "imprensa", "prensa", "presse", "kontakt", "equipe", "quem-somos",
         )
-        support_terms = ("about", "who-we-are", "who we are", "our-story", "mission", "impact")
+        support_terms = ("about", "our-story", "mission", "impact", "what-we-do", "who we are")
         skip_terms = (
             "/privacy", "/cookie", "/terms", "/login", "/sign-in", "/signup", "/cart",
-            "/checkout", "/donate", "/shop", "/wp-admin", "/account", "/search",
+            "/checkout", "/donate", "/shop", "/wp-admin", "/wp-login", "/wp-json",
+            "/wp-content", "/account", "/search", "/feed", "/tag/", "/category/",
+            "/author/", "/comments", "/share", "/print", "javascript:",
+        )
+        skip_extensions = (
+            ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".zip", ".mp4",
+            ".mp3", ".webm", ".css", ".js", ".xml", ".json", ".doc", ".docx", ".xls", ".xlsx",
         )
         best: Dict[str, tuple[int, str]] = {}
         for match in re.finditer(r"(?is)<a\b[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", page_html):
@@ -1756,24 +2019,29 @@ class PartnerIntelligence:
             if link_host != host:
                 continue
             path = parsed.path.casefold()
-            if any(path.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".zip", ".mp4", ".css", ".js")):
+            if not path or path == "/":
+                continue
+            if any(path.endswith(ext) for ext in skip_extensions):
                 continue
             if any(term in path for term in skip_terms):
                 continue
             anchor = re.sub(r"\s+", " ", html_unescape(re.sub(r"(?s)<[^>]+>", " ", match.group(2) or ""))).strip().casefold()
             haystack = f"{path} {anchor}"
-            if not any(term in haystack for term in strong_terms + support_terms):
+            if any(term in haystack for term in strong_terms):
+                score = 9
+            elif any(term in haystack for term in support_terms):
+                score = 5
+            else:
                 continue
-            score = 3 if any(term in haystack for term in strong_terms) else 1
             key = link.rstrip("/")
             existing = best.get(key)
             if existing is None or score > existing[0]:
                 best[key] = (score, key)
         ranked = sorted(((score, link) for score, link in best.values()), key=lambda item: -item[0])
-        return ranked[:30]
+        return ranked[:18]
 
     def _discover_public_contacts(self, prospect_id: int, website: str, *, actor: str) -> int:
-        """Find published contacts, team/leadership/partnership pages, and retain source evidence."""
+        """Crawl public contact/team/partnership pages and WordPress REST pages for recipients."""
         from urllib.robotparser import RobotFileParser
 
         parsed = urlparse(website)
@@ -1793,29 +2061,46 @@ class PartnerIntelligence:
         queued_keys: set[str] = set()
         sequence = 0
 
-        def enqueue(link: str, score: int) -> None:
+        def add(link: str, score: int) -> None:
             nonlocal sequence
-            clean = link.rstrip("/")
-            if not clean or clean in queued_keys:
+            clean = str(link or "").split("#", 1)[0].strip()
+            if not clean.startswith(("http://", "https://")):
                 return
-            queued_keys.add(clean)
+            parsed_link = urlparse(clean)
+            if parsed_link.scheme not in {"http", "https"}:
+                return
+            if (parsed_link.hostname or "").casefold().removeprefix("www.") != host:
+                return
+            path = parsed_link.path.casefold()
+            if any(path.endswith(ext) for ext in (".jpg", ".png", ".svg", ".pdf", ".zip", ".mp4", ".css", ".js")):
+                return
+            if any(term in path for term in ("/wp-admin", "/wp-login", "/wp-content", "/wp-json", "/login", "/sign-in", "/cart", "/checkout")):
+                return
+            key = clean.rstrip("/") or clean
+            if key in queued_keys:
+                return
+            queued_keys.add(key)
             sequence += 1
             queue.append((-int(score), sequence, clean))
 
-        enqueue(website, 10)
-        for path in (
-            "contact", "contact-us", "about", "about-us", "team", "our-team", "people",
-            "our-people", "leadership", "leadership-team", "partnerships", "partner-with-us",
-            "press", "news", "newsroom", "media", "get-in-touch", "work-with-us",
+        add(website, 12)
+        for path, score in (
+            ("contact", 8), ("contact-us", 8), ("contactus", 8), ("get-in-touch", 8),
+            ("corporate-partnerships", 7), ("partnerships", 7), ("partner-with-us", 7),
+            ("press", 7), ("press-office", 7), ("media", 7), ("media-centre", 7),
+            ("media-center", 7), ("newsroom", 7), ("team", 6), ("our-team", 6),
+            ("people", 6), ("our-people", 6), ("leadership", 6), ("leadership-team", 6),
+            ("board", 6), ("board-of-directors", 6), ("trustees", 6), ("governance", 6),
+            ("our-organisation", 5), ("who-we-are", 5), ("about", 3), ("about-us", 3),
         ):
-            enqueue(urljoin(origin + "/", path), 1)
+            add(urljoin(origin + "/", path), score)
         for sitemap_link in self._sitemap_contact_urls(origin, host):
-            enqueue(sitemap_link, 4)
+            add(sitemap_link, 4)
 
-        max_pages = 24
+        max_pages = 26
         visited: set[str] = set()
-        pages: List[tuple[str, str, str]] = []
-        evidence_added = 0
+        pages: List[Dict[str, Any]] = []
+        wp_api = ""
         while queue and len(visited) < max_pages:
             queue.sort()
             _, _, url = queue.pop(0)
@@ -1837,7 +2122,7 @@ class PartnerIntelligence:
                     },
                 )
                 with urlopen(request, timeout=6) as response:
-                    raw = response.read(400_000)
+                    raw = response.read(450_000)
                     final_url = str(getattr(response, "geturl", lambda: url)() or url)
                 final_parsed = urlparse(final_url)
                 if (final_parsed.hostname or "").casefold().removeprefix("www.") != host:
@@ -1847,158 +2132,448 @@ class PartnerIntelligence:
                 continue
             if not page_html or len(page_html) < 80:
                 continue
+            if not wp_api:
+                wp_match = re.search(
+                    r'<link[^>]+rel=["\']https://api\.w\.org/["\'][^>]+href=["\']([^"\']+)["\']',
+                    page_html, re.I,
+                ) or re.search(
+                    r'<link[^>]+href=["\']([^"\']+)["\'][^>]+rel=["\']https://api\.w\.org/["\']',
+                    page_html, re.I,
+                )
+                if wp_match:
+                    wp_api = html_unescape(wp_match.group(1)).strip()
             title_match = re.search(r"(?is)<title[^>]*>(.*?)</title>", page_html)
             page_title = re.sub(r"\s+", " ", html_unescape(
                 re.sub(r"(?s)<[^>]+>", " ", title_match.group(1) if title_match else "")
             )).strip()
-            pages.append((final_url, page_html, page_title))
-            for score, child in self._page_contact_links(final_url, page_html, host):
-                enqueue(child, score)
             plain = self._visible_text(page_html)
-            if len(plain) >= 80 and evidence_added < 10:
-                fact = self._page_evidence_fact(page_title, plain, page_html)
-                if fact:
-                    try:
-                        self.add_evidence(prospect_id, {
-                            "source_url": final_url,
-                            "source_title": page_title or final_url,
-                            "fact_text": fact,
-                            "provider": "first_party",
-                            "evidence_type": "first_party_profile",
-                            "confidence": "high",
-                        }, actor=actor)
-                        evidence_added += 1
-                    except PartnerIntelligenceError:
-                        pass
+            pages.append({"url": final_url, "html": page_html, "title": page_title, "plain": plain})
+            for score, child in self._page_contact_links(final_url, page_html, host):
+                add(child, score)
 
+        if wp_api:
+            for link, fragment, title in self._wordpress_contact_pages(wp_api, host):
+                page_html = self._normalize_page_html(fragment)
+                plain = self._visible_text(page_html)
+                if plain or "@" in fragment:
+                    pages.append({"url": link, "html": page_html, "title": title or link, "plain": plain})
+
+        def path_rank(url: str) -> int:
+            path = urlparse(url).path.casefold().rstrip("/")
+            if not path:
+                return 0
+            if any(term in path for term in ("contact", "get-in-touch", "contato", "contacto")):
+                return 4
+            if any(term in path for term in (
+                "partner", "press", "media", "newsroom", "team", "people", "leadership",
+                "board", "governance", "trustee", "our-organisation", "who-we-are",
+                "imprensa", "prensa", "presse", "kontakt", "equipe", "quem-somos",
+            )):
+                return 3
+            return 1
+
+        representatives: Dict[str, Dict[str, Any]] = {}
+        for page in pages:
+            plain = re.sub(r"\s+", " ", page.get("plain") or "").strip()
+            if not plain and not _text(page.get("html")):
+                continue
+            page["plain"] = plain
+            fingerprint = plain[:30000] or str(page.get("html") or "")[:30000]
+            content_key = hashlib.sha256(fingerprint.casefold().encode("utf-8")).hexdigest()
+            existing = representatives.get(content_key)
+            if existing is None or (path_rank(page["url"]), -len(page["url"])) > (
+                path_rank(existing["url"]), -len(existing["url"])
+            ):
+                representatives[content_key] = page
+        unique_pages = sorted(
+            representatives.values(), key=lambda item: (-path_rank(item["url"]), len(item["url"]))
+        )
+
+        added = 0
+        seen_facts: set[str] = set()
+        for page in unique_pages:
+            if len(seen_facts) >= 8:
+                break
+            if any(term in page["url"].casefold() for term in (
+                "sample-page", "hello-world", "privacy-policy", "cookie-policy",
+                "terms-and-conditions", "terms-of-use", "disclaimer", "wp-login",
+            )):
+                continue
+            fact = self._page_evidence_fact(page.get("title") or "", page.get("plain") or "", page.get("html") or "")
+            if not fact:
+                continue
+            fact_key = fact.casefold()[:220]
+            if fact_key in seen_facts:
+                continue
+            seen_facts.add(fact_key)
+            try:
+                self.add_evidence(prospect_id, {
+                    "source_url": page["url"],
+                    "source_title": page.get("title") or page["url"],
+                    "fact_text": fact,
+                    "provider": "first_party",
+                    "evidence_type": "first_party_profile",
+                    "confidence": "high",
+                }, actor=actor)
+                added += 1
+            except PartnerIntelligenceError:
+                pass
+
+        prospect = self.get_prospect(prospect_id) or {}
+        org_name = _text(prospect.get("organisation_name"))
+        acronym_match = re.search(r"\(([A-Za-z0-9&.\-]{2,12})\)", org_name)
+        org_tokens = {
+            token for token in re.findall(r"[a-z0-9]+", f"{org_name} {website}".casefold())
+            if len(token) >= 4 and token not in {
+                "https", "http", "www", "com", "org", "net", "the", "and", "for", "with",
+                "group", "foundation", "institute", "organisation", "organization",
+            }
+        }
+        if acronym_match:
+            org_tokens.add(acronym_match.group(1).casefold())
+
+        def domain_root(value: str) -> str:
+            parts = [part for part in value.split(".") if part]
+            if len(parts) >= 3 and parts[-2] in {"co", "com", "org", "net", "ac", "gov", "edu"}:
+                return parts[-3]
+            return parts[-2] if len(parts) >= 2 else value
+
+        host_root = domain_root(host)
         skipped_local_parts = {
             "noreply", "no-reply", "donotreply", "do-not-reply", "postmaster", "mailer-daemon",
-            "abuse", "privacy", "dmca", "unsubscribe", "bounce", "bounces", "webmaster", "support",
+            "abuse", "privacy", "dmca", "unsubscribe", "bounce", "bounces", "webmaster",
         }
-        role_labels = {
-            "partnerships": "Partnerships team",
-            "partners": "Partnerships team",
-            "partner": "Partnerships team",
-            "corporatepartnerships": "Corporate partnerships team",
-            "press": "Press / media team",
-            "media": "Press / media team",
-            "communications": "Communications team",
-            "comms": "Communications team",
-            "hello": "General enquiries",
-            "info": "General enquiries",
-            "contact": "General enquiries",
-            "team": "Organisation team",
-        }
-        email_sources: Dict[str, tuple[str, str, str, str]] = {}
-        for page_url, page_html, page_title in pages:
-            path = urlparse(page_url).path.casefold()
-            for email in self._published_contact_emails(page_html).values():
-                email = email.strip().strip("<>()[]\"'.,;: ")
+        email_payloads: Dict[str, Dict[str, Any]] = {}
+        for page in unique_pages:
+            page_url = page["url"]
+            page_path = (urlparse(page_url).path + " " + page_url).casefold()
+            official_page = any(term in page_path for term in (
+                "contact", "partner", "press", "media", "newsroom", "team", "people",
+                "leadership", "board", "governance", "trustee", "who-we-are",
+                "our-organisation", "get-in-touch", "imprensa", "contato", "prensa", "presse",
+                "kontakt", "equipe", "quem-somos",
+            ))
+            for raw_email in self._published_contact_emails(page["html"]).values():
+                email = raw_email.strip().strip("<>()[]\"'.,;: ")
                 if not email or not is_plausible_contact_email(email):
                     continue
-                local, domain = email.casefold().rsplit("@", 1)
+                email_key = email.casefold()
+                if email_key in email_payloads:
+                    continue
+                local, domain = email_key.rsplit("@", 1)
                 if local in skipped_local_parts or local.startswith(("noreply", "no-reply", "bounce")):
                     continue
                 if domain in {"example.com", "example.org", "example.net"}:
                     continue
-                allowed_domain = domain == host or domain.endswith(f".{host}") or host.endswith(f".{domain}")
-                if not allowed_domain:
-                    continue
-                priority = 0 if any(term in path for term in (
-                    "partner", "press", "media", "leadership", "team", "people", "contact", "about",
-                )) else 1
-                current = email_sources.get(email.casefold())
-                if current is None or priority < current[3]:
-                    email_sources[email.casefold()] = (email, page_url, page_html, str(priority))
-
-        added = 0
-        for email, page_url, page_html, _priority in email_sources.values():
-            local, domain = email.casefold().rsplit("@", 1)
-            confidence = "high" if domain == host or domain.endswith(f".{host}") else "medium"
-            contact_name, extracted_role = self._extract_public_contact_context(page_html, email)
-            if contact_name:
-                role_title = extracted_role if _text(extracted_role) else "Published contact"
-                evidence_text = (
-                    f"The organisation publicly lists {contact_name} as {role_title} "
-                    f"({email}) on this page."
-                    if extracted_role
-                    else f"The organisation publicly lists {contact_name} with {email} on this page."
+                contact_name, extracted_role = self._extract_public_contact_context(page["html"], email)
+                local_role = self._email_role_from_local(local)
+                email_root = domain_root(domain)
+                official = domain == host or domain.endswith(f".{host}") or host.endswith(f".{domain}")
+                related = (
+                    not official and bool(host_root) and bool(email_root)
+                    and min(len(host_root), len(email_root)) >= 5
+                    and (host_root.startswith(email_root[:7]) or email_root.startswith(host_root[:7]))
                 )
-            elif local in role_labels or local in {"connect"}:
-                role_title = role_labels.get(local, "Partnerships / organisation inbox")
-                evidence_text = f"The organisation publicly lists {email} as a {role_title.lower()} contact on this page."
-            else:
-                role_title = "Published organisation contact"
-                evidence_text = f"The organisation publicly lists {email} on this page."
-            with self.database._connect() as conn:
+                if not (official or related):
+                    local_matches = bool(local_role) or any(
+                        token in local for token in org_tokens if len(token) >= 3
+                    ) or bool(contact_name and extracted_role)
+                    if not (official_page and local_matches):
+                        continue
+                if official:
+                    confidence = "high"
+                elif related:
+                    confidence = "high" if local_role in {"Partnerships team", "Corporate partnerships team"} else "medium"
+                else:
+                    confidence = (
+                        "high" if contact_name and extracted_role and extracted_role != "Published contact"
+                        else "medium"
+                    )
+                if (
+                    local_role in {"Partnerships team", "Corporate partnerships team"}
+                    and contact_name and extracted_role and extracted_role != "Published contact"
+                ):
+                    role_title = extracted_role
+                elif local_role:
+                    contact_name = ""
+                    role_title = local_role
+                elif extracted_role and extracted_role != "Published contact":
+                    role_title = extracted_role
+                else:
+                    role_title = "Published organisation contact"
+                if contact_name:
+                    evidence_text = (
+                        f"The organisation publicly lists {contact_name} as {role_title} "
+                        f"({email}) on this page."
+                        if role_title != "Published organisation contact"
+                        else f"The organisation publicly lists {contact_name} with {email} on this page."
+                    )
+                elif role_title != "Published organisation contact":
+                    evidence_text = (
+                        f"The organisation publicly lists {email} as a {role_title.lower()} contact on this page."
+                    )
+                else:
+                    evidence_text = f"The organisation publicly lists {email} on this page."
+                email_payloads[email_key] = {
+                    "contact_name": contact_name,
+                    "contact_email": email,
+                    "role_title": role_title,
+                    "confidence": confidence,
+                    "source_url": page_url,
+                    "evidence_text": evidence_text,
+                }
+
+        with self.database._connect() as conn:
+            for payload in email_payloads.values():
                 if conn.execute(
                     "SELECT 1 FROM partner_suppressions WHERE normalized_contact = ?",
-                    (_normalise_contact(email),),
+                    (_normalise_contact(payload["contact_email"]),),
                 ).fetchone():
                     continue
-                cursor = conn.execute(
-                    """INSERT OR IGNORE INTO partner_contact_candidates
-                       (prospect_id, contact_name, contact_email, role_title, confidence, source_url,
-                        evidence_text, provider, verification_status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'public_web', 'published')""",
-                    (
-                        prospect_id, contact_name, email, role_title, confidence, page_url,
-                        evidence_text,
-                    ),
-                )
-                added += int(bool(cursor.rowcount))
-                conn.commit()
+                added += self._upsert_public_candidate(conn, prospect_id, **payload)
+            conn.execute(
+                """DELETE FROM partner_evidence
+                   WHERE prospect_id = ?
+                     AND provider IN ('first_party', 'first_party_jsonld')
+                     AND evidence_type = 'first_party_profile'
+                     AND id NOT IN (
+                         SELECT MIN(id) FROM partner_evidence
+                         WHERE prospect_id = ?
+                           AND provider IN ('first_party', 'first_party_jsonld')
+                           AND evidence_type = 'first_party_profile'
+                         GROUP BY lower(trim(fact_text))
+                     )""",
+                (prospect_id, prospect_id),
+            )
+            conn.commit()
         return added
 
     def _discover_public_articles(self, prospect_id: int, prospect: Dict[str, Any], *, actor: str) -> int:
-        """Add fresh, attributable news coverage for the organisation from Google News RSS."""
+        """Find fresh, organisation-specific coverage and purge unrelated article rows."""
         name = _text(prospect.get("organisation_name"))
         if not name:
             return 0
         base = re.sub(r"\s*\([^)]*\)\s*", " ", name).split(" — ")[0].strip() or name
+        base_core = re.sub(r"^The\s+", "", base, flags=re.I).strip() or base
         acronym_match = re.search(r"\(([A-Z][A-Za-z0-9&.\-]{2,10})\)", name)
-        queries = [f'"{base}"']
-        if acronym_match:
-            queries.append(f'"{acronym_match.group(1)}"')
-        region = normalize_region(prospect.get("region"))
-        if region not in DISCOVERY_REGION_EDITIONS:
-            region = "global"
-        targets = [(region, DISCOVERY_REGION_EDITIONS[region]["editions"][0][0])]
-        if region != "global":
-            targets.append(("global", "US:en"))
-        base_phrase = base.casefold()
-        acronym = acronym_match.group(1).casefold() if acronym_match else ""
-        relevance_terms = (
-            "mental", "health", "wellbeing", "well-being", "suicide", "depression",
+        acronym = acronym_match.group(1) if acronym_match else ""
+        theme_terms = (
+            "mental", "health", "wellbeing", "well-being", "wellness", "suicide", "depression",
             "anxiety", "resilience", "grief", "trauma", "recovery", "support", "campaign",
             "programme", "program", "grant", "funding", "partnership", "partner", "teams up",
             "awareness", "counselling", "counseling", "helpline", "charity", "community",
-            "youth", "family", "faith", "purpose", "care", "wellness", "launch", "announce",
-            "initiative", "research", "study", "report", "donation", "fundraiser",
+            "youth", "family", "faith", "purpose", "care", "launch", "announce", "initiative",
+            "research", "study", "report", "donation", "fundraiser", "substance", "alcohol",
+            "addiction", "volunteer", "workplace", "training", "crisis", "prevention",
+            "saúde mental", "saude mental", "prevenção", "prevencao", "suicídio", "suicidio",
+            "valorização da vida", "valorizacao da vida", "setembro amarelo", "voluntário",
+            "voluntario", "acolhimento", "escuta", "apoio emocional", "bem-estar", "crise",
+            "salud mental", "bienestar", "prevención", "prevencion", "suicidio", "acompañamiento",
+            "santé mentale", "bien-être", "prévention", "suicide", "accompagnement",
+            "psychische gesundheit", "wohlbefinden", "prävention", "suizid", "begleitung",
         )
+        generic_org_words = {
+            "the", "and", "for", "of", "mental", "health", "foundation", "institute", "group",
+            "charity", "trust", "centre", "center", "care", "wellbeing", "wellness", "support",
+            "community", "global", "international", "national", "australia", "australian",
+            "africa", "african", "america", "american", "europe", "european", "asia", "asian",
+            "india", "indian", "life", "live", "love", "laugh", "council", "society", "network",
+            "alliance", "program", "programme", "services", "service", "inc", "ltd", "limited",
+        }
+        common_ambiguous = {
+            "embrace", "hope", "care", "mind", "thrive", "bloom", "rise", "purpose", "renewal",
+            "resilience", "unity", "connect", "smile", "joy", "peace", "grace", "heart", "soul",
+            "voice", "story", "stories", "balance", "harmony", "wellness", "wellbeing",
+        }
+        tokens = [token.casefold() for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", base_core)]
+        ambiguous = (
+            base_core.casefold() in common_ambiguous
+            or (0 < len(tokens) <= 3 and all(token in generic_org_words for token in tokens))
+        )
+        region_context_terms = {
+            "africa": (
+                "south africa", "johannesburg", "cape town", "durban", "pretoria", "nigeria",
+                "lagos", "abuja", "kenya", "nairobi", "ghana", "accra", "uganda", "tanzania",
+                "rwanda", "zambia", "zimbabwe", "botswana", "namibia", "africa",
+            ),
+            "asia": (
+                "india", "mumbai", "delhi", "new delhi", "bengaluru", "bangalore", "chennai",
+                "kolkata", "hyderabad", "singapore", "malaysia", "indonesia", "philippines",
+                "pakistan", "bangladesh", "sri lanka", "nepal", "asia",
+            ),
+            "europe": (
+                "uk", "u.k.", "united kingdom", "britain", "british", "england", "scotland",
+                "wales", "northern ireland", "ireland", "dublin", "london", "manchester",
+                "birmingham", "glasgow", "edinburgh", "europe", "france", "germany", "spain",
+                "italy", "netherlands", "belgium", "sweden", "norway", "denmark", "finland",
+                "portugal", "poland", "switzerland", "austria",
+            ),
+            "latin_america": (
+                "brazil", "brasil", "são paulo", "sao paulo", "rio de janeiro", "brasília",
+                "latin america", "mexico", "argentina", "chile", "colombia", "peru",
+            ),
+            "middle_east": (
+                "lebanon", "lebanese", "beirut", "uae", "dubai", "abu dhabi", "saudi", "jordan",
+                "amman", "palestine", "israel", "egypt", "cairo", "qatar", "kuwait", "bahrain",
+                "oman", "iraq", "middle east", "arab",
+            ),
+            "north_america": (
+                "canada", "canadian", "toronto", "vancouver", "montreal", "ottawa",
+                "united states", "usa", "u.s.", "america", "new york", "california", "texas",
+            ),
+            "oceania": (
+                "australia", "australian", "sydney", "melbourne", "brisbane", "perth",
+                "adelaide", "canberra", "new zealand", "auckland", "wellington", "oceania",
+            ),
+        }
+        website = _text(prospect.get("website"))
+        parsed_site = urlparse(website)
+        site_host = (parsed_site.hostname or "").casefold().removeprefix("www.")
+        region = normalize_region(prospect.get("region"))
+        region_terms = region_context_terms.get(region, ())
+        context_terms: set[str] = set(region_terms)
+        for label in re.split(r"[^a-z0-9]+", site_host):
+            if len(label) >= 4 and label not in {"www", "com", "org", "net", "health", "institute", "foundation"}:
+                context_terms.add(label)
+        context_anchor = next((term for term in region_terms if term and term in site_host), "")
+        if not context_anchor:
+            context_anchor = next((
+                term for term in region_terms if term and any(term in label for label in context_terms)
+            ), "")
+
+        queries: List[str] = []
+        def add_query(value: str) -> None:
+            normalized = re.sub(r"\s+", " ", value).strip()
+            if normalized and normalized not in queries:
+                queries.append(normalized)
+
+        if ambiguous:
+            suffix = " ".join(part for part in (context_anchor, "mental health") if part)
+            add_query(f'"{base}" {suffix}')
+            if context_anchor:
+                add_query(f'"{base}" {context_anchor}')
+        else:
+            add_query(f'"{base}"')
+            if len(tokens) == 1:
+                add_query(f'"{base}" mental health')
+        if acronym and len(acronym) >= 4 and acronym.casefold() not in common_ambiguous:
+            add_query(f'"{acronym}"')
+
+        local_news_editions = {
+            "br": ("BR:pt-419", "BR", "pt-BR"),
+            "pt": ("PT:pt-150", "PT", "pt-PT"),
+            "es": ("ES:es", "ES", "es"),
+            "mx": ("MX:es-419", "MX", "es-419"),
+            "ar": ("AR:es-419", "AR", "es-419"),
+            "de": ("DE:de", "DE", "de"),
+            "fr": ("FR:fr", "FR", "fr"),
+            "it": ("IT:it", "IT", "it"),
+            "nl": ("NL:nl", "NL", "nl"),
+        }
+        targets: List[tuple[str, Any]] = []
+        def add_target(region_key: str, edition: str, local: tuple[str, str, str] | None = None) -> None:
+            key = (region_key, edition, local)
+            if key not in targets:
+                targets.append(key)
+        tld = site_host.rsplit(".", 1)[-1] if site_host else ""
+        if tld in local_news_editions:
+            add_target("", "", local_news_editions[tld])
+        if region in DISCOVERY_REGION_EDITIONS:
+            add_target(region, DISCOVERY_REGION_EDITIONS[region]["editions"][0][0], None)
+        else:
+            add_target("global", "US:en", None)
+        add_target("global", "US:en", None)
+
+        def build_feed_url(query: str, target: tuple[str, Any]) -> str:
+            region_key, edition, local = target
+            search_query = query if "when:" in query.casefold() else f"{query} when:180d"
+            if local:
+                ceid, gl, hl = local
+                return (
+                    "https://news.google.com/rss/search?q=" + quote_plus(search_query)
+                    + f"&hl={hl}&gl={gl}&ceid={ceid}"
+                )
+            return discovery_feed_url(search_query, region=region_key or "global", edition=edition)
+
+        def article_relevant(title: str, summary: str, publisher: str, source_url: str) -> bool:
+            text = f"{title} {summary}".strip()
+            if not text:
+                return False
+            lower = text.casefold()
+            if not any(term in lower for term in theme_terms):
+                return False
+            matched = False
+            start = 0
+            prefix_allow = {
+                "The", "A", "An", "At", "In", "On", "For", "To", "Of", "And", "With", "From",
+                "By", "As", "Is", "After", "Before", "New", "UK", "US", "Our", "Their", "His",
+                "Her", "This", "That", "We", "When", "While", "If", "It", "Its",
+            }
+            while True:
+                position = text.find(base_core, start)
+                if position < 0:
+                    break
+                prefix = text[max(0, position - 48):position]
+                preceding = re.search(r"([A-Z][A-Za-z&.'’-]+)\s*$", prefix)
+                if preceding and preceding.group(1) not in prefix_allow:
+                    start = position + 1
+                    continue
+                matched = True
+                break
+            if not matched and acronym and len(acronym) >= 4:
+                if re.search(rf"(?<![A-Za-z0-9]){re.escape(acronym)}(?![A-Za-z0-9])", text):
+                    matched = True
+            if not matched:
+                return False
+            if ambiguous:
+                context_haystack = f"{lower} {publisher.casefold()} {source_url.casefold()}"
+                if not any(term and term in context_haystack for term in context_terms):
+                    return False
+            return True
+
+        # First remove unrelated article rows previously added for this organisation.
+        existing_titles: set[str] = set()
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            old_rows = [dict(row) for row in conn.execute(
+                """SELECT id, source_title, source_url, fact_text FROM partner_evidence
+                   WHERE prospect_id = ? AND evidence_type = 'news_article'""",
+                (prospect_id,),
+            ).fetchall()]
+            for row in old_rows:
+                title = _text(row.get("source_title"))
+                summary = _text(row.get("fact_text"))
+                if not article_relevant(title, summary, "", _text(row.get("source_url"))):
+                    conn.execute("DELETE FROM partner_evidence WHERE id = ?", (int(row["id"]),))
+                else:
+                    existing_titles.add(title.casefold())
+            conn.commit()
+
         found: Dict[str, Dict[str, Any]] = {}
-        for query in queries[:2]:
-            for query_region, edition in targets:
-                if len(found) >= 10:
+        for query in queries[:4]:
+            for target in targets[:3]:
+                if len(found) >= 40:
                     break
                 try:
-                    items = fetch_discovery_feed(discovery_feed_url(
-                        query, region=query_region, edition=edition
-                    ))
+                    items = fetch_discovery_feed(build_feed_url(query, target))
                 except Exception:
                     continue
                 for item in items:
                     link = _text(item.get("link"))
                     title = self._visible_text(item.get("title"))
                     summary = self._visible_text(item.get("summary"))
+                    publisher = self._visible_text(item.get("publisher"))
+                    source_url = _text(item.get("source_url")) or link
                     if not link or not title:
                         continue
-                    haystack = f"{title} {summary}".casefold()
-                    if base_phrase not in haystack and not (acronym and acronym in haystack):
-                        continue
-                    if not any(term in haystack for term in relevance_terms):
-                        continue
-                    found.setdefault(link, item)
+                    if article_relevant(title, summary, publisher, source_url):
+                        found.setdefault(link, item)
+
+        def source_is_own_domain(source_url: str) -> bool:
+            host = (urlparse(source_url).hostname or "").casefold().removeprefix("www.")
+            if not host or not site_host:
+                return False
+            return host == site_host or host.endswith(f".{site_host}") or site_host.endswith(f".{host}")
 
         ranked = sorted(
             ((_parse_date(item.get("published_at")) or datetime(1970, 1, 1, tzinfo=timezone.utc), item)
@@ -2016,8 +2591,14 @@ class PartnerIntelligence:
                 continue
             publisher = self._visible_text(item.get("publisher"))
             source_url = _text(item.get("source_url")) or _text(item.get("link"))
+            if source_is_own_domain(source_url):
+                continue
             title = self._visible_text(item.get("title"))
             summary = self._visible_text(item.get("summary"))
+            if title.casefold() in existing_titles:
+                continue
+            if not article_relevant(title, summary, publisher, source_url):
+                continue
             fact = f"{publisher or 'Public coverage'} reported “{title}”"
             if summary and summary.casefold() != title.casefold():
                 fact += f": {summary}"
@@ -2036,6 +2617,7 @@ class PartnerIntelligence:
                     "confidence": "medium",
                 }, actor=actor)
                 added += 1
+                existing_titles.add(title.casefold())
             except PartnerIntelligenceError:
                 continue
         return added
@@ -2092,7 +2674,20 @@ class PartnerIntelligence:
             ).fetchone()
         if not candidate:
             raise PartnerIntelligenceError("Contact candidate not found.")
-        name = _text(candidate["contact_name"]) or "Partnerships team"
+        name = _text(candidate["contact_name"])
+        if not name:
+            role = _text(candidate["role_title"])
+            lower_role = role.casefold()
+            if "corporate" in lower_role and "partner" in lower_role:
+                name = "Corporate partnerships team"
+            elif "partner" in lower_role:
+                name = "Partnerships team"
+            elif "press" in lower_role or "media" in lower_role:
+                name = "Press / media team"
+            elif role and re.search(r"\b(team|office|desk|department|enquiries|relations|inbox)\b", lower_role) and "organisation" not in lower_role:
+                name = role
+            else:
+                name = "Partnerships team"
         result = self.set_contact(prospect_id, {"contact_name": name, "contact_email": candidate["contact_email"]}, actor=actor)
         with self.database._connect() as conn:
             conn.execute("UPDATE partner_contact_candidates SET selected_at = CURRENT_TIMESTAMP WHERE id = ?", (candidate_id,))
@@ -2118,11 +2713,13 @@ class PartnerIntelligence:
             name = _text(candidate.get("contact_name"))
             is_named = bool(name) and not _is_generic_contact_name(name)
             role = _text(candidate.get("role_title")).casefold()
-            role_rank = 2 if any(term in role for term in DECISION_MAKER_ROLE_TERMS) else (1 if role else 0)
+            partnership_rank = 3 if any(
+                term in role for term in ("partnership", "partner", "sponsorship", "business development", "collaboration")
+            ) else (2 if any(term in role for term in DECISION_MAKER_ROLE_TERMS) else (1 if role else 0))
             return (
                 1 if is_named else 0,
                 confidence_rank.get(_text(candidate.get("confidence")).lower(), 0),
-                role_rank,
+                partnership_rank,
                 1 if _text(candidate.get("verification_status")).lower() in verified_status else 0,
                 1 if _text(candidate.get("provider")).lower() in {"public_web", "first_party", "first_party_jsonld", "apollo"} else 0,
                 int(candidate.get("id") or 0),

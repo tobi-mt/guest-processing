@@ -4092,6 +4092,20 @@ class GuestWebService:
     def research_partner_contact(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
         return self.partner_intelligence.research_contact_from_public_web(prospect_id, actor=actor)
 
+    def deepen_partner_research(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
+        """Run the deeper public-web research pass without repeating every free provider."""
+        errors: list[str] = []
+        try:
+            self.partner_intelligence.enrich_from_public_web(prospect_id, actor=actor)
+        except PartnerIntelligenceError as exc:
+            errors.append(str(exc))
+        except Exception as exc:
+            errors.append(str(exc))
+        prospect = self.partner_intelligence.get_prospect(prospect_id) or {}
+        if errors and not prospect.get("evidence") and not prospect.get("contact_candidates"):
+            raise PartnerIntelligenceError("Deep public-web research failed: " + "; ".join(errors))
+        return self.analyze_partner_fit(prospect_id, actor=actor)
+
     def automate_partner_research(self, prospect_id: int, *, actor: str) -> Dict[str, Any]:
         errors: list[str] = []
         operations = (
@@ -15560,6 +15574,18 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 if prospect_id is None:
                     raise PartnerIntelligenceError("Invalid prospect id")
                 result = self.service.automate_partner_research(prospect_id, actor=str((self._session_claims() or {}).get("sub") or "operator"))
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if self.path.startswith("/api/partners/") and self.path.endswith("/deep-research"):
+            prospect_id = self._extract_record_id(self.path.removesuffix("/deep-research"), "/api/partners/")
+            try:
+                if prospect_id is None:
+                    raise PartnerIntelligenceError("Invalid prospect id")
+                result = self.service.deepen_partner_research(prospect_id, actor=str((self._session_claims() or {}).get("sub") or "operator"))
             except PartnerIntelligenceError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
