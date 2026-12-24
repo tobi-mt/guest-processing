@@ -133,7 +133,7 @@ Authorized operations-machine setup:
 
 ```bash
 python3 -m guest_database_manager.local_analytics_collector setup \
-  --server https://guest-processing-production.up.railway.app
+  --server https://go.mirrortalkpodcast.com
 ```
 
 The one-time setup stores the Railway collector token in macOS Keychain, registers both

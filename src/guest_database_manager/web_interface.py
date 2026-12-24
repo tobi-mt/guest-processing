@@ -217,9 +217,11 @@ SCHEDULING_RECOMMENDATION_VERSION = "release-planner-v1"
 ALLOWED_ORIGINS = {
     "https://www.mirrortalkpodcast.com",
     "https://mirrortalkpodcast.com",
+    "https://go.mirrortalkpodcast.com",
     "http://localhost:8501",
     "http://127.0.0.1:8501",
 }
+LEGACY_PUBLIC_HOST = "guest-processing-production.up.railway.app"
 API_TOKEN_ENV_VAR = "MIRROR_TALK_INTAKE_API_TOKEN"
 DASHBOARD_USERNAME_ENV_VAR = "MIRROR_TALK_DASHBOARD_USERNAME"
 DASHBOARD_PASSWORD_ENV_VAR = "MIRROR_TALK_DASHBOARD_PASSWORD"
@@ -12475,8 +12477,45 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
 
+    def _legacy_public_redirect_target(self, request_path: str) -> str:
+        """Return the canonical URL for legacy-host browser links, or empty."""
+        public_url = os.environ.get(PUBLIC_URL_ENV_VAR, "").strip().rstrip("/")
+        if not public_url:
+            return ""
+        try:
+            public_parts = urlsplit(public_url)
+        except ValueError:
+            return ""
+        if public_parts.scheme not in {"http", "https"} or not public_parts.netloc:
+            return ""
+        host_header = str(
+            self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+        ).split(",", 1)[0].strip().lower()
+        host_name = host_header.split(":", 1)[0]
+        if host_name != LEGACY_PUBLIC_HOST or public_parts.netloc.lower() == host_header:
+            return ""
+        if request_path in {"/healthz", "/readyz"}:
+            return ""
+        if request_path.startswith(("/api/", "/media/")):
+            return ""
+        target_path = self.path if self.path.startswith("/") else f"/{self.path}"
+        return f"{public_url}{target_path}"
+
+    def _redirect_legacy_public_request(self, request_path: str) -> bool:
+        target = self._legacy_public_redirect_target(request_path)
+        if not target:
+            return False
+        self.send_response(HTTPStatus.MOVED_PERMANENTLY)
+        self.send_header("Location", target)
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def do_HEAD(self) -> None:  # noqa: N802
         request_path = urlsplit(self.path).path
+        if self._redirect_legacy_public_request(request_path):
+            return
         if request_path.startswith("/static/"):
             self._serve_static(
                 request_path.removeprefix("/static/"), head_only=True,
@@ -12496,6 +12535,8 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         request_path = urlsplit(self.path).path
+        if self._redirect_legacy_public_request(request_path):
+            return
 
         if request_path.startswith("/media/"):
             self._serve_social_media(request_path)

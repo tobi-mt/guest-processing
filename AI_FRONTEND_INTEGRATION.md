@@ -75,7 +75,7 @@ Railway will automatically:
 
 ### **Step 3: Verify Deployment** ✔️
 
-1. Visit your dashboard: `https://guest-processing-production.up.railway.app/dashboard`
+1. Visit your dashboard: `https://go.mirrortalkpodcast.com/dashboard`
 2. Check the **AI Features** card in the sidebar - should show "✅ AI Enabled"
 3. Open any guest card and look for the purple AI buttons:
    - ✨ AI Email

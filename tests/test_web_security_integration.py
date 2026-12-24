@@ -619,6 +619,55 @@ def test_newsletter_cron_trigger_requires_secret_and_respects_autopilot(monkeypa
         assert valid.json()["status"] == "disabled"
 
 
+def test_legacy_public_domain_redirects_browser_links_and_preserves_health_and_apis(monkeypatch, temp_db):
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.com")
+    with running_server(temp_db.db_path) as base_url:
+        legacy = {"Host": "guest-processing-production.up.railway.app"}
+
+        link = requests.get(
+            f"{base_url}/l/123/newsletter?utm_source=old-email",
+            headers=legacy, allow_redirects=False, timeout=5,
+        )
+        unsubscribe = requests.get(
+            f"{base_url}/newsletter/unsubscribe?token=legacy-token",
+            headers=legacy, allow_redirects=False, timeout=5,
+        )
+        static_head = requests.head(
+            f"{base_url}/static/mirror-talk-logo.png",
+            headers=legacy, allow_redirects=False, timeout=5,
+        )
+        health = requests.get(
+            f"{base_url}/healthz", headers=legacy, allow_redirects=False, timeout=5,
+        )
+        tracking = requests.get(
+            f"{base_url}/api/newsletter/track/open?c=1&r=1&s=bad",
+            headers=legacy, allow_redirects=False, timeout=5,
+        )
+        one_click = requests.post(
+            f"{base_url}/newsletter/unsubscribe",
+            data={"token": "bad", "List-Unsubscribe": "One-Click"},
+            headers=legacy, allow_redirects=False, timeout=5,
+        )
+        canonical = requests.get(
+            f"{base_url}/healthz",
+            headers={"Host": "go.mirrortalkpodcast.com"},
+            allow_redirects=False, timeout=5,
+        )
+
+        assert link.status_code == 301
+        assert link.headers["Location"] == "https://go.mirrortalkpodcast.com/l/123/newsletter?utm_source=old-email"
+        assert unsubscribe.status_code == 301
+        assert unsubscribe.headers["Location"].startswith(
+            "https://go.mirrortalkpodcast.com/newsletter/unsubscribe?token="
+        )
+        assert static_head.status_code == 301
+        assert static_head.headers["Location"] == "https://go.mirrortalkpodcast.com/static/mirror-talk-logo.png"
+        assert health.status_code == 200
+        assert tracking.status_code != 301
+        assert one_click.status_code != 301
+        assert canonical.status_code == 200
+
+
 def test_static_assets_and_healthz_support_head(monkeypatch, temp_db):
     with running_server(temp_db.db_path) as base_url:
         head = requests.head(f"{base_url}/static/mirror-talk-logo.png", timeout=5)

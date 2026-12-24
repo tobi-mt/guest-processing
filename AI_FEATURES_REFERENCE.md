@@ -156,7 +156,7 @@ git push origin main
 After deployment:
 
 1. **[ ] Visit Dashboard**
-   - URL: https://guest-processing-production.up.railway.app/dashboard
+   - URL: https://go.mirrortalkpodcast.com/dashboard
 
 2. **[ ] Check AI Status**
    - Sidebar should show "AI Features" card
@@ -196,7 +196,7 @@ After deployment:
 
 ### Check AI Status:
 ```bash
-curl https://guest-processing-production.up.railway.app/api/ai/status
+curl https://go.mirrortalkpodcast.com/api/ai/status
 ```
 
 Expected response:
@@ -215,7 +215,7 @@ railway logs --follow
 
 ### Test Email Generation:
 ```bash
-curl "https://guest-processing-production.up.railway.app/api/guests/1/ai-email-draft?type=acceptance"
+curl "https://go.mirrortalkpodcast.com/api/guests/1/ai-email-draft?type=acceptance"
 ```
 
 ---

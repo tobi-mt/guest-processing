@@ -2,7 +2,7 @@
 
 ## ✨ What's New
 
-Your production dashboard at `https://guest-processing-production.up.railway.app/` now has **5 powerful AI features** integrated!
+Your production dashboard at `https://go.mirrortalkpodcast.com/` now has **5 powerful AI features** integrated!
 
 Since your `OPENAI_API_KEY` is already set in Railway, these features are **ready to use immediately** after deployment.
 
