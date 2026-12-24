@@ -348,7 +348,10 @@ DISCOVERY_TRUSTED_PUBLISHERS = (
     "hurriyet daily news", "the new arab", "middle east eye", "al arabiya english",
     "gulf times", "oman daily observer", "saudi gazette", "the peninsula", "kuwait times",
 )
-DISCOVERY_BLOCKED_TERMS = ("casino", "gambling", "betting", "payday loan", "adult", "crypto")
+DISCOVERY_BLOCKED_TERMS = (
+    "casino", "gambling", "betting", "payday loan", "adult content",
+    "adult entertainment", "pornography", "porn", "escort", "crypto",
+)
 
 
 def _discovery_year() -> int:
@@ -500,6 +503,11 @@ def parse_discovery_feed(xml_bytes: bytes) -> list[dict[str, str]]:
         if source_node is None:
             source_node = node.find("{*}source")
         publisher = _clean_text(source_node.text if source_node is not None else "")
+        source_url = ""
+        if source_node is not None:
+            source_url = _clean_text(source_node.attrib.get("url") or "")
+        if source_url and not source_url.startswith(("http://", "https://")):
+            source_url = ""
         if not publisher and " - " in title:
             publisher = title.rsplit(" - ", 1)[-1].strip()
         items.append({
@@ -508,6 +516,7 @@ def parse_discovery_feed(xml_bytes: bytes) -> list[dict[str, str]]:
             "published_at": published,
             "summary": summary,
             "publisher": publisher,
+            "source_url": source_url,
         })
     return items
 

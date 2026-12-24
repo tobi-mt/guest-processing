@@ -64,6 +64,7 @@ def test_public_web_recipient_discovery_survives_search_failure_and_extracts_pub
 
     monkeypatch.setattr("guest_database_manager.partner_intelligence.urlopen", fake_urlopen)
     monkeypatch.setattr("guest_database_manager.partner_intelligence.research_guest_from_google_search", failed_search)
+    monkeypatch.setattr("guest_database_manager.partner_intelligence.fetch_discovery_feed", lambda url: [])
 
     service = GuestWebService(tmp_path / "partner-web.db")
     prospect = service.create_partner_prospect({
@@ -282,6 +283,7 @@ def test_public_web_recipient_discovery_extracts_named_decision_maker(monkeypatc
 
     monkeypatch.setattr("guest_database_manager.partner_intelligence.urlopen", fake_urlopen)
     monkeypatch.setattr("guest_database_manager.partner_intelligence.research_guest_from_google_search", failed_search)
+    monkeypatch.setattr("guest_database_manager.partner_intelligence.fetch_discovery_feed", lambda url: [])
     service = GuestWebService(tmp_path / "partner-named-web.db")
     prospect = service.create_partner_prospect({
         "organisation_name": "Hope Press",
