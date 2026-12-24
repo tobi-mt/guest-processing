@@ -5323,23 +5323,22 @@ class PartnerIntelligence:
                 explicit_names.append(phrase)
         scored = []
         for episode in candidates:
-            score = 0
+            keyword_score = 0
             for keyword in distinctive:
                 if keyword in episode["guest_text"] or keyword in episode["title_text"]:
-                    score += 3
+                    keyword_score += 3
                 elif keyword in episode["body_text"]:
-                    score += 1
-            for name in explicit_names:
-                if name and name in episode["all_text"]:
-                    score += 8
-            scored.append((score, episode["release_date"], episode["id"], episode["title"]))
-        scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+                    keyword_score += 1
+            name_matches = sum(1 for name in explicit_names if name and name in episode["all_text"])
+            score = name_matches * 100 + keyword_score
+            scored.append((score, name_matches, episode["release_date"], episode["id"], episode["title"]))
+        scored.sort(key=lambda row: (row[0], row[1], row[2], row[3]), reverse=True)
         selected = [row for row in scored if row[0] > 0][:limit]
         if not selected:
             selected = scored[:limit]
         links: List[tuple[str, str]] = []
         seen_titles: set[str] = set()
-        for _, _, episode_id, title in selected:
+        for _, _, _, episode_id, title in selected:
             key = title.casefold()
             if key in seen_titles:
                 continue
