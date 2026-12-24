@@ -714,3 +714,84 @@ def test_episode_artwork_drives_cover_and_ambient_slides(temp_db, monkeypatch):
         assert len(slide["png"]) > 30_000
     assert artwork.select_theme("", "betrayal confidence success identity") == "mountain_dawn"
     assert artwork.select_theme("Health", "circadian sleep energy") == "botanical_gold"
+
+
+def test_amplification_worker_releases_held_linkedin_post_and_uses_buffer(temp_db, monkeypatch):
+    import time
+    from guest_database_manager.db_connection import connect_database
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_ENABLED", "true")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "linkedin")
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_DAILY_LIMIT", "1")
+    monkeypatch.setenv("MIRROR_TALK_BUNDLE_SOCIAL_ENABLED", "false")
+    monkeypatch.delenv("MIRROR_TALK_AMPLIFICATION_WEBHOOK_URL", raising=False)
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "Buffer LinkedIn Guest",
+        "episode_title": "Buffer LinkedIn Episode",
+        "release_status": "released",
+        "production_status": "released",
+    })
+    service.content_amplification.queue_auto_publish(
+        [{
+            "episode_id": episode["id"], "score": 95,
+            "drafts": {"linkedin": "A grounded LinkedIn Company Page draft."},
+            "tracked_links": {"linkedin": "https://example.com/li?utm_source=linkedin"},
+        }],
+        allowed_platforms=["linkedin"], min_score=85, daily_limit=1,
+    )
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """UPDATE amplification_posts
+               SET provider_status='HELD',
+                   last_error='Holding LinkedIn post until LinkedIn is connected in Social Studio.'
+               WHERE episode_id=? AND platform='linkedin'""",
+            (episode["id"],),
+        )
+        conn.commit()
+    calls = []
+
+    class FakeBuffer:
+        platforms = ["tiktok", "x", "linkedin"]
+
+        def channel_platforms(self):
+            return {"linkedin": {"id": "chan-li", "name": "Mirror Talk Podcast", "type": "page"}}
+
+        def create_post(self, platform, text, **kwargs):
+            calls.append({"platform": platform, "text": text, **kwargs})
+            return {
+                "provider": "buffer",
+                "provider_post_id": "buffer-li-worker-1",
+                "provider_permalink": "",
+                "provider_status": "SCHEDULED",
+                "due_at": "2026-12-26T14:28:00.000Z",
+            }
+
+        def get_post(self, post_id):
+            return {"id": post_id, "status": "SENT", "error": ""}
+
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: FakeBuffer())
+    service.start_amplification_publish_worker(interval_seconds=60)
+    try:
+        for _ in range(100):
+            if calls and service.content_amplification.publish_status()["counts"].get("sent"):
+                break
+            time.sleep(0.05)
+    finally:
+        service.stop_amplification_publish_worker()
+    assert calls, "worker did not publish LinkedIn through Buffer"
+    assert calls[0]["platform"] == "linkedin"
+    assert len(calls[0]["images"]) == 1
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        row = conn.execute(
+            """SELECT status, provider, provider_status, provider_post_id, last_error
+               FROM amplification_posts WHERE episode_id=? AND platform='linkedin'""",
+            (episode["id"],),
+        ).fetchone()
+    assert row["status"] == "sent"
+    assert row["provider"] == "buffer"
+    assert row["provider_status"] in {"SCHEDULED", "POSTED"}
+    assert row["provider_post_id"] == "buffer-li-worker-1"
+    assert row["last_error"] == ""

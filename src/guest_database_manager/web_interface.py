@@ -1722,10 +1722,12 @@ class GuestWebService:
                     },
                 }
         buffer_client = self._buffer_social_client()
-        if buffer_client and normalized in {"tiktok", "x"}:
+        if buffer_client and normalized in {"tiktok", "x", "linkedin"}:
             try:
                 if normalized not in buffer_client.channel_platforms():
                     raise PublisherError(
+                        "Connect the Mirror Talk LinkedIn Company Page in Buffer before publishing."
+                        if normalized == "linkedin" else
                         f"Connect the Mirror Talk {normalized.upper()} channel in Buffer before publishing."
                     )
                 slides = self.content_amplification.publish_slides(
@@ -1915,7 +1917,7 @@ class GuestWebService:
                     buffer_client = self._buffer_social_client()
                     buffer_platforms: set[str] = set()
                     buffer_error = ""
-                    if buffer_client and {"tiktok", "x"}.intersection(current.get("allowed_platforms") or []):
+                    if buffer_client and set(getattr(buffer_client, "platforms", []) or ["tiktok", "x", "linkedin"]).intersection(current.get("allowed_platforms") or []):
                         try:
                             buffer_platforms = set(buffer_client.channel_platforms())
                         except PublisherError as exc:
@@ -1963,10 +1965,20 @@ class GuestWebService:
                                 else None
                             )
                             has_buffer = bool(buffer_client and platform in buffer_platforms)
-                            if platform == "linkedin" and not direct_credentials:
+                            if platform == "linkedin" and not direct_credentials and not has_buffer:
+                                hold_error = (
+                                    f"Holding LinkedIn post: {buffer_error}"
+                                    if buffer_client and buffer_error
+                                    else (
+                                        "Holding LinkedIn post until the Mirror Talk LinkedIn Company "
+                                        "Page is connected in Buffer."
+                                        if buffer_client else
+                                        "Holding LinkedIn post until its publishing account is connected."
+                                    )
+                                )
                                 self.content_amplification.hold_post(
                                     int(post["id"]),
-                                    error="Holding LinkedIn post until LinkedIn is connected in Social Studio.",
+                                    error=hold_error,
                                     retry_minutes=60,
                                 )
                                 continue
@@ -1976,11 +1988,15 @@ class GuestWebService:
                                 and not bundle_client
                                 and not webhook_url
                             ):
-                                if platform in {"tiktok", "x"} and buffer_error:
+                                if platform in {"tiktok", "x", "linkedin"} and buffer_error:
                                     hold_error = f"Holding {platform.upper()} post: {buffer_error}"
-                                elif platform in {"tiktok", "x"} and buffer_client:
+                                elif platform in {"tiktok", "x", "linkedin"} and buffer_client:
+                                    target_name = (
+                                        "Mirror Talk LinkedIn Company Page"
+                                        if platform == "linkedin" else platform.upper()
+                                    )
                                     hold_error = (
-                                        f"Holding {platform.upper()} post until the {platform.upper()} "
+                                        f"Holding {platform.upper()} post until the {target_name} "
                                         "channel is connected in Buffer."
                                     )
                                 else:
@@ -2372,26 +2388,37 @@ class GuestWebService:
                         except PublisherError:
                             buffer_platforms = set()
                         for buffer_platform in buffer_platforms:
-                            if buffer_platform in {"x", "tiktok"}:
+                            if buffer_platform in {"x", "tiktok", "linkedin"}:
                                 self.social_studio.release_holds(buffer_platform)
                     for post in self.social_studio.claim_due_posts(limit=10):
                         attempts = int(post.get("attempts") or 0)
                         platform = str(post.get("platform") or "")
-                        if platform == "linkedin" and not self._first_party_account_credentials("linkedin"):
+                        if (
+                            platform == "linkedin"
+                            and not self._first_party_account_credentials("linkedin")
+                            and not (buffer_client and "linkedin" in buffer_platforms)
+                        ):
                             self.social_studio.hold_post(
                                 int(post["id"]),
-                                error="Holding LinkedIn post until LinkedIn is connected in Social Studio.",
+                                error=(
+                                    "Holding LinkedIn post until the Mirror Talk LinkedIn Company Page "
+                                    "is connected in Buffer."
+                                ),
                                 retry_minutes=60,
                             )
                             continue
                         if self._publish_first_party_post(post, attempts=attempts):
                             continue
-                        if platform in {"x", "tiktok"} and buffer_client:
+                        if platform in {"x", "tiktok", "linkedin"} and buffer_client:
                             if platform not in buffer_platforms:
+                                target_name = (
+                                    "Mirror Talk LinkedIn Company Page"
+                                    if platform == "linkedin" else platform.upper()
+                                )
                                 self.social_studio.hold_post(
                                     int(post["id"]),
                                     error=(
-                                        f"Holding {platform.upper()} post until the {platform.upper()} "
+                                        f"Holding {platform.upper()} post until the {target_name} "
                                         "channel is connected in Buffer."
                                     ),
                                     retry_minutes=60,
@@ -3126,7 +3153,7 @@ class GuestWebService:
     def _publish_buffer_clip_post(
         self, post: Dict[str, Any], buffer_client: BufferPublisher, *, attempts: int
     ) -> bool:
-        """Publish one due clip to X or TikTok through Buffer's video upload."""
+        """Publish one due clip to X, TikTok or LinkedIn through Buffer's media upload."""
         platform = str(post.get("platform") or "").lower()
         clip_id = int(post["clip_id"])
         post_id = int(post["id"])

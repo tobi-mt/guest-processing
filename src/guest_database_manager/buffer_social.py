@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -18,10 +19,12 @@ BUFFER_SINGLE_UPLOAD_BYTES = 100 * 1024 * 1024
 BUFFER_PLATFORM_SERVICES = {
     "tiktok": {"tiktok"},
     "x": {"twitter", "x"},
+    "linkedin": {"linkedin"},
 }
 BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
 BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
 BUFFER_CHANNEL_CACHE_ENV = "MIRROR_TALK_BUFFER_CHANNEL_CACHE_SECONDS"
+_BUFFER_RATE_LIMIT_UNTIL: Dict[str, float] = {}
 
 
 def _text(value: Any) -> str:
@@ -40,7 +43,7 @@ class BufferPublisher:
         )
         raw_platforms = platforms
         if raw_platforms is None:
-            raw = os.environ.get(BUFFER_PLATFORMS_ENV, "tiktok,x")
+            raw = os.environ.get(BUFFER_PLATFORMS_ENV, "tiktok,x,linkedin")
             raw_platforms = [item.strip().lower() for item in raw.split(",") if item.strip()]
         self.platforms = [
             item for item in raw_platforms if item in BUFFER_PLATFORM_SERVICES
@@ -62,6 +65,10 @@ class BufferPublisher:
         }
 
     def _graphql(self, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        rate_key = hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:16]
+        blocked_until = float(_BUFFER_RATE_LIMIT_UNTIL.get(rate_key) or 0.0)
+        if blocked_until > time.monotonic():
+            raise PublisherError("Buffer API rate limit reached; retry later.")
         response = None
         for attempt in range(2):
             try:
@@ -73,14 +80,19 @@ class BufferPublisher:
                 )
             except requests.RequestException as exc:
                 raise PublisherError("Buffer could not be reached.") from exc
-            if response.status_code != 429 or attempt == 1:
+            if response.status_code != 429:
+                _BUFFER_RATE_LIMIT_UNTIL.pop(rate_key, None)
                 break
-            retry_after = 1
             try:
-                retry_after = max(1, min(8, int(float(response.headers.get("Retry-After") or 1))))
+                retry_after = int(float(response.headers.get("Retry-After") or 1))
             except (TypeError, ValueError):
                 retry_after = 1
-            time.sleep(retry_after)
+            if retry_after > 10:
+                _BUFFER_RATE_LIMIT_UNTIL[rate_key] = time.monotonic() + retry_after
+                break
+            if attempt == 1:
+                break
+            time.sleep(max(1, min(8, retry_after)))
         assert response is not None
         if response.status_code == 401:
             raise PublisherError("Buffer rejected the API key (HTTP 401).")
@@ -141,12 +153,47 @@ class BufferPublisher:
         self._channels_cache_at = time.monotonic()
         return channels
 
+    @staticmethod
+    def _linkedin_company_channel(channels: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Pick only the Mirror Talk LinkedIn company page, never a personal profile."""
+        candidates: List[Dict[str, Any]] = []
+        for channel in channels:
+            if _text(channel.get("service")).casefold() not in BUFFER_PLATFORM_SERVICES["linkedin"]:
+                continue
+            channel_type = _text(channel.get("type")).casefold()
+            name = _text(channel.get("name")).casefold()
+            if channel_type == "profile":
+                continue
+            company_like = (
+                channel_type in {"page", "business", "company"}
+                or "mirror talk" in name
+                or "company page" in name
+            )
+            if company_like:
+                candidates.append(channel)
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda item: (
+                0 if "mirror talk" in _text(item.get("name")).casefold() else 1,
+                0 if "company" in _text(item.get("name")).casefold() else 1,
+                0 if _text(item.get("type")).casefold() == "page" else 1,
+                _text(item.get("id")),
+            )
+        )
+        return candidates[0]
+
     def channel_platforms(self) -> Dict[str, Dict[str, Any]]:
         """Return the connected Buffer channel for each supported platform."""
         channels = self.channels()
         result: Dict[str, Dict[str, Any]] = {}
         for platform in self.platforms:
             accepted = BUFFER_PLATFORM_SERVICES[platform]
+            if platform == "linkedin":
+                selected = self._linkedin_company_channel(channels)
+                if selected:
+                    result[platform] = selected
+                continue
             matches = [
                 channel for channel in channels
                 if _text(channel.get("service")).casefold() in accepted
@@ -379,9 +426,14 @@ class BufferPublisher:
     ) -> Dict[str, Any]:
         platform = _text(platform).casefold()
         if platform not in BUFFER_PLATFORM_SERVICES:
-            raise PublisherError("Buffer is configured only for TikTok and X.")
+            raise PublisherError("Buffer is configured only for TikTok, X and LinkedIn.")
         channel = self.channel_platforms().get(platform)
         if not channel:
+            if platform == "linkedin":
+                raise PublisherError(
+                    "Connect the Mirror Talk LinkedIn Company Page in Buffer before publishing "
+                    "(personal LinkedIn profiles are not used)."
+                )
             raise PublisherError(
                 f"Connect the Mirror Talk {platform.upper()} channel in Buffer before publishing."
             )

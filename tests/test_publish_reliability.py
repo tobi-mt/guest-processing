@@ -387,7 +387,8 @@ def test_blocked_posts_are_listed_with_guidance_and_kept_out_of_failed_retries(t
     by_platform = {row["platform"]: row for row in blocked}
     assert set(by_platform) == {"linkedin", "substack"}
     assert by_platform["linkedin"]["blocker_kind"] == "linkedin_api_access"
-    assert "Community Management API" in by_platform["linkedin"]["guidance"]
+    assert "Buffer" in by_platform["linkedin"]["guidance"]
+    assert "Company Page" in by_platform["linkedin"]["guidance"]
     assert by_platform["substack"]["blocker_kind"] == "identity_step_up"
     assert "retry" in by_platform["substack"]["guidance"].lower()
     payload = service.amplification_failed_posts()

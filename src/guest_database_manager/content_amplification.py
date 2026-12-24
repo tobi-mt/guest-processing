@@ -2259,11 +2259,19 @@ class ContentAmplification:
                 blocker = "identity_step_up"
                 guidance = "Complete the provider's fresh identity/authenticator check, then retry."
             elif platform == "linkedin":
-                blocker = "linkedin_api_access"
-                guidance = (
-                    "LinkedIn Community Management API approval is required before the "
-                    "Company Page can be connected and this post can publish."
-                )
+                error_text = str(row.get("last_error") or "").lower()
+                if "buffer" in error_text:
+                    blocker = "linkedin_buffer"
+                    guidance = (
+                        "Connect the Mirror Talk LinkedIn Company Page in Buffer and clear any "
+                        "Buffer rate limit; the post stays queued and will publish through Buffer."
+                    )
+                else:
+                    blocker = "linkedin_api_access"
+                    guidance = (
+                        "LinkedIn Company Page publishing is routed through Buffer; connect the "
+                        "Mirror Talk Company Page in Buffer and this post will publish automatically."
+                    )
             else:
                 blocker = "account_action_required"
                 guidance = "Connect or reauthorize this account in Social Studio; the post stays queued."

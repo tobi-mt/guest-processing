@@ -994,18 +994,31 @@ class GrowthLoops:
                         "message": f"{stale_clips} clip post{'s' if stale_clips != 1 else ''} appear stalled or overdue for retry.",
                     })
                 blocked_rows = conn.execute(
-                    """SELECT provider_status, platform, COUNT(*) AS n
+                    """SELECT provider_status, platform, COUNT(*) AS n,
+                              MIN(last_error) AS sample_error
                        FROM amplification_posts
                        WHERE status='queued' AND provider_status IN ('HELD', 'STEP_UP')
                        GROUP BY provider_status, platform"""
                 ).fetchall()
                 for row in blocked_rows:
                     count = int(row["n"] or 0)
-                    reason = "awaiting an identity step-up" if row["provider_status"] == "STEP_UP" else "waiting for the account to be connected"
+                    platform = str(row["platform"] or "unknown")
+                    sample_error = str(row["sample_error"] or "")
+                    if row["provider_status"] == "STEP_UP":
+                        reason = "awaiting an identity step-up"
+                    elif platform == "linkedin" and "buffer" in sample_error.lower():
+                        reason = (
+                            "waiting on the LinkedIn Company Page via Buffer "
+                            "(connect it in Buffer or wait for the Buffer rate limit to reset)"
+                        )
+                    elif platform == "linkedin":
+                        reason = "waiting on the LinkedIn Company Page via Buffer"
+                    else:
+                        reason = "waiting for the account to be connected"
                     alerts.append({
                         "level": "info", "type": "publishing_blocked",
-                        "subject": str(row["platform"] or "unknown"),
-                        "message": f"{count} {row['platform']} post{'s' if count != 1 else ''} {'are' if count != 1 else 'is'} {reason}.",
+                        "subject": platform,
+                        "message": f"{count} {platform} post{'s' if count != 1 else ''} {'are' if count != 1 else 'is'} {reason}.",
                     })
                 rate_limited = int(conn.execute(
                     """SELECT

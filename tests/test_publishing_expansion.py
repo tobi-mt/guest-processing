@@ -766,3 +766,146 @@ def test_buffer_channel_lookup_is_cached_to_protect_rate_limits(monkeypatch):
     assert set(first) == set(second) == {"x", "tiktok"}
     assert first["x"]["id"] == "ch-x"
     assert len(calls) == 1
+
+
+def test_buffer_links_linkedin_company_page_and_rejects_personal_profile(monkeypatch):
+    import base64
+    import pytest
+
+    from guest_database_manager.buffer_social import BufferPublisher
+    from guest_database_manager.social_providers import PublisherError
+
+    channels = [
+        {"id": "li-personal", "name": "Tobi Ojekunle", "service": "linkedin", "type": "profile"},
+        {"id": "li-company", "name": "Mirror Talk Podcast", "service": "linkedin", "type": "page"},
+    ]
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        if url == "https://uploads.buffer.com/uploads":
+            metadata = kwargs["headers"]["Upload-Metadata"]
+            assert base64.b64decode(metadata.split(",")[0].split(" ", 1)[1]).decode().endswith(".png")
+            return FakeResponse({"id": "img-li-1", "status": "ready", "type": "image"}, status=201)
+        if url == "https://api.buffer.com":
+            query = kwargs["json"]["query"]
+            if "channels(input" in query:
+                return FakeResponse({"data": {"channels": channels}})
+            if "createPost" in query:
+                payload = kwargs["json"]["variables"]["input"]
+                assert payload["channelId"] == "li-company"
+                assert payload["assets"] == [{"image": {"id": "img-li-1"}}]
+                return FakeResponse({"data": {"createPost": {"post": {
+                    "id": "buffer-li-1", "text": payload["text"], "dueAt": payload["dueAt"],
+                }}}})
+        raise AssertionError(url)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    publisher = BufferPublisher({
+        "organization_id": "org-1", "api_key": "buffer-key", "platforms": ["linkedin"],
+    })
+    mapped = publisher.channel_platforms()
+    assert mapped["linkedin"]["id"] == "li-company"
+    result = publisher.create_post("linkedin", "Company page post", images=[b"png-bytes"])
+    assert result["provider"] == "buffer"
+    assert result["provider_post_id"] == "buffer-li-1"
+
+    publisher._channels_cache = [channels[0]]
+    publisher._channels_cache_at = __import__("time").monotonic()
+    assert publisher.channel_platforms() == {}
+    with pytest.raises(PublisherError) as excinfo:
+        publisher.create_post("linkedin", "Company page post", images=[b"png-bytes"])
+    assert "Company Page" in str(excinfo.value)
+    assert "personal" in str(excinfo.value).lower()
+
+
+def test_linkedin_amplification_publishes_through_buffer_when_direct_api_unavailable(temp_db, monkeypatch):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "LinkedIn Guest",
+        "episode_title": "A LinkedIn Company Page Episode",
+        "category": "Healing",
+        "published_description": "A grounded conversation about rebuilding after a hard season.",
+        "release_status": "released",
+        "production_status": "released",
+    })
+    monkeypatch.setattr(
+        service.content_amplification,
+        "publish_slides",
+        lambda *args, **kwargs: [
+            {"index": index, "alt_text": f"Slide {index}", "png": b"png-bytes"}
+            for index in range(5)
+        ],
+    )
+    buffer_calls = []
+
+    class FakeBuffer:
+        platforms = ["tiktok", "x", "linkedin"]
+
+        def channel_platforms(self):
+            return {"linkedin": {"id": "chan-li", "name": "Mirror Talk Podcast", "type": "page"}}
+
+        def create_post(self, platform, body, **kwargs):
+            buffer_calls.append((platform, body, kwargs))
+            return {
+                "provider": "buffer",
+                "provider_post_id": "buffer-li-post-1",
+                "provider_permalink": "",
+                "provider_status": "SCHEDULED",
+                "due_at": "2026-12-26T14:28:00.000Z",
+            }
+
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: FakeBuffer())
+    result = service.publish_amplification_draft(
+        int(episode["id"]), "linkedin",
+        "A grounded conversation about rebuilding after a hard season. Full conversation — link in comments.",
+        actor="tester",
+    )
+    assert result["provider"] == "buffer"
+    assert result["platform"] == "linkedin"
+    assert len(buffer_calls) == 1
+    platform, _body, kwargs = buffer_calls[0]
+    assert platform == "linkedin"
+    assert len(kwargs["images"]) == 5
+    assert "videos" not in kwargs
+
+
+def test_buffer_long_rate_limit_does_not_retry_or_hammer_api(monkeypatch):
+    import pytest
+
+    from guest_database_manager import buffer_social
+    from guest_database_manager.buffer_social import BufferPublisher
+    from guest_database_manager.social_providers import PublisherError
+
+    calls = []
+
+    class RateLimitedResponse(FakeResponse):
+        def __init__(self, payload, *, status=429, headers=None):
+            super().__init__(payload, status=status)
+            self.headers = headers or {}
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return RateLimitedResponse(
+            {"errors": [{"message": "Too many requests"}]},
+            status=429,
+            headers={"Retry-After": "7950"},
+        )
+
+    monkeypatch.setattr(buffer_social.requests, "post", fake_post)
+    buffer_social._BUFFER_RATE_LIMIT_UNTIL.clear()
+    try:
+        publisher = BufferPublisher({
+            "organization_id": "org-1", "api_key": "rate-limited-key", "platforms": ["linkedin"],
+        })
+        with pytest.raises(PublisherError) as first:
+            publisher.channel_platforms()
+        assert "rate limit" in str(first.value).lower()
+        assert len(calls) == 1
+        with pytest.raises(PublisherError):
+            publisher.channel_platforms()
+        assert len(calls) == 1
+    finally:
+        buffer_social._BUFFER_RATE_LIMIT_UNTIL.clear()

@@ -1044,7 +1044,8 @@ async function loadAmpCarousel(container) {
 function formatBlockerKind(kind) {
   const labels = {
     identity_step_up: "Identity confirmation required",
-    linkedin_api_access: "LinkedIn API approval pending",
+    linkedin_api_access: "LinkedIn Company Page via Buffer",
+    linkedin_buffer: "LinkedIn Company Page via Buffer",
     account_action_required: "Account action required",
   };
   return labels[kind] || String(kind || "Blocked").replaceAll("_", " ");
