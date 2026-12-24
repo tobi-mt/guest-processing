@@ -223,7 +223,13 @@ def test_pitch_links_use_the_draft_context_to_match_podcast_episodes(tmp_path, m
         "partner_type": "charity",
         "research_summary": "Lebanese mental health NGO providing care access and crisis support.",
     }, actor="tester")
-    body = "Hello team,\n\nOur conversation with Xenia Brandstetter explored how pursuing wellness can become overwhelming.\n\nWould a short proposed outline be useful?\n\nWarmly,\nTobi"
+    body = (
+        "Hello team,\n\nOur conversation with Xenia Brandstetter explored how pursuing wellness can become overwhelming.\n\n"
+        "Would a short proposed outline be useful?\n\n"
+        "You can get a feel for the show here:\nMirror Talk — https://go.mirrortalkpodcast.example\n"
+        f"Listen to “How to Build a Purpose-Driven Business” — https://go.mirrortalkpodcast.example/listen/{unrelated['id']}\n\n"
+        "Warmly,\nTobi"
+    )
     finalized = service.partner_intelligence._finalize_pitch_body(body, prospect)
     assert "outline" not in finalized.casefold()
     assert "Warm regards," in finalized

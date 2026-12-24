@@ -5421,7 +5421,7 @@ class PartnerIntelligence:
         clean = self._normalize_pitch_signoff(clean)
         if prospect:
             clean = self._insert_before_signoff(
-                clean, self._pitch_links_block(prospect, context_text=str(body or "")[:4000])
+                clean, self._pitch_links_block(prospect, context_text=clean[:4000])
             )
         return re.sub(r"\n{3,}", "\n\n", clean).strip()
 
