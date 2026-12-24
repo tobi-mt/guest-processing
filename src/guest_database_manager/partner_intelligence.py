@@ -2384,6 +2384,7 @@ class PartnerIntelligence:
             "embrace", "hope", "care", "mind", "thrive", "bloom", "rise", "purpose", "renewal",
             "resilience", "unity", "connect", "smile", "joy", "peace", "grace", "heart", "soul",
             "voice", "story", "stories", "balance", "harmony", "wellness", "wellbeing",
+            "beyond blue",
         }
         tokens = [token.casefold() for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", base_core)]
         ambiguous = (
@@ -2527,11 +2528,30 @@ class PartnerIntelligence:
                 return False
             if ambiguous:
                 context_haystack = f"{lower} {publisher.casefold()} {source_url.casefold()}"
-                if not any(term and term in context_haystack for term in context_terms):
+                has_context = any(term and term in context_haystack for term in context_terms)
+                if not has_context:
+                    source_host = (urlparse(source_url).hostname or "").casefold()
+                    region_tlds = {
+                        "africa": (".za", ".ng", ".ke", ".gh", ".ug", ".tz", ".rw", ".zm", ".zw", ".bw", ".na"),
+                        "asia": (".in", ".sg", ".my", ".id", ".ph", ".pk", ".bd", ".lk", ".np"),
+                        "europe": (".uk", ".ie", ".de", ".fr", ".es", ".it", ".nl", ".be", ".se", ".no", ".dk", ".fi", ".pt", ".pl", ".ch", ".at"),
+                        "latin_america": (".br", ".mx", ".ar", ".cl", ".co", ".pe"),
+                        "middle_east": (".lb", ".ae", ".sa", ".jo", ".ps", ".il", ".eg", ".qa", ".kw", ".bh", ".om", ".iq"),
+                        "north_america": (".ca",),
+                        "oceania": (".au", ".nz"),
+                    }.get(region, ())
+                    has_context = any(source_host.endswith(suffix) for suffix in region_tlds)
+                if not has_context:
                     return False
             return True
 
-        # First remove unrelated article rows previously added for this organisation.
+        def source_is_own_domain(source_url: str) -> bool:
+            host = (urlparse(source_url).hostname or "").casefold().removeprefix("www.")
+            if not host or not site_host:
+                return False
+            return host == site_host or host.endswith(f".{site_host}") or site_host.endswith(f".{host}")
+
+        # First remove unrelated or first-party article rows previously added for this organisation.
         existing_titles: set[str] = set()
         with self.database._connect() as conn:
             conn.row_factory = sqlite3.Row
@@ -2543,7 +2563,10 @@ class PartnerIntelligence:
             for row in old_rows:
                 title = _text(row.get("source_title"))
                 summary = _text(row.get("fact_text"))
-                if not article_relevant(title, summary, "", _text(row.get("source_url"))):
+                source_url = _text(row.get("source_url"))
+                if source_is_own_domain(source_url) or not article_relevant(
+                    title, summary, "", source_url
+                ):
                     conn.execute("DELETE FROM partner_evidence WHERE id = ?", (int(row["id"]),))
                 else:
                     existing_titles.add(title.casefold())
@@ -2568,12 +2591,6 @@ class PartnerIntelligence:
                         continue
                     if article_relevant(title, summary, publisher, source_url):
                         found.setdefault(link, item)
-
-        def source_is_own_domain(source_url: str) -> bool:
-            host = (urlparse(source_url).hostname or "").casefold().removeprefix("www.")
-            if not host or not site_host:
-                return False
-            return host == site_host or host.endswith(f".{site_host}") or site_host.endswith(f".{host}")
 
         ranked = sorted(
             ((_parse_date(item.get("published_at")) or datetime(1970, 1, 1, tzinfo=timezone.utc), item)

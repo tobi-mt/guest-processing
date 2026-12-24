@@ -329,6 +329,13 @@ def test_article_research_filters_noise_purges_junk_and_uses_local_edition(tmp_p
                        'Charity Today reported the Mental Health Foundation response to a UK mental health review.', 'media_feeds', 'news_article', 'medium', 'verified')""",
             (mhf["id"],),
         )
+        conn.execute(
+            """INSERT INTO partner_evidence
+               (prospect_id, source_hash, source_url, source_title, fact_text, provider, evidence_type, confidence, verification_status)
+               VALUES (?, 'own-old', 'https://www.mentalhealth.example', 'Mental Health Foundation news - Mental Health Foundation',
+                       'Mental Health Foundation reported its own campaign update.', 'media_feeds', 'news_article', 'medium', 'verified')""",
+            (mhf["id"],),
+        )
         conn.commit()
     recent = _recent_pubdate(1)
     fetched: list[str] = []
@@ -386,6 +393,7 @@ def test_article_research_filters_noise_purges_junk_and_uses_local_edition(tmp_p
     assert "COOJ Mental Health Foundation - ItsGoa" not in titles
     assert "Mental Health Foundation news - Mental Health Foundation" not in titles
     assert "Mental Health Foundation responds to Timms Review - Charity Today" in titles
+    assert all("mentalhealth.example" not in item["source_url"] for item in evidence if item["evidence_type"] == "news_article")
     assert fetched and "ceid=GB:en" in fetched[0]
 
     fetched.clear()
