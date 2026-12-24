@@ -21,6 +21,7 @@ BUFFER_PLATFORM_SERVICES = {
 }
 BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
 BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
+BUFFER_CHANNEL_CACHE_ENV = "MIRROR_TALK_BUFFER_CHANNEL_CACHE_SECONDS"
 
 
 def _text(value: Any) -> str:
@@ -46,6 +47,8 @@ class BufferPublisher:
         ]
         if not self.api_key:
             raise PublisherError("Buffer API key is not configured.")
+        self._channels_cache: Optional[List[Dict[str, Any]]] = None
+        self._channels_cache_at = 0.0
 
     @staticmethod
     def enabled() -> bool:
@@ -120,6 +123,12 @@ class BufferPublisher:
         raise PublisherError("Configure the Buffer organization id; multiple organizations are available.")
 
     def channels(self) -> List[Dict[str, Any]]:
+        try:
+            ttl = max(0, int(float(os.environ.get(BUFFER_CHANNEL_CACHE_ENV, "300") or 300)))
+        except (TypeError, ValueError):
+            ttl = 300
+        if self._channels_cache is not None and (time.monotonic() - self._channels_cache_at) < ttl:
+            return [dict(item) for item in self._channels_cache]
         organization_id = self.resolve_organization_id()
         data = self._graphql(
             """query BufferChannels($input: ChannelsInput!) {
@@ -127,7 +136,10 @@ class BufferPublisher:
                }""",
             {"input": {"organizationId": organization_id}},
         )
-        return [item for item in (data.get("channels") or []) if isinstance(item, dict)]
+        channels = [item for item in (data.get("channels") or []) if isinstance(item, dict)]
+        self._channels_cache = [dict(item) for item in channels]
+        self._channels_cache_at = time.monotonic()
+        return channels
 
     def channel_platforms(self) -> Dict[str, Dict[str, Any]]:
         """Return the connected Buffer channel for each supported platform."""

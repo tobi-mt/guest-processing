@@ -743,3 +743,26 @@ def test_metrics_refresh_backs_off_failures_without_starving_other_posts(temp_db
     assert row["metrics_at"] is not None
     assert row["metrics_retry_at"] is None
     assert row["metrics_error"] == ""
+
+
+def test_buffer_channel_lookup_is_cached_to_protect_rate_limits(monkeypatch):
+    from guest_database_manager.buffer_social import BufferPublisher
+
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return FakeResponse({"data": {"channels": [
+            {"id": "ch-x", "name": "Mirror Talk", "service": "twitter"},
+            {"id": "ch-tiktok", "name": "Mirror Talk", "service": "tiktok"},
+        ]}})
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    publisher = BufferPublisher({
+        "organization_id": "org-1", "api_key": "buffer-key", "platforms": ["x", "tiktok"],
+    })
+    first = publisher.channel_platforms()
+    second = publisher.channel_platforms()
+    assert set(first) == set(second) == {"x", "tiktok"}
+    assert first["x"]["id"] == "ch-x"
+    assert len(calls) == 1
