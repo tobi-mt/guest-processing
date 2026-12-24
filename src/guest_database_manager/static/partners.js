@@ -181,8 +181,12 @@
       } catch (error) { /* history may be unavailable in embedded views */ }
     }
     if (scroll) {
-      const anchor = $('#partner-workspace-tabs');
-      if (anchor) window.scrollTo({top: Math.max(0, anchor.getBoundingClientRect().top + window.scrollY - 12), behavior: 'auto'});
+      const panel = document.querySelector(`[data-partner-panel="${tab}"]`);
+      const tabs = $('#partner-workspace-tabs');
+      const compactBar = !tabs || window.matchMedia('(max-width: 900px)').matches;
+      const stickyOffset = compactBar ? 12 : tabs.getBoundingClientRect().height + 86;
+      const top = panel ? panel.getBoundingClientRect().top + window.scrollY - stickyOffset : 0;
+      window.scrollTo({top: Math.max(0, top), behavior: 'auto'});
     }
   }
   function activePartnerFilters() {

@@ -500,7 +500,7 @@ button.is-busy::before {
 .partner-stat:hover { border-color: var(--accent); background: var(--accent-soft); }
 
 .partner-pipeline-card,
-.partner-outreach-card { padding: 1rem 1.1rem; }
+.partner-outreach-card { padding: 1rem 1.1rem; scroll-margin-top: 9.5rem; }
 .partner-card-meta {
   margin: 0.35rem 0 0;
   color: var(--muted);
