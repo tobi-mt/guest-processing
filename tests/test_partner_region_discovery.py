@@ -315,3 +315,17 @@ def test_balanced_discovery_prefers_unrun_flagship_queries_within_each_region():
     assert 2 in picked_ids and 6 in picked_ids
     assert 1 not in picked_ids and 5 not in picked_ids
     assert 4 not in picked_ids
+
+
+def test_discovery_recognises_flagship_faith_and_gospel_profiles():
+    item = {
+        "title": "Award-winning gospel artist Ada Okafor shares faith and hope on new album",
+        "link": "https://punchng.com/ada-okafor-faith-hope",
+        "published_at": _recent_pubdate(1),
+        "publisher": "Premium Times",
+        "summary": "The gospel singer discusses faith, hope and community on her new album.",
+    }
+    candidate, reason = classify_discovery_item(item, partner_type_hint="public_figure", max_age_days=90)
+    assert candidate is not None, reason
+    assert "Ada Okafor" in candidate["candidate_name"]
+    assert candidate["partner_type"] == "public_figure"

@@ -301,6 +301,9 @@ DISCOVERY_HIGH_PROFILE_TERMS = (
     "advocate", "founder", "ceo", "chief executive", "professor", "psychologist",
     "therapist", "counsellor", "counselor", "researcher", "novelist", "journalist",
     "managing director", "medical director", "executive director", "president", "chair",
+    "pastor", "gospel artist", "gospel singer", "gospel musician", "gospel minister",
+    "worship leader", "faith leader", "evangelist", "preacher", "christian artist",
+    "christian singer", "ministry leader",
 )
 DISCOVERY_TRUSTED_PUBLISHERS = (
     # Global wires and established international outlets
