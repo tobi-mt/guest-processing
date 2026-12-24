@@ -120,7 +120,7 @@ def test_partner_async_submit_handlers_retain_the_form_reference() -> None:
 
     assert javascript.count("const target = event.currentTarget;") == 2
     assert "event.currentTarget.reset()" not in javascript
-    assert 'partners.js?v=20261224.2' in html
+    assert 'partners.js?v=20261224.3' in html
 
 
 def test_intake_continue_uses_immediate_browser_validation_feedback() -> None:
@@ -538,14 +538,20 @@ def test_partner_recipient_filter_reveals_actions_and_preserves_selected_recipie
     assert "filterProspects({revealStage:true})" in javascript
     assert "const workflow = card.querySelector('.partner-workflow');" in javascript
     assert "if (workflow) workflow.open = true;" in javascript
-    assert 'data-stage-filter="outreach"' in html
+    assert 'data-outreach-filter="all"' in html
+    assert 'data-outreach-filter="follow_up"' in html
+    assert 'data-partner-tab="sent"' in html
+    assert 'data-partner-tab="pipeline"' in html
+    assert 'id="outreach-prospects"' in html
+    assert 'id="partner-sent-list-panel"' in html
+    assert 'id="partner-tab-overview"' in html
     assert "partner-outreach-state" in javascript
     assert 'class="partner-recipient"' in javascript
     assert "async function reloadAndReveal(prospectId" in javascript
     assert "clearFilters:Boolean(changesStage)" in javascript
     assert "revealProspect(prospectId)" in javascript
     assert "Continue: ${stageLabel[stage]}" in javascript
-    assert "latestProspects.length === 0 || visible !== 0" in javascript
+    assert "activeItems.length === 0 || visible !== 0" in javascript
     assert 'id="partner-workflow-status"' in html
     assert "setWorkflowStatus" in javascript
     assert "openPitchReview" in javascript
@@ -554,9 +560,14 @@ def test_partner_recipient_filter_reveals_actions_and_preserves_selected_recipie
     assert "setButtonBusy" in javascript
     assert "button.is-busy" in (STATIC_ROOT / "partners.css").read_text(encoding="utf-8")
     assert "card.scrollIntoView({block:'start', behavior:window.matchMedia" not in javascript
-    assert "partners.css?v=20261224.1" in html
-    assert "partners.js?v=20261224.2" in html
-    assert 'data-stage-filter="follow_up"' in html
+    assert "partners.css?v=20261224.2" in html
+    assert "partners.js?v=20261224.3" in html
+    assert 'role="tablist"' in html
+    assert 'id="partner-overview-stats"' in html
+    assert "activateTab" in javascript
+    assert "filterOutreachProspects" in javascript
+    assert "partner-outreach-details" in javascript
+    assert "partner-workspace-tabs" in (STATIC_ROOT / "partners.css").read_text(encoding="utf-8")
     assert "renderEmailPreviewNode" in javascript
     assert "hydrateEmailPreviews" in javascript
     assert "data-email-preview" in javascript

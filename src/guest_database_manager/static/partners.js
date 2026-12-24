@@ -18,6 +18,10 @@
   let latestTemplates = [];
   let roleInboxMinFit = 75;
   let recommendedMinFit = 70;
+  const PARTNER_TABS = ['overview', 'pipeline', 'sent', 'discover', 'insights'];
+  const isOutreachStage = (stage) => stage === 'outreach' || stage === 'follow_up';
+  let activeOutreachFilter = 'all';
+  let activeTab = 'overview';
   const skippedNext = new Set();
   const activeDraftsOf = (item) => (item.drafts || []).filter((draft) => draft.status !== 'retired');
   const recipientKindLabel = (kind) => ({named_person: 'Named recipient', role_inbox: 'Team inbox'}[kind] || 'Needs recipient');
@@ -144,12 +148,42 @@
     }));
   }
   function setActiveStage(stage) {
-    activeStage = stage;
+    activeStage = ['all', 'recommended', 'contact', 'research', 'sources', 'pitch'].includes(stage) ? stage : 'all';
     document.querySelectorAll('[data-stage-filter]').forEach((button) => {
-      const active = button.dataset.stageFilter === stage;
+      const active = button.dataset.stageFilter === activeStage;
       button.classList.toggle('is-active', active);
       button.setAttribute('aria-pressed', String(active));
     });
+  }
+  function setOutreachFilter(filter) {
+    activeOutreachFilter = ['all', 'follow_up'].includes(filter) ? filter : 'all';
+    document.querySelectorAll('[data-outreach-filter]').forEach((button) => {
+      const active = button.dataset.outreachFilter === activeOutreachFilter;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+  }
+  function activateTab(tab, {scroll = false, updateHash = true} = {}) {
+    if (!PARTNER_TABS.includes(tab)) tab = 'overview';
+    activeTab = tab;
+    document.querySelectorAll('[data-partner-tab]').forEach((button) => {
+      const active = button.dataset.partnerTab === tab;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-selected', String(active));
+      button.tabIndex = active ? 0 : -1;
+    });
+    document.querySelectorAll('[data-partner-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.partnerPanel !== tab;
+    });
+    if (updateHash) {
+      try {
+        history.replaceState(null, '', tab === 'overview' ? location.pathname + location.search : `#${tab}`);
+      } catch (error) { /* history may be unavailable in embedded views */ }
+    }
+    if (scroll) {
+      const anchor = $('#partner-workspace-tabs');
+      if (anchor) window.scrollTo({top: Math.max(0, anchor.getBoundingClientRect().top + window.scrollY - 12), behavior: 'auto'});
+    }
   }
   function activePartnerFilters() {
     return {
@@ -158,6 +192,13 @@
       partner_type: $('#partner-type-filter')?.value || '',
       recipient: $('#partner-recipient-filter')?.value || '',
       sort: $('#partner-sort')?.value || 'fit',
+    };
+  }
+  function activeOutreachFilters() {
+    return {
+      query: $('#outreach-search')?.value.trim().toLowerCase() || '',
+      filter: activeOutreachFilter,
+      sort: $('#outreach-sort')?.value || 'follow_up',
     };
   }
   function populatePartnerTypeFilter(options) {
@@ -169,34 +210,29 @@
     select.innerHTML = '<option value="">All partner types</option>' + values.map((item) => `<option value="${escape(item.value)}">${escape(item.label)}</option>`).join('');
     select.value = values.some((item) => item.value === current) ? current : '';
   }
-  function filterProspects({revealStage = false} = {}) {
+  function filterActiveProspects({revealStage = false} = {}) {
     const filters = activePartnerFilters();
+    const activeItems = latestProspects.filter((item) => !isOutreachStage(stageFor(item)));
     const container = $('#prospects');
-    const cards = [...document.querySelectorAll('.partner-card')];
+    if (!container) return;
+    const cards = [...container.querySelectorAll('.partner-card')];
     const cardsById = new Map(cards.map((card) => [String(card.dataset.prospectId), card]));
-    const sorted = sortProspects(latestProspects, filters.sort);
+    const sorted = sortProspects(activeItems, filters.sort);
     sorted.forEach((item) => {
       const card = cardsById.get(String(item.id));
       if (card) container.appendChild(card);
     });
     let visible = 0;
-    const filteredIds = new Set();
     sorted.forEach((item) => {
       const card = cardsById.get(String(item.id));
       if (!card) return;
       const show = matchesFilters(item, filters.query, filters.stage, filters);
       card.hidden = !show;
-      if (show) {
-        visible += 1;
-        filteredIds.add(String(item.id));
-      }
+      if (show) visible += 1;
       if (revealStage && show && filters.stage !== 'all') {
         const workflow = card.querySelector('.partner-workflow');
         if (workflow) workflow.open = true;
       }
-    });
-    cards.forEach((card) => {
-      if (!filteredIds.has(String(card.dataset.prospectId))) card.hidden = true;
     });
     const activeLabels = [];
     if (filters.query) activeLabels.push(`search “${filters.query}”`);
@@ -204,8 +240,10 @@
     if (filters.partner_type) activeLabels.push(filters.partner_type.replaceAll('_', ' '));
     if (filters.recipient) activeLabels.push(filters.recipient.replaceAll('_', ' '));
     const sortLabel = $('#partner-sort')?.selectedOptions?.[0]?.textContent || '';
-    $('#prospect-count').textContent = `${visible} of ${latestProspects.length} partners shown${activeLabels.length ? ` · ${activeLabels.join(' · ')}` : ''}${sortLabel ? ` · sorted by ${sortLabel.toLowerCase()}` : ''}`;
-    $('#partner-filter-empty').hidden = latestProspects.length === 0 || visible !== 0;
+    const countTarget = $('#prospect-count');
+    if (countTarget) countTarget.textContent = `${visible} of ${activeItems.length} active prospect${activeItems.length === 1 ? '' : 's'} shown${activeLabels.length ? ` · ${activeLabels.join(' · ')}` : ''}${sortLabel ? ` · sorted by ${sortLabel.toLowerCase()}` : ''}`;
+    const emptyTarget = $('#partner-filter-empty');
+    if (emptyTarget) emptyTarget.hidden = activeItems.length === 0 || visible !== 0;
     const hasFilters = Boolean(
       filters.query
       || filters.stage !== 'all'
@@ -213,14 +251,74 @@
       || filters.recipient
       || filters.sort !== 'fit'
     );
-    $('#clear-partner-filters').hidden = !hasFilters;
+    const clearButton = $('#clear-partner-filters');
+    if (clearButton) clearButton.hidden = !hasFilters;
+  }
+  function outreachSearchText(item) {
+    const subjects = (item.drafts || []).map((draft) => draft.subject || '');
+    return [
+      item.organisation_name, item.partner_type, item.contact_name, item.contact_email,
+      item.outreach?.subject, ...subjects,
+    ].join(' ').toLowerCase();
+  }
+  function filterOutreachProspects() {
+    const filters = activeOutreachFilters();
+    const container = $('#outreach-prospects');
+    if (!container) return;
+    const outreachItems = latestProspects.filter((item) => isOutreachStage(stageFor(item)));
+    const cards = [...container.querySelectorAll('.partner-card')];
+    const cardsById = new Map(cards.map((card) => [String(card.dataset.prospectId), card]));
+    const sentAt = (item) => String(item.outreach?.outbox?.sent_at || item.outreach?.approved_at || item.updated_at || '');
+    const sorters = {
+      follow_up: (a, b) => (
+        Number(stageFor(b) === 'follow_up') - Number(stageFor(a) === 'follow_up')
+        || sentAt(b).localeCompare(sentAt(a))
+        || Number(b.fit_score || 0) - Number(a.fit_score || 0)
+      ),
+      recent: (a, b) => sentAt(b).localeCompare(sentAt(a)) || Number(b.id || 0) - Number(a.id || 0),
+      name: (a, b) => String(a.organisation_name || '').localeCompare(String(b.organisation_name || '')) || Number(a.id || 0) - Number(b.id || 0),
+      fit: (a, b) => Number(b.fit_score || 0) - Number(a.fit_score || 0) || sentAt(b).localeCompare(sentAt(a)),
+    };
+    const matches = (item) => {
+      if (filters.filter === 'follow_up' && stageFor(item) !== 'follow_up') return false;
+      return !filters.query || outreachSearchText(item).includes(filters.query);
+    };
+    const sorted = outreachItems.filter(matches).sort(sorters[filters.sort] || sorters.follow_up);
+    sorted.forEach((item) => {
+      const card = cardsById.get(String(item.id));
+      if (card) container.appendChild(card);
+    });
+    const visibleIds = new Set(sorted.map((item) => String(item.id)));
+    cards.forEach((card) => { card.hidden = !visibleIds.has(String(card.dataset.prospectId)); });
+    const countTarget = $('#outreach-count');
+    if (countTarget) {
+      const labels = [];
+      if (filters.query) labels.push(`search “${filters.query}”`);
+      if (filters.filter === 'follow_up') labels.push('follow-up due');
+      if (filters.sort !== 'follow_up') {
+        const sortLabel = $('#outreach-sort')?.selectedOptions?.[0]?.textContent || '';
+        if (sortLabel) labels.push(`sorted by ${sortLabel.toLowerCase()}`);
+      }
+      countTarget.textContent = `${sorted.length} of ${outreachItems.length} sent pitch${outreachItems.length === 1 ? '' : 'es'} shown${labels.length ? ` · ${labels.join(' · ')}` : ''}`;
+    }
+    const emptyTarget = $('#outreach-empty');
+    if (emptyTarget) emptyTarget.hidden = outreachItems.length === 0 || sorted.length !== 0;
+    const clearButton = $('#clear-outreach-filters');
+    if (clearButton) clearButton.hidden = !(filters.query || filters.filter !== 'all' || filters.sort !== 'follow_up');
+  }
+  function filterProspects({revealStage = false} = {}) {
+    filterActiveProspects({revealStage});
+    filterOutreachProspects();
   }
   function showAllPartners() {
-    $('#partner-search').value = '';
+    if ($('#partner-search')) $('#partner-search').value = '';
     if ($('#partner-type-filter')) $('#partner-type-filter').value = '';
     if ($('#partner-recipient-filter')) $('#partner-recipient-filter').value = '';
     if ($('#partner-sort')) $('#partner-sort').value = 'fit';
+    if ($('#outreach-search')) $('#outreach-search').value = '';
+    if ($('#outreach-sort')) $('#outreach-sort').value = 'follow_up';
     setActiveStage('all');
+    setOutreachFilter('all');
     filterProspects();
   }
   function revealProspect(id) {
@@ -258,12 +356,21 @@
     const fit = Number(item.fit_score) > 0 ? `Fit ${item.fit_score}/100 · ` : '';
     target.innerHTML = `<div><p class="eyebrow">Next best action · ${escape(stageLabel[stage])}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(why)}</p><p class="field-hint">${escape(fit)}${escape(item.research_summary || 'Research is still being gathered.')}</p></div><div class="partner-next-actions"><button class="primary-button" type="button" data-next-step="${item.id}" data-next-action="${step.action}">${escape(step.label)}</button><button class="ghost-button" type="button" data-skip-next="${item.id}">Skip for now</button></div>`;
   }
-  function openPitchReview(prospectId) {
+  function ensureCardAccessible(prospectId) {
     let card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
-    if (!card) return;
+    if (!card) return null;
+    const item = latestProspects.find((entry) => String(entry.id) === String(prospectId));
+    const panel = card.closest('[data-partner-panel]');
+    const tab = panel?.dataset.partnerPanel || (item && isOutreachStage(stageFor(item)) ? 'sent' : 'pipeline');
+    if (panel?.hidden) activateTab(tab, {scroll: false});
     if (card.hidden) {
-      // The user explicitly asked to review this pitch. Clear only filters hiding it.
-      setActiveStage('all');
+      if (tab === 'sent') {
+        setOutreachFilter('all');
+        if ($('#outreach-search')) $('#outreach-search').value = '';
+      } else {
+        setActiveStage('all');
+        if ($('#partner-recipient-filter')) $('#partner-recipient-filter').value = '';
+      }
       filterProspects();
       card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
       if (card && card.hidden) {
@@ -271,6 +378,10 @@
         card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
       }
     }
+    return card;
+  }
+  function openPitchReview(prospectId) {
+    const card = ensureCardAccessible(prospectId);
     if (!card || card.hidden) return;
     revealProspect(prospectId);
     card.scrollIntoView({block: 'start', behavior: 'auto'});
@@ -311,26 +422,26 @@
   }
   async function reloadAndReveal(prospectId, {clearFilters = false, focusSelector = '', stageAfter = ''} = {}) {
     const anchorBefore = prospectId ? document.querySelector(`[data-prospect-id="${prospectId}"]`) : null;
-    const anchorTopBefore = anchorBefore ? anchorBefore.getBoundingClientRect().top : null;
+    const anchorVisibleBefore = Boolean(anchorBefore && !anchorBefore.hidden && !anchorBefore.closest('[data-partner-panel]')?.hidden);
+    const anchorTopBefore = anchorVisibleBefore ? anchorBefore.getBoundingClientRect().top : null;
     const scrollY = window.scrollY;
     const scrollX = window.scrollX;
     if (clearFilters && !prospectId) showAllPartners();
     await load();
-    if (stageAfter && stageAfter !== activeStage) {
+    const targetItem = prospectId ? latestProspects.find((entry) => String(entry.id) === String(prospectId)) : null;
+    const targetTab = targetItem ? (isOutreachStage(stageFor(targetItem)) ? 'sent' : 'pipeline') : '';
+    if (targetTab) activateTab(targetTab, {scroll: false});
+    if (stageAfter === 'outreach' || stageAfter === 'follow_up') {
+      setOutreachFilter('all');
+      if ($('#outreach-search')) $('#outreach-search').value = '';
+      filterProspects();
+    } else if (stageAfter && stageAfter !== activeStage && targetTab === 'pipeline') {
       setActiveStage(stageAfter);
       filterProspects();
     }
     let card = prospectId ? document.querySelector(`[data-prospect-id="${prospectId}"]`) : null;
     if (card && card.hidden && clearFilters) {
-      // Keep search/type filters if possible; only clear the stage/recipient view that hides the active card.
-      setActiveStage('all');
-      if ($('#partner-recipient-filter')) $('#partner-recipient-filter').value = '';
-      filterProspects();
-      card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
-      if (card && card.hidden) {
-        showAllPartners();
-        card = document.querySelector(`[data-prospect-id="${prospectId}"]`);
-      }
+      card = ensureCardAccessible(prospectId);
     }
     if (prospectId) revealProspect(prospectId);
     if (card && !card.hidden && anchorTopBefore !== null) {
@@ -345,6 +456,9 @@
           card.scrollIntoView({block: 'nearest', behavior: 'auto'});
         }
       }
+    } else if (card && !card.hidden) {
+      // Action started from another tab or section (for example Overview): bring the updated card into view.
+      card.scrollIntoView({block: 'start', behavior: 'auto'});
     } else {
       window.scrollTo({top: scrollY, left: scrollX, behavior: 'auto'});
     }
@@ -472,7 +586,9 @@
     </tr>`).join('') : '<tr><td colspan="5">No tracked links in sent emails yet.</td></tr>';
     const events = recent.length ? `<div class="partner-overview-block"><h3>Recent engagement</h3><ul class="partner-overview-event-list">${recent.slice(0, 12).map((event) => `<li><strong>${escape(event.event_type === 'click' ? 'Link click' : 'Email open')}</strong> · ${escape(event.organisation_name || '')} · ${escape(overviewWhen(event.created_at))}${event.target_url ? `<br><a href="${safeUrl(event.target_url)}" target="_blank" rel="noopener">${escape(event.target_url)}</a>` : ''}</li>`).join('')}</ul></div>` : '';
     target.innerHTML = `${kpis}
-      <div class="partner-overview-columns">
+      <details class="partner-overview-details">
+        <summary>Sent emails, tracked links &amp; recent engagement</summary>
+        <div class="partner-overview-columns">
         <div class="partner-overview-block">
           <h3>Sent emails &amp; partner engagement</h3>
           <div class="partner-overview-table-wrap"><table class="partner-overview-table">
@@ -487,8 +603,33 @@
             <tbody>${linkRows}</tbody>
           </table></div>
         </div>
-      </div>
-      ${events}`;
+        </div>
+        ${events}
+      </details>`;
+  }
+  function renderOverviewStats(data) {
+    const target = $('#partner-overview-stats');
+    if (!target) return;
+    const prospects = data.prospects || [];
+    const activeItems = prospects.filter((item) => !isOutreachStage(stageFor(item)));
+    const outreachItems = prospects.filter((item) => isOutreachStage(stageFor(item)));
+    const countStage = (stage) => activeItems.filter((item) => stageFor(item) === stage).length;
+    const recommended = activeItems.filter((item) => item.recommendation?.recommended).length;
+    const followUp = outreachItems.filter((item) => stageFor(item) === 'follow_up').length;
+    const replies = Number(data.outcome_summary?.counts?.replied || 0);
+    const sent = Number(data.outreach_overview?.sent || 0);
+    const stat = (label, value, note, attrs) => `<button class="partner-stat" type="button" ${attrs}><span>${escape(label)}</span><strong>${escape(value)}</strong><small>${escape(note)}</small></button>`;
+    target.innerHTML = [
+      stat('Active prospects', activeItems.length, 'Not sent yet', 'data-jump-tab="pipeline" data-jump-stage="all"'),
+      stat('Recommended', recommended, 'Recipient + 2 sources + fit 70+', 'data-jump-tab="pipeline" data-jump-stage="recommended"'),
+      stat('Needs recipient', countStage('contact'), 'Find and verify the right person', 'data-jump-tab="pipeline" data-jump-stage="contact"'),
+      stat('Needs verification', countStage('research'), 'Confirm the recipient role', 'data-jump-tab="pipeline" data-jump-stage="research"'),
+      stat('Needs evidence', countStage('sources'), 'Add a second independent source', 'data-jump-tab="pipeline" data-jump-stage="sources"'),
+      stat('Ready to pitch', countStage('pitch'), 'Draft, review and approve', 'data-jump-tab="pipeline" data-jump-stage="pitch"'),
+      stat('Sent', sent, 'Approved and queued', 'data-jump-tab="sent" data-outreach-jump="all"'),
+      stat('Follow-up due', followUp, 'Sent, no reply yet', 'data-jump-tab="sent" data-outreach-jump="follow_up"'),
+      stat('Replies', replies, 'Recorded partner replies', 'data-jump-tab="sent" data-outreach-jump="all"'),
+    ].join('');
   }
   async function load() {
     const [data, suggestionData, engine] = await Promise.all([request('/api/partners'), request('/api/partners/suggestions'), request('/api/partners/engine/status')]);
@@ -529,23 +670,34 @@
     const stretchHtml = stretch.length ? `<section class="partner-lookalike-stretch"><p class="eyebrow">Stretch goal</p><h3>${escape(stretchGoal.label || 'Breakthrough reach')}</h3><p>${escape(stretchGoal.why || '')}</p>${stretchGoal.quality_gate ? `<p class="field-hint">${escape(stretchGoal.quality_gate)}</p>` : ''}<div class="lookalike-grid">${stretch.map(segmentCard).join('')}</div>${(stretchGoal.principles || []).length ? `<ul>${stretchGoal.principles.map((item) => `<li>${escape(item)}</li>`).join('')}</ul>` : ''}</section>` : '';
     $('#partner-lookalikes').innerHTML = (segments.length ? `<div class="lookalike-grid">${segments.map(segmentCard).join('')}</div><p class="field-hint">${escape(lookalikes.source_note || 'Verify every source before adding a prospect.')}</p>` : '<p>No lookalike segments yet. Add or enrich a few prospects first.</p>') + stretchHtml;
     $('#suggestions').innerHTML = suggestionData.suggestions.map((item, index) => `<article class="card"><h3>${escape(item.organisation_name)}</h3><p>${escape(item.research_summary)}</p><p>${item.evidence.length} public sources retained on import.</p><button class="secondary-button" type="button" data-import="${index}">Import for review</button></article>`).join('') || '<p>No current suggestions.</p>';
-    const stageCounts = data.prospects.reduce((counts, item) => { const stage = stageFor(item); counts[stage] += 1; return counts; }, {contact:0, research:0, sources:0, pitch:0, follow_up:0, outreach:0});
-    const recommendedCount = data.prospects.filter((item) => item.recommendation?.recommended).length;
-    $('[data-stage-count="all"]').textContent = data.prospects.length;
-    Object.entries(stageCounts).forEach(([stage, count]) => { $(`[data-stage-count="${stage}"]`).textContent = count; });
+    const activePipelineItems = latestProspects.filter((item) => !isOutreachStage(stageFor(item)));
+    const outreachItems = latestProspects.filter((item) => isOutreachStage(stageFor(item)));
+    const stageCounts = activePipelineItems.reduce((counts, item) => { const stage = stageFor(item); counts[stage] = (counts[stage] || 0) + 1; return counts; }, {contact:0, research:0, sources:0, pitch:0});
+    const recommendedCount = activePipelineItems.filter((item) => item.recommendation?.recommended).length;
+    const allStageCounter = $('[data-stage-count="all"]');
+    if (allStageCounter) allStageCounter.textContent = activePipelineItems.length;
+    Object.entries(stageCounts).forEach(([stage, count]) => { const counter = $(`[data-stage-count="${stage}"]`); if (counter) counter.textContent = count; });
     const recommendedCounter = $('[data-stage-count="recommended"]');
     if (recommendedCounter) recommendedCounter.textContent = recommendedCount;
-    $('#prospects').innerHTML = data.prospects.length ? data.prospects.map((item) => {
+    const outreachAllCounter = $('[data-outreach-count="all"]');
+    if (outreachAllCounter) outreachAllCounter.textContent = outreachItems.length;
+    const followUpCounter = $('[data-outreach-count="follow_up"]');
+    if (followUpCounter) followUpCounter.textContent = outreachItems.filter((item) => stageFor(item) === 'follow_up').length;
+    renderOverviewStats(data);
+    const activeCards = [];
+    const outreachCards = [];
+    data.prospects.forEach((item) => {
       const id = item.id;
       const stage = stageFor(item);
       const step = nextStepFor(item, {hasTemplates: latestTemplates.length > 0});
       const activeDrafts = (item.drafts || []).filter((draft) => draft.status !== 'retired');
       const selectedDraft = activeDrafts.find((draft) => draft.selected_at || draft.status === 'approved');
-      const isOutreach = stage === 'outreach' || stage === 'follow_up';
+      const isOutreach = isOutreachStage(stage);
       const isFollowUp = stage === 'follow_up';
+      const outreach = item.outreach || {};
       let next = '';
+      let outreachView = null;
       if (isOutreach) {
-        const outreach = item.outreach || {};
         const outbox = outreach.outbox || {};
         const outboxLabels = {
           sent: 'Sent', pending: 'Queued — waiting for outbox worker', sending: 'Sending now',
@@ -577,9 +729,19 @@
           ${followUpDraft ? `<form data-draft-edit-form="${followUpDraft.id}" class="pitch-editor partner-follow-up-editor"><label>Subject<input name="subject" value="${escape(followUpDraft.subject)}" required></label><label>Email<textarea name="body" required>${escape(followUpDraft.body)}</textarea></label>${followUpDraft.status === 'draft' ? '<button class="secondary-button">Save follow-up edits</button>' : ''}</form>${followUpDraft.status === 'draft' ? `<div class="partner-follow-up-preview">${renderEmailPreviewNode(followUpDraft.id, {label: 'Rendered follow-up email'})}<details class="partner-sent-preview"><summary>Plain-text version</summary><pre>${escape(followUpDraft.body)}</pre></details></div><button class="primary-button" type="button" data-approve-handoff="${followUpDraft.id}">Approve and queue follow-up</button>` : '<p><strong>Follow-up queued — moved back to Sent / Outreach.</strong></p>'}` : `<button class="primary-button" type="button" data-follow-up="${escape(followUpState.original_draft_id || outreach.draft_id || '')}">Draft follow-up</button>`}
           <p class="field-hint">${escape(FOLLOW_UP_PREVIEW_NOTE)}</p>
         </section>` : '';
-        next = `<section class="partner-outreach-state" aria-label="Outreach status">
-          <div class="partner-outreach-heading"><span class="partner-badge ${outbox.status === 'sent' ? 'is-named' : 'is-role'}">${escape(stateText)}</span><h4>Outreach status</h4></div>
-          <dl class="partner-outreach-meta">
+        const outcomeControl = `<div class="partner-outreach-outcome"><label>Record outcome<select data-outcome-select="${id}">${outcomeOptions}</select></label><button class="secondary-button" type="button" data-outcome="${id}" data-pitch="${escape(outreach.draft_id || '')}">Save outcome</button></div>`;
+        const previewBlock = outreachDraft && outBody ? `<details class="partner-sent-preview"><summary>View ${outbox.status === 'sent' ? 'sent' : 'queued'} email</summary>${renderEmailPreviewNode(outreachDraft.id, {label: 'Rendered email'})}<p class="partner-email-preview-label">Plain-text version</p><pre>${escape(outBody)}</pre></details>` : '';
+        outreachView = {
+          stateText,
+          outSubject,
+          openCount,
+          clickCount,
+          latestOutcome,
+          whenSent,
+          recipientMeta: `${escape(item.contact_name || '')}${item.contact_email ? ` &lt;${escape(item.contact_email)}&gt;` : ''}`,
+          outcomeControl,
+          followUpPanel,
+          detailsBlock: `<dl class="partner-outreach-meta">
             <div><dt>Recipient</dt><dd>${escape(item.contact_name || '')}${item.contact_email ? ` &lt;${escape(item.contact_email)}&gt;` : ''}</dd></div>
             <div><dt>Subject</dt><dd>${escape(outSubject)}</dd></div>
             <div><dt>Outbox</dt><dd>${outbox.id ? `#${escape(outbox.id)} · ${escape(outbox.attempts ?? 0)} attempt${Number(outbox.attempts || 0) === 1 ? '' : 's'}` : '—'}</dd></div>
@@ -591,9 +753,8 @@
           </dl>
           ${outbox.last_error ? `<p class="message">${escape(outbox.last_error)}</p>` : ''}
           ${clickedUrls.length ? `<details class="partner-sent-preview"><summary>Clicked links (${escape(clickedUrls.length)})</summary><ul>${clickedUrls.map((click) => `<li><a href="${escape(click.url)}" target="_blank" rel="noopener">${escape(click.url)}</a>${click.last_clicked_at ? ` <small>${escape(new Date(click.last_clicked_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}))}</small>` : ''}</li>`).join('')}</ul></details>` : ''}
-          <div class="partner-outreach-outcome"><label>Record outcome<select data-outcome-select="${id}">${outcomeOptions}</select></label><button class="secondary-button" type="button" data-outcome="${id}" data-pitch="${escape(outreach.draft_id || '')}">Save outcome</button></div>
-          ${outreachDraft && outBody ? `<details class="partner-sent-preview"><summary>View ${outbox.status === 'sent' ? 'sent' : 'queued'} email</summary>${renderEmailPreviewNode(outreachDraft.id, {label: 'Rendered email'})}<p class="partner-email-preview-label">Plain-text version</p><pre>${escape(outBody)}</pre></details>` : ''}
-        </section>${followUpPanel}`;
+          ${previewBlock}`,
+        };
       } else if (!item.contact_name) {
         const candidates = (item.contact_candidates || []).map((candidate) => {
           const roleInbox = candidate.recipient_kind === 'role_inbox' || !String(candidate.contact_name || '').trim() || /^(partnerships? team|team|press team|media team|communications team)$/i.test(String(candidate.contact_name || '').trim());
@@ -635,12 +796,53 @@
       const facts = `<dl class="partner-facts"><div><dt>Evidence</dt><dd>${item.evidence.length} source${item.evidence.length === 1 ? '' : 's'} · ${item.readiness.independent_source_domains}/2 domains${evidenceNote}</dd></div><div><dt>Recipient research</dt><dd>${item.contact_research.length ? 'Verified' : (item.recipient_kind === 'role_inbox' ? 'Team inbox fallback' : 'Needed')}</dd></div><div><dt>Pitch drafts</dt><dd>${item.drafts.length || 'None'}</dd></div><div><dt>Audience proof</dt><dd>${reach.lifetime_downloads_plays_views ? `${formatCount(reach.lifetime_downloads_plays_views)} lifetime · ${formatCount(reach.countries_reached)} countries` : 'Building'}</dd></div></dl>`;
       const sponsorBrief = `<details class="sponsor-brief"><summary>Sponsor brief & audience proof</summary><dl><div><dt>Why this sponsor</dt><dd>${escape(item.strategy?.rationale || item.research_summary || 'Evidence is still being gathered.')}</dd></div><div><dt>Audience proof</dt><dd>${escape(reachSummary)}</dd></div><div><dt>Recommended ask</dt><dd>${escape(stageHelp[stage])}</dd></div></dl>${reach.source_note ? `<p class="field-hint">${escape(reach.source_note)}</p>` : ''}</details>`;
       const secondaryTools = `<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}${isOutreach ? '' : `<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div>`}</div></details>`;
-      const headerAction = isOutreach ? '' : `<button class="primary-button" type="button" data-next-step="${id}" data-next-action="${step.action}">${escape(step.label)}</button>`;
-      const cardBody = isOutreach
-        ? `${recipient}${conflictWarning}${reasons}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${next}${secondaryTools}`
-        : `${recipient}${conflictWarning}${reasons}<p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>${facts}${sponsorBrief}<details class="partner-workflow"><summary><span><strong>Continue: ${stageLabel[stage]}</strong><small>${stageHelp[stage]}</small></span></summary><div class="partner-workflow-body">${next}${secondaryTools}</div></details>`;
-      return `<article class="card partner-card${isOutreach ? ' partner-outreach-card' : ''}" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}"><div class="partner-card-header"><div><p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')}</p><h3>${escape(item.organisation_name)}</h3><p>${escape(item.status)} · ${score} · ${escape(item.confidence)} confidence</p><div class="partner-card-badges">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">${escape(item.tier_label || 'Emerging')}</span></div></div><div class="partner-card-aside"><span class="partner-stage">${stageLabel[stage]}</span>${headerAction}</div></div>${cardBody}</article>`;
-    }).join('') : '<p>No prospects yet.</p>';
+      if (isOutreach) {
+        const view = outreachView || {};
+        const outcomeTone = ['replied', 'meeting', 'booked'].includes(view.latestOutcome?.outcome) ? ' is-named' : (['opted_out', 'bounced', 'complained', 'declined'].includes(view.latestOutcome?.outcome) ? ' is-missing' : '');
+        outreachCards.push(`<article class="card partner-card partner-outreach-card" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}">
+          <div class="partner-card-header">
+            <div>
+              <p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')} · ${escape(item.tier_label || 'Outreach')}</p>
+              <h3>${escape(item.organisation_name)}</h3>
+              <p class="partner-card-meta">${view.recipientMeta || ''}${view.outSubject ? ` · ${escape(view.outSubject)}` : ''}</p>
+              <div class="partner-card-badges"><span class="partner-badge ${outreach?.outbox?.status === 'sent' ? 'is-named' : 'is-role'}">${escape(view.stateText || '')}</span><span class="partner-badge">${escape(view.openCount ?? 0)} open${Number(view.openCount) === 1 ? '' : 's'}</span><span class="partner-badge">${escape(view.clickCount ?? 0)} click${Number(view.clickCount) === 1 ? '' : 's'}</span><span class="partner-badge${outcomeTone}">Outcome: ${escape(String(view.latestOutcome?.outcome || 'not recorded').replaceAll('_', ' '))}</span></div>
+            </div>
+            <div class="partner-card-aside"><span class="partner-stage">${stageLabel[stage]}</span>${view.whenSent ? `<small class="partner-stage-date">Sent ${escape(view.whenSent)}</small>` : ''}</div>
+          </div>
+          ${conflictWarning}
+          <p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>
+          <section class="partner-outreach-state" aria-label="Outreach controls">${view.outcomeControl || ''}</section>
+          ${view.followUpPanel || ''}
+          <details class="partner-outreach-details">
+            <summary><span><strong>Sent email, delivery &amp; tracking details</strong><small>Recipient, delivery status, opens, clicks, clicked links, sent preview and research trace</small></span></summary>
+            <div class="partner-outreach-detail-body">${view.detailsBlock || ''}${secondaryTools}</div>
+          </details>
+        </article>`);
+        return;
+      }
+      const recipientSummary = item.contact_name
+        ? `${escape(item.contact_name)}${item.contact_email ? ` &lt;${escape(item.contact_email)}&gt;` : ''}`
+        : 'No recipient yet';
+      activeCards.push(`<article class="card partner-card partner-pipeline-card" data-prospect-id="${id}" data-stage="${stage}" data-search="${search}">
+        <div class="partner-card-header">
+          <div>
+            <p class="eyebrow">${escape(item.partner_type).replaceAll('_', ' ')} · ${escape(item.tier_label || 'Emerging')}</p>
+            <h3>${escape(item.organisation_name)}</h3>
+            <p class="partner-card-meta">${recipientSummary} · ${score} · ${escape(item.confidence)} confidence</p>
+            <div class="partner-card-badges">${recipientBadge(item)}${tierBadge(item)}<span class="partner-badge">${escape(stageLabel[stage])}</span></div>
+          </div>
+          <div class="partner-card-aside"><button class="primary-button" type="button" data-next-step="${id}" data-next-action="${escape(step.action)}">${escape(step.label)}</button></div>
+        </div>
+        <p class="partner-summary">${escape(item.research_summary) || 'No research summary yet.'}</p>
+        ${conflictWarning}
+        <details class="partner-workflow">
+          <summary><span><strong>Continue: ${stageLabel[stage]}</strong><small>${stageHelp[stage]}</small></span></summary>
+          <div class="partner-workflow-body">${recipient}${reasons}${facts}${sponsorBrief}${next}${secondaryTools}</div>
+        </details>
+      </article>`);
+    });
+    $('#prospects').innerHTML = activeCards.length ? activeCards.join('') : '<p class="empty-state">No active prospects waiting right now. Discover new partners or check Sent / Outreach.</p>';
+    $('#outreach-prospects').innerHTML = outreachCards.length ? outreachCards.join('') : '<p class="empty-state">No sent partner emails yet. Approved pitches appear here automatically.</p>';
     filterProspects();
     renderNextAction(data.prospects);
     hydrateEmailPreviews().catch(() => {});
@@ -678,7 +880,7 @@
       if (button.isConnected) setButtonBusy(button, false);
     }
   });
-  $('#prospects').addEventListener('submit', async (event) => {
+  async function handleProspectSubmit(event) {
     const form = event.target;
     const id = form.dataset.contactForm || form.dataset.contactResearchForm || form.dataset.evidenceForm;
     const draftId = form.dataset.draftEditForm;
@@ -709,8 +911,8 @@
     } finally {
       delete form.dataset.submitting;
     }
-  });
-  $('#prospects').addEventListener('click', async (event) => {
+  }
+  async function handleProspectClick(event) {
     const button = event.target.closest('[data-next-step], [data-review], [data-outcome], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-best-contact], [data-select-draft], [data-approve-handoff], [data-handoff], [data-follow-up]');
     if (!button || button.disabled) return;
     const prospectId = button.closest('.partner-card')?.dataset.prospectId;
@@ -736,7 +938,11 @@
       setCardBusy(card, false);
       if (button.isConnected) setButtonBusy(button, false);
     }
-  });
+  }
+  $('#prospects').addEventListener('submit', handleProspectSubmit);
+  $('#outreach-prospects').addEventListener('submit', handleProspectSubmit);
+  $('#prospects').addEventListener('click', handleProspectClick);
+  $('#outreach-prospects').addEventListener('click', handleProspectClick);
   $('#prospect-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const target = event.currentTarget;
@@ -760,6 +966,61 @@
   $('#partner-sort')?.addEventListener('change', () => filterProspects());
   $('#partner-type-filter')?.addEventListener('change', () => filterProspects());
   $('#partner-recipient-filter')?.addEventListener('change', () => filterProspects());
+  $('#outreach-search')?.addEventListener('input', () => filterOutreachProspects());
+  $('#outreach-sort')?.addEventListener('change', () => filterOutreachProspects());
+  $('#clear-outreach-filters')?.addEventListener('click', () => {
+    if ($('#outreach-search')) $('#outreach-search').value = '';
+    if ($('#outreach-sort')) $('#outreach-sort').value = 'follow_up';
+    setOutreachFilter('all');
+    filterOutreachProspects();
+  });
+  $('#partner-outreach-filters')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-outreach-filter]');
+    if (!button) return;
+    setOutreachFilter(button.dataset.outreachFilter);
+    filterOutreachProspects();
+    document.querySelector('#partner-sent-list-panel')?.scrollIntoView({block: 'start'});
+  });
+  $('#partner-overview-stats')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-jump-tab]');
+    if (!button) return;
+    const tab = button.dataset.jumpTab;
+    const label = button.querySelector('span')?.textContent || 'View';
+    activateTab(tab, {scroll: false});
+    if (tab === 'pipeline') {
+      setActiveStage(button.dataset.jumpStage || 'all');
+      filterProspects();
+      document.querySelector('#partner-review-queue')?.scrollIntoView({block: 'start'});
+    } else if (tab === 'sent') {
+      setOutreachFilter(button.dataset.outreachJump || 'all');
+      filterProspects();
+      document.querySelector('#partner-sent-list-panel')?.scrollIntoView({block: 'start'});
+    }
+    setWorkflowStatus(`Opened: ${label}.`, 'success');
+  });
+  $('#partner-workspace-tabs')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-partner-tab]');
+    if (!button) return;
+    activateTab(button.dataset.partnerTab, {scroll: true});
+  });
+  $('#partner-workspace-tabs')?.addEventListener('keydown', (event) => {
+    const current = event.target.closest('[data-partner-tab]');
+    if (!current || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const index = PARTNER_TABS.indexOf(activeTab);
+    let nextIndex = index;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % PARTNER_TABS.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + PARTNER_TABS.length) % PARTNER_TABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = PARTNER_TABS.length - 1;
+    const nextTab = PARTNER_TABS[nextIndex];
+    activateTab(nextTab, {scroll: true});
+    document.querySelector(`[data-partner-tab="${nextTab}"]`)?.focus();
+  });
+  window.addEventListener('hashchange', () => {
+    const hashTab = (location.hash || '').replace(/^#/, '');
+    if (PARTNER_TABS.includes(hashTab) && hashTab !== activeTab) activateTab(hashTab, {updateHash: false});
+  });
   $('#partner-engine-run')?.addEventListener('click', async () => {
     const button = $('#partner-engine-run');
     setButtonBusy(button, true, 'Autopilot running…');
@@ -815,5 +1076,11 @@
       if (submitButton?.isConnected) setButtonBusy(submitButton, false);
     }
   });
-  load().catch((error) => { $('#suggestions').textContent = `Could not load research suggestions: ${error.message}`; $('#prospects').textContent = `Could not load prospects: ${error.message}`; });
+  const initialTab = (location.hash || '').replace(/^#/, '');
+  activateTab(PARTNER_TABS.includes(initialTab) ? initialTab : 'overview', {updateHash: false});
+  load().catch((error) => {
+    $('#suggestions').textContent = `Could not load research suggestions: ${error.message}`;
+    $('#prospects').textContent = `Could not load prospects: ${error.message}`;
+    if ($('#outreach-prospects')) $('#outreach-prospects').textContent = `Could not load sent pitches: ${error.message}`;
+  });
 })();
