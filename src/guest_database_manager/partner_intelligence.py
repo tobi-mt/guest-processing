@@ -2608,7 +2608,7 @@ class PartnerIntelligence:
             '<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="color-scheme" content="light dark">'
             '<meta name="supported-color-schemes" content="light dark">'
-            '</head><body><div style="padding:16px 18px 20px;">'
+            '</head><body><div style="padding:16px 10px 20px;">'
             + "".join(rendered_paragraphs)
             + pixel
             + "</div></body></html>"

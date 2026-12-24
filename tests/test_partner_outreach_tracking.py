@@ -125,7 +125,7 @@ def test_partner_email_tracking_records_opens_and_clicks_without_personal_data(t
     html = service.partner_intelligence.outreach_html(outbox_id, body)
     assert "/api/partner-outreach/track/open" in html
     assert "/api/partner-outreach/track/click" in html
-    assert "padding:16px 18px 20px" in html
+    assert "padding:16px 10px 20px" in html
     assert ">Mirror Talk</a>" in html
     assert "Listen to " in html
     assert 'name="color-scheme" content="light dark"' in html
