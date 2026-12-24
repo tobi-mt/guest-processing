@@ -4381,7 +4381,7 @@ class GuestWebService:
                 str(item.get("updated_at") or ""),
                 int(item.get("id") or 0),
             ))
-            limit = max(1, min(10, max(int(max_prospects), len(imported_ids))))
+            limit = max(1, min(25, max(int(max_prospects), len(imported_ids))))
             for prospect in candidates[:limit]:
                 prospect_id = int(prospect.get("id") or 0)
                 if not prospect_id:

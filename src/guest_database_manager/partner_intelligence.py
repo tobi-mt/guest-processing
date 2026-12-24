@@ -30,6 +30,7 @@ from guest_database_manager.partner_discovery import (
     default_discovery_queries,
     discovery_feed_url,
     fetch_discovery_feed,
+    infer_discovery_region,
     regional_lookalike_queries,
 )
 from guest_database_manager.partner_sources import (
@@ -3528,7 +3529,11 @@ class PartnerIntelligence:
                     continue
                 prospect_id = None
                 try:
-                    import_region = normalize_region(query_row.get("region"))
+                    import_region = infer_discovery_region(
+                        normalize_region(query_row.get("region")),
+                        candidate.get("publisher") or "",
+                        candidate.get("source_url") or "",
+                    )
                     region_label = REGION_LABELS.get(import_region, "")
                     region_note = f" Region: {region_label}." if import_region and import_region != "global" else ""
                     prospect = self.create_prospect(

@@ -13,6 +13,7 @@ from guest_database_manager.partner_discovery import (
     default_discovery_queries,
     discovery_feed_url,
     extract_candidate_name,
+    infer_discovery_region,
     regional_lookalike_queries,
 )
 from guest_database_manager.partner_intelligence import (
@@ -71,7 +72,7 @@ def test_discovery_rotates_across_regions_and_tags_imported_prospects(tmp_path: 
             "link": f"https://news.example/jane-hope-{n}",
             "published_at": _recent_pubdate(1),
             "summary": "The memoir explores faith, family, resilience, and hope.",
-            "publisher": "Premium Times",
+            "publisher": "Example News",
         }]
 
     imported_regions: set[str] = set()
@@ -252,3 +253,13 @@ def test_discovery_rejects_possessive_common_noun_candidates():
     candidate, reason = classify_discovery_item(item, partner_type_hint="public_figure", max_age_days=90)
     assert candidate is None
     assert reason == "no_subject_name"
+
+
+def test_region_inference_prefers_publisher_and_domain_evidence():
+    assert infer_discovery_region("latin_america", "Billboard", "https://www.billboard.com/story") == "north_america"
+    assert infer_discovery_region("europe", "CBC", "https://www.cbc.ca/news/story") == "north_america"
+    assert infer_discovery_region("africa", "THISDAYLIVE", "https://www.thisdaylive.com/story") == "africa"
+    assert infer_discovery_region("oceania", "Unknown Paper", "https://paper.co.uk/story") == "europe"
+    assert infer_discovery_region("africa", "Unknown Paper", "https://paper.co.ke/story") == "africa"
+    assert infer_discovery_region("asia", "Unknown Paper", "https://paper.com/story") == "asia"
+    assert infer_discovery_region("global", "Unknown Paper", "https://paper.com/story") == "global"

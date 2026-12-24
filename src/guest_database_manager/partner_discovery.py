@@ -44,6 +44,94 @@ CURATED_SIGNALS: tuple[dict[str, Any], ...] = (
             {"source_url": "https://newassets.bakerpublishinggroup.com/misc/catalogs/catalog_sp26/SP26_Nonfiction_Catalog.pdf", "source_title": "Spring 2026 catalogue", "published_at": "2026", "fact_text": "The publisher catalogue presents Capable as guidance for parents helping children face challenges and develop resilience."},
         ),
     },
+    {
+        "organisation_name": "South African Depression and Anxiety Group (SADAG)",
+        "region": "africa",
+        "website": "https://www.sadag.org/",
+        "partner_type": "charity",
+        "research_summary": "South African non-profit mental health organisation providing support, education, advocacy and counselling through helplines and community programmes.",
+        "evidence": (
+            {"source_url": "https://www.sadag.org/", "source_title": "SADAG — South African Depression and Anxiety Group", "fact_text": "SADAG is a South African non-profit mental health organisation that provides support, education, advocacy and counselling through helplines and community programmes."},
+            {"source_url": "https://en.wikipedia.org/wiki/South_African_Depression_and_Anxiety_Group", "source_title": "SADAG overview", "fact_text": "The South African Depression and Anxiety Group (SADAG) is a South African non-profit mental health organisation providing support, education and advocacy."},
+        ),
+    },
+    {
+        "organisation_name": "The Live Love Laugh Foundation",
+        "region": "asia",
+        "website": "https://www.thelivelovelaughfoundation.org/",
+        "partner_type": "charity",
+        "research_summary": "Indian mental health foundation and NGO working to reduce stigma and improve mental health awareness.",
+        "evidence": (
+            {"source_url": "https://www.thelivelovelaughfoundation.org/", "source_title": "Live Love Laugh — Mental Health Foundation & NGO in India", "fact_text": "The Live Love Laugh Foundation is a mental health foundation and NGO in India working to reduce stigma and improve mental health awareness."},
+            {"source_url": "https://en.wikipedia.org/wiki/The_Live_Love_Laugh_Foundation", "source_title": "The Live Love Laugh Foundation overview", "fact_text": "The Live Love Laugh Foundation is a non-profit organisation that deals with mental health issues."},
+        ),
+    },
+    {
+        "organisation_name": "Mental Health Foundation",
+        "region": "europe",
+        "website": "https://www.mentalhealth.org.uk/",
+        "partner_type": "wellbeing",
+        "research_summary": "UK-based charity dedicated to promoting good mental health and addressing mental health issues.",
+        "evidence": (
+            {"source_url": "https://www.mentalhealth.org.uk/", "source_title": "Mental Health Foundation — Everyone deserves good mental health", "fact_text": "The Mental Health Foundation is a UK-based charity dedicated to promoting good mental health and addressing mental health issues."},
+            {"source_url": "https://en.wikipedia.org/wiki/Mental_Health_Foundation", "source_title": "Mental Health Foundation overview", "fact_text": "The Mental Health Foundation is a UK-based charity dedicated to promoting good mental health and addressing mental health issues."},
+        ),
+    },
+    {
+        "organisation_name": "Samaritans",
+        "region": "europe",
+        "website": "https://www.samaritans.org/",
+        "partner_type": "charity",
+        "research_summary": "Registered charity providing emotional support to anyone in emotional distress or at risk of suicide through listening services.",
+        "evidence": (
+            {"source_url": "https://www.samaritans.org/", "source_title": "Samaritans — Here to listen", "fact_text": "Samaritans is a registered charity aimed at providing emotional support to anyone in emotional distress, struggling to cope, or at risk of suicide through listening services."},
+            {"source_url": "https://en.wikipedia.org/wiki/Samaritans_(charity)", "source_title": "Samaritans (charity) overview", "fact_text": "Samaritans is a registered charity providing emotional support to anyone in emotional distress, struggling to cope or at risk of suicide through listening services."},
+        ),
+    },
+    {
+        "organisation_name": "Centro de Valorização da Vida (CVV)",
+        "region": "latin_america",
+        "website": "https://cvv.org.br/",
+        "partner_type": "charity",
+        "research_summary": "Brazilian non-profit civil association providing emotional support and suicide prevention services.",
+        "evidence": (
+            {"source_url": "https://cvv.org.br/", "source_title": "CVV — Centro de Valorização da Vida", "fact_text": "CVV is a Brazilian non-profit civil association providing emotional support and suicide prevention services."},
+            {"source_url": "https://pt.wikipedia.org/wiki/Centro_de_Valoriza%C3%A7%C3%A3o_da_Vida", "source_title": "Centro de Valorização da Vida overview", "fact_text": "Centro de Valorização da Vida (CVV) is a Brazilian non-profit civil association founded in 1962 that offers emotional support and suicide prevention."},
+        ),
+    },
+    {
+        "organisation_name": "Embrace",
+        "region": "middle_east",
+        "website": "https://embracelebanon.org/",
+        "partner_type": "charity",
+        "research_summary": "Lebanese NGO working since 2013 to make mental health care accessible in Lebanon and operating the 1564 support helpline.",
+        "evidence": (
+            {"source_url": "https://embracelebanon.org/", "source_title": "Embrace — Mental health care for everyone in Lebanon", "fact_text": "Embrace is a Lebanese NGO working since 2013 so that mental health care reaches everyone in Lebanon and operates the 1564 support helpline."},
+            {"source_url": "https://www.propeace.de/en/embrace-mental-health-care-and-suicide-prevention", "source_title": "Embrace: Mental Health Care and Suicide Prevention — Pro Peace", "fact_text": "Since 2013, the Lebanese non-profit organisation Embrace has worked in mental health care and suicide prevention."},
+        ),
+    },
+    {
+        "organisation_name": "Beyond Blue",
+        "region": "oceania",
+        "website": "https://www.beyondblue.org.au/",
+        "partner_type": "wellbeing",
+        "research_summary": "Australian mental health and wellbeing support organisation providing programmes for depression, anxiety and suicide prevention.",
+        "evidence": (
+            {"source_url": "https://www.beyondblue.org.au/", "source_title": "Beyond Blue — 24/7 Support for Anxiety, Depression and Suicide Prevention", "fact_text": "Beyond Blue is an Australian mental health and wellbeing support organisation providing support programmes for depression, anxiety and suicide prevention."},
+            {"source_url": "https://en.wikipedia.org/wiki/Beyond_Blue", "source_title": "Beyond Blue overview", "fact_text": "Beyond Blue is an Australian mental health and wellbeing support organisation providing support programmes to address depression, anxiety and related issues."},
+        ),
+    },
+    {
+        "organisation_name": "Black Dog Institute",
+        "region": "oceania",
+        "website": "https://www.blackdoginstitute.org.au/",
+        "partner_type": "wellbeing",
+        "research_summary": "Australian not-for-profit research institute focused on diagnosis, treatment and prevention of mood disorders such as depression and anxiety.",
+        "evidence": (
+            {"source_url": "https://www.blackdoginstitute.org.au/", "source_title": "Black Dog Institute — Better Mental Health", "fact_text": "The Black Dog Institute is an Australian not-for-profit research institute focused on diagnosis, treatment and prevention of mood disorders such as depression and anxiety."},
+            {"source_url": "https://en.wikipedia.org/wiki/Black_Dog_Institute", "source_title": "Black Dog Institute overview", "fact_text": "The Black Dog Institute is a not-for-profit facility for diagnosis, treatment and prevention of mood disorders such as depression, anxiety and bipolar disorder."},
+        ),
+    },
 )
 
 
@@ -58,50 +146,139 @@ class PartnerDiscoveryError(RuntimeError):
 
 DISCOVERY_REGION_EDITIONS: dict[str, dict[str, object]] = {
     "global": {
-        "label": "Global", "search_terms": "global",
-        "editions": (("US:en", "US", "en-US"),),
+        "label": "Global",
+        "editions": (("US:en", "US", "en-US", "global"),),
     },
     "africa": {
-        "label": "Africa", "search_terms": "Africa",
-        "editions": (("ZA:en", "ZA", "en-ZA"), ("NG:en", "NG", "en-NG"), ("KE:en", "KE", "en-KE")),
+        "label": "Africa",
+        "editions": (
+            ("ZA:en", "ZA", "en-ZA", "South Africa"),
+            ("NG:en", "NG", "en-NG", "Nigeria"),
+            ("KE:en", "KE", "en-KE", "Kenya"),
+        ),
     },
     "asia": {
-        "label": "Asia", "search_terms": "Asia",
-        "editions": (("IN:en", "IN", "en-IN"), ("SG:en", "SG", "en-SG"), ("PH:en", "PH", "en-PH")),
+        "label": "Asia",
+        "editions": (("IN:en", "IN", "en-IN", "India"), ("SG:en", "SG", "en-SG", "Singapore")),
     },
     "europe": {
-        "label": "Europe", "search_terms": "Europe",
-        "editions": (("GB:en", "GB", "en-GB"), ("IE:en", "IE", "en-IE")),
+        "label": "Europe",
+        "editions": (("GB:en", "GB", "en-GB", "UK"), ("IE:en", "IE", "en-IE", "Ireland")),
     },
     "latin_america": {
-        "label": "Latin America", "search_terms": "Latin America",
-        "editions": (("US:en", "US", "en-US"),),
+        "label": "Latin America",
+        "editions": (("US:en", "US", "en-US", "Latin America"),),
     },
     "middle_east": {
-        "label": "Middle East", "search_terms": "Middle East",
-        "editions": (("AE:en", "AE", "en-AE"),),
+        "label": "Middle East",
+        "editions": (("AE:en", "AE", "en-AE", "UAE"),),
     },
     "north_america": {
-        "label": "North America", "search_terms": "Canada",
-        "editions": (("CA:en", "CA", "en-CA"), ("US:en", "US", "en-US")),
+        "label": "North America",
+        "editions": (("CA:en", "CA", "en-CA", "Canada"),),
     },
     "oceania": {
-        "label": "Oceania", "search_terms": "Australia New Zealand",
-        "editions": (("AU:en", "AU", "en-AU"), ("NZ:en", "NZ", "en-NZ")),
+        "label": "Oceania",
+        "editions": (("AU:en", "AU", "en-AU", "Australia"), ("NZ:en", "NZ", "en-NZ", "New Zealand")),
     },
 }
 
 REGIONAL_QUERY_SPECS: tuple[tuple[str, str], ...] = (
-    ("mental health advocate new book {terms} {year}", "public_figure"),
-    ("award-winning author {terms} faith memoir {year}", "public_figure"),
-    ("wellness brand mental health campaign partnership {terms} {year}", "brand"),
-    ("mental health charity founder {terms} {year}", "charity"),
+    ("mental health advocate new book {terms}", "public_figure"),
+    ("mental health charity founder {terms}", "charity"),
+    ("wellness brand mental health campaign {terms}", "brand"),
+    ("wellbeing founder {terms}", "public_figure"),
 )
 
 REGIONAL_LOOKALIKE_SPECS: tuple[tuple[str, str], ...] = (
-    ("mental health advocate {terms} podcast interview {year}", "public_figure"),
-    ("{terms} wellness brand social impact partnership {year}", "brand"),
+    ("mental health advocate {terms} podcast interview", "public_figure"),
+    ("{terms} wellness brand social impact partnership", "brand"),
 )
+
+REGION_PUBLISHER_HINTS: dict[str, tuple[str, ...]] = {
+    "africa": (
+        "premium times", "punch", "vanguard", "thisday", "guardian nigeria", "daily trust",
+        "businessday", "east african", "the citizen", "daily nation", "nation africa", "news24",
+        "timeslive", "sowetan", "iol", "south african", "mail & guardian", "allafrica",
+        "ghanaweb", "myjoyonline", "citinewsroom", "the new times", "africanews", "kenyan",
+        "nigeria", "ghana", "rwanda", "uganda",
+    ),
+    "asia": (
+        "the hindu", "times of india", "indian express", "hindustan times", "economic times",
+        "ndtv", "scroll.in", "the wire", "the print", "strait times", "channel news asia",
+        "scmp", "south china morning post", "nikkei asia", "japan times", "korea herald",
+        "korea times", "philippine star", "rappler", "jakarta post", "bangkok post",
+        "the star", "malay mail", "dawn", "express tribune", "geo news", "daily star",
+        "kathmandu post", "the diplomat", "asia times", "asiaone",
+    ),
+    "europe": (
+        "bbc", "the guardian", "the times", "the telegraph", "the independent",
+        "financial times", "sky news", "euronews", "deutsche welle", "dw.com", "der spiegel",
+        "die zeit", "frankfurter allgemeine", "süddeutsche", "le monde", "france 24", "rfi",
+        "le figaro", "rte", "irish times", "irish independent", "politico europe",
+        "politico.eu", "the local", "dutchnews", "nltimes", "sifted", "tech.eu", "el país",
+        "elpais", "la vanguardia", "corriere della sera", "la repubblica", "ansa", "publico",
+        "expresso", "observador", "swissinfo", "the nordic", "sveriges radio", "mental health foundation",
+    ),
+    "latin_america": (
+        "buenos aires herald", "rio times", "brazil report", "brazilian report",
+        "mexico news daily", "tico times", "santiago times", "latinvex",
+    ),
+    "middle_east": (
+        "arab news", "gulf news", "khaleej times", "the national", "jordan times",
+        "egypt independent", "ahram online", "daily sabah", "hurriyet daily news",
+        "the new arab", "middle east eye", "al arabiya english", "gulf times",
+        "oman daily observer", "saudi gazette", "the peninsula", "kuwait times",
+    ),
+    "north_america": (
+        "people", "forbes", "usa today", "time", "newsweek", "new york times",
+        "los angeles times", "washington post", "wall street journal", "rolling stone",
+        "pitchfork", "variety", "hollywood reporter", "publishers weekly", "shelf awareness",
+        "billboard", "spin", "abc news", "npr", "cnn", "patriot ledger", "usa today",
+        "globe and mail", "national post", "toronto star", "cbc", "ctv news", "global news",
+        "st. albert gazette", "burlingtontoday", "oakville news", "retail times",
+    ),
+    "oceania": (
+        "abc.net.au", "sydney morning herald", "the age", "the australian", "news.com.au",
+        "the west australian", "sbs news", "rnz", "new zealand herald", "nz herald", "stuff",
+    ),
+}
+
+CC_TLD_REGIONS: dict[str, str] = {
+    "za": "africa", "ng": "africa", "ke": "africa", "gh": "africa", "ug": "africa", "rw": "africa",
+    "tz": "africa", "eg": "africa", "ma": "africa",
+    "in": "asia", "sg": "asia", "ph": "asia", "pk": "asia", "lk": "asia", "bd": "asia",
+    "np": "asia", "my": "asia", "id": "asia", "th": "asia", "vn": "asia", "jp": "asia",
+    "kr": "asia", "hk": "asia", "cn": "asia", "tw": "asia",
+    "uk": "europe", "ie": "europe", "de": "europe", "fr": "europe", "es": "europe", "it": "europe",
+    "nl": "europe", "be": "europe", "ch": "europe", "at": "europe", "se": "europe", "no": "europe",
+    "dk": "europe", "fi": "europe", "pt": "europe", "pl": "europe",
+    "au": "oceania", "nz": "oceania", "fj": "oceania",
+    "ca": "north_america", "us": "north_america",
+    "ae": "middle_east", "sa": "middle_east", "qa": "middle_east", "kw": "middle_east",
+    "om": "middle_east", "bh": "middle_east", "jo": "middle_east", "lb": "middle_east", "il": "middle_east",
+    "br": "latin_america", "mx": "latin_america", "ar": "latin_america", "cl": "latin_america",
+    "co": "latin_america", "pe": "latin_america", "uy": "latin_america", "ec": "latin_america",
+    "cr": "latin_america", "pa": "latin_america",
+}
+
+
+def infer_discovery_region(query_region: str, publisher: str, link: str) -> str:
+    """Return a truthful region for an imported candidate, falling back to the query region."""
+    from urllib.parse import urlparse
+    text = _clean_text(publisher).casefold()
+    for region, hints in REGION_PUBLISHER_HINTS.items():
+        if any(hint in text for hint in hints):
+            return region
+    host = (urlparse(str(link or "")).hostname or "").casefold()
+    parts = host.split(".")
+    if len(parts) >= 2 and parts[-1] in CC_TLD_REGIONS:
+        return CC_TLD_REGIONS[parts[-1]]
+    if host.endswith(".co.uk") or host.endswith(".org.uk"):
+        return "europe"
+    normalized = str(query_region or "").strip().casefold()
+    return normalized if normalized in DISCOVERY_REGION_EDITIONS else "global"
+
 
 DISCOVERY_THEME_TERMS = (
     "mental health", "resilience", "faith", "purpose", "healing", "grief", "wellbeing",
@@ -205,37 +382,33 @@ def default_discovery_queries() -> list[dict[str, Any]]:
     for region, config in DISCOVERY_REGION_EDITIONS.items():
         if region == "global":
             continue
-        editions = config["editions"]
-        terms = str(config["search_terms"])
-        for index, (template, partner_type) in enumerate(REGIONAL_QUERY_SPECS):
-            edition = editions[index % len(editions)][0]
-            queries.append({
-                "query_text": template.format(terms=terms, year=year),
-                "partner_type": partner_type,
-                "source": "regional_news_rss",
-                "region": region,
-                "edition": edition,
-            })
+        for ceid, _gl, _hl, terms in config["editions"]:
+            for template, partner_type in REGIONAL_QUERY_SPECS:
+                queries.append({
+                    "query_text": template.format(terms=terms),
+                    "partner_type": partner_type,
+                    "source": "regional_news_rss",
+                    "region": region,
+                    "edition": ceid,
+                })
     return queries
 
 
 def regional_lookalike_queries(*, year: int | None = None) -> list[dict[str, str]]:
     """English-first regional lookalike research prompts for approved public feeds."""
-    target_year = year or _discovery_year()
     queries: list[dict[str, str]] = []
     for region, config in DISCOVERY_REGION_EDITIONS.items():
         if region == "global":
             continue
-        editions = config["editions"]
-        terms = str(config["search_terms"])
-        for index, (template, partner_type) in enumerate(REGIONAL_LOOKALIKE_SPECS):
-            queries.append({
-                "query_text": template.format(terms=terms, year=target_year),
-                "partner_type": partner_type,
-                "source": "regional_lookalike_query",
-                "region": region,
-                "edition": editions[index % len(editions)][0],
-            })
+        for ceid, _gl, _hl, terms in config["editions"]:
+            for template, partner_type in REGIONAL_LOOKALIKE_SPECS:
+                queries.append({
+                    "query_text": template.format(terms=terms),
+                    "partner_type": partner_type,
+                    "source": "regional_lookalike_query",
+                    "region": region,
+                    "edition": ceid,
+                })
     return queries
 
 
@@ -247,7 +420,7 @@ def discovery_feed_url(query_text: str, *, region: str = "global", edition: str 
     config = DISCOVERY_REGION_EDITIONS.get(str(region or "").strip().casefold()) or DISCOVERY_REGION_EDITIONS["global"]
     editions = config["editions"]
     chosen = next((item for item in editions if item[0] == str(edition or "").strip()), editions[0])
-    ceid, gl, hl = chosen
+    ceid, gl, hl = chosen[0], chosen[1], chosen[2]
     return (
         "https://news.google.com/rss/search?q="
         + quote_plus(query)
