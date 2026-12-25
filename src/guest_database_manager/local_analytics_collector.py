@@ -244,6 +244,36 @@ def _collector_debug_port(
     return port
 
 
+def _configure_session_persistence(profile_path: Path) -> None:
+    """Keep session-only provider cookies across dedicated Chrome restarts.
+
+    Apple Podcasts Connect uses session-scoped Apple ID cookies. Chromium discards
+    those when Chrome closes unless "Continue where you left off" is enabled. With
+    that preference (and ``--restore-last-session``), the next scheduled run reuses
+    the authenticated browser session instead of falling back to a password
+    sign-in that Apple always challenges with MFA.
+    """
+    preferences_path = profile_path / "Default" / "Preferences"
+    preferences_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        payload = json.loads(preferences_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    session = payload.get("session")
+    if not isinstance(session, dict):
+        session = {}
+    if session.get("restore_on_startup") == 1:
+        return
+    session["restore_on_startup"] = 1
+    payload["session"] = session
+    temporary = preferences_path.with_name(f"{preferences_path.name}.collector-tmp")
+    temporary.write_text(json.dumps(payload), encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(preferences_path)
+
+
 def _profile_lock_is_stale(lock_path: Path) -> bool:
     """Return True only when Chrome's profile lock names a dead process on this computer."""
     try:
@@ -266,9 +296,11 @@ def _profile_lock_is_stale(lock_path: Path) -> bool:
 
 
 def _launch_browser_context(playwright, *, profile_path: Path, headless: bool):
+    _configure_session_persistence(profile_path)
     options = {
         "headless": headless,
         "accept_downloads": True,
+        "args": ["--restore-last-session"],
     }
     channel = _browser_channel()
     if channel:
@@ -336,10 +368,12 @@ def _sync_browser_context(
     debug_port = _collector_debug_port(
         profile_path, create=True, refresh=bool(resident_port),
     )
+    _configure_session_persistence(profile_path)
     arguments = [
         native_chrome,
         f"--user-data-dir={profile_path}",
         "--no-first-run",
+        "--restore-last-session",
         f"--remote-debugging-port={debug_port}",
     ]
     if headless:
@@ -757,9 +791,11 @@ def login(provider: str, *, profile_root: Path, url: str) -> None:
     if native_chrome:
         if sys.platform == "darwin":
             debug_port = _collector_debug_port(profile, create=True)
+            _configure_session_persistence(profile)
             subprocess.Popen(
                 [
                     native_chrome, f"--user-data-dir={profile}", "--no-first-run",
+                    "--restore-last-session",
                     f"--remote-debugging-port={debug_port}", url,
                 ],
                 stdout=subprocess.DEVNULL,

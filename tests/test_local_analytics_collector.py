@@ -1,3 +1,4 @@
+import json
 from contextlib import nullcontext
 from pathlib import Path
 from datetime import date
@@ -39,6 +40,39 @@ def test_collector_profile_is_provider_scoped_and_owner_only(tmp_path: Path) -> 
 def test_collector_prefers_environment_token(monkeypatch) -> None:
     monkeypatch.setenv("MIRROR_TALK_ANALYTICS_COLLECTOR_TOKEN", "environment-secret")
     assert _collector_token() == "environment-secret"
+
+
+def test_collector_preserves_provider_session_cookies_across_chrome_restarts(tmp_path: Path) -> None:
+    profile = _profile_path(tmp_path, "apple_podcasts")
+    preferences_path = profile / "Default" / "Preferences"
+    preferences_path.parent.mkdir(parents=True)
+    preferences_path.write_text(
+        '{"session": {"restore_on_startup": 0}, "browser": {"has_seen_welcome_page": true}}',
+        encoding="utf-8",
+    )
+
+    collector._configure_session_persistence(profile)
+
+    payload = json.loads(preferences_path.read_text(encoding="utf-8"))
+    assert payload["session"]["restore_on_startup"] == 1
+    assert payload["browser"] == {"has_seen_welcome_page": True}
+    assert preferences_path.stat().st_mode & 0o777 == 0o600
+    # An already-configured profile is left untouched.
+    original = preferences_path.read_text(encoding="utf-8")
+    collector._configure_session_persistence(profile)
+    assert preferences_path.read_text(encoding="utf-8") == original
+
+
+def test_collector_replaces_unreadable_profile_preferences_safely(tmp_path: Path) -> None:
+    profile = _profile_path(tmp_path, "spotify")
+    preferences_path = profile / "Default" / "Preferences"
+    preferences_path.parent.mkdir(parents=True)
+    preferences_path.write_text("not-json", encoding="utf-8")
+
+    collector._configure_session_persistence(profile)
+
+    payload = json.loads(preferences_path.read_text(encoding="utf-8"))
+    assert payload["session"]["restore_on_startup"] == 1
 
 
 def test_collector_browser_channel_can_use_installed_chrome_or_explicit_bundled_browser(
@@ -95,8 +129,12 @@ def test_macos_spotify_login_keeps_attachable_session_resident(tmp_path: Path, m
 
     assert calls[0][0] == "/Applications/Chrome"
     assert f"--user-data-dir={(tmp_path / 'spotify').resolve()}" in calls[0]
+    assert "--restore-last-session" in calls[0]
     assert any(argument.startswith("--remote-debugging-port=") for argument in calls[0])
     assert (tmp_path / "spotify" / collector.COLLECTOR_DEBUG_PORT_FILE).is_file()
+    assert '"restore_on_startup": 1' in (
+        tmp_path / "spotify" / "Default" / "Preferences"
+    ).read_text(encoding="utf-8")
     assert "leave that window open or minimized" in calls[1]
 
 
@@ -117,7 +155,11 @@ def test_macos_apple_login_keeps_session_browser_resident(tmp_path: Path, monkey
 
     assert calls[0][0] == "/Applications/Chrome"
     assert f"--user-data-dir={(tmp_path / 'apple_podcasts').resolve()}" in calls[0]
+    assert "--restore-last-session" in calls[0]
     assert any(argument.startswith("--remote-debugging-port=") for argument in calls[0])
+    assert '"restore_on_startup": 1' in (
+        tmp_path / "apple_podcasts" / "Default" / "Preferences"
+    ).read_text(encoding="utf-8")
     assert "leave that window open" in calls[1]
 
 
@@ -198,6 +240,8 @@ def test_sync_attaches_to_native_chrome_profile_over_cdp(tmp_path: Path, monkeyp
     assert calls[0][0] == "/Applications/Chrome"
     assert f"--user-data-dir={profile}" in calls[0]
     assert "--headless=new" in calls[0]
+    assert "--restore-last-session" in calls[0]
+    assert '"restore_on_startup": 1' in (profile / "Default" / "Preferences").read_text(encoding="utf-8")
     debug_argument = next(argument for argument in calls[0] if argument.startswith("--remote-debugging-port="))
     debug_port = debug_argument.rsplit("=", 1)[1]
     assert (f"http://127.0.0.1:{debug_port}", 1_000) in calls
