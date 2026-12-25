@@ -20,6 +20,7 @@ BUFFER_PLATFORM_SERVICES = {
     "tiktok": {"tiktok"},
     "x": {"twitter", "x"},
     "linkedin": {"linkedin"},
+    "instagram": {"instagram"},
 }
 BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
 BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
@@ -44,7 +45,7 @@ class BufferPublisher:
         )
         raw_platforms = platforms
         if raw_platforms is None:
-            raw = os.environ.get(BUFFER_PLATFORMS_ENV, "tiktok,x,linkedin")
+            raw = os.environ.get(BUFFER_PLATFORMS_ENV, "tiktok,x,linkedin,instagram")
             raw_platforms = [item.strip().lower() for item in raw.split(",") if item.strip()]
         self.platforms = [
             item for item in raw_platforms if item in BUFFER_PLATFORM_SERVICES
@@ -147,7 +148,11 @@ class BufferPublisher:
             return [dict(item) for item in cached[1]]
         data = self._graphql(
             """query BufferChannels($input: ChannelsInput!) {
-                 channels(input: $input) { id name service type hasActiveMemberDevice }
+                 channels(input: $input) {
+                   id name service type hasActiveMemberDevice
+                   serviceId displayName externalLink descriptor
+                   isDisconnected isLocked
+                 }
                }""",
             {"input": {"organizationId": organization_id}},
         )
@@ -185,11 +190,45 @@ class BufferPublisher:
         )
         return candidates[0]
 
+    def instagram_channel(
+        self, *, ig_user_id: str = "", username: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve a specific Buffer Instagram channel without guessing between accounts."""
+        channels = [
+            channel for channel in self.channels()
+            if _text(channel.get("service")).casefold() in BUFFER_PLATFORM_SERVICES["instagram"]
+            and not bool(channel.get("isDisconnected"))
+            and not bool(channel.get("isLocked"))
+        ]
+        ig_user_id = _text(ig_user_id)
+        if ig_user_id:
+            for channel in channels:
+                if _text(channel.get("serviceId")) == ig_user_id:
+                    return channel
+        handle = _text(username).lstrip("@").casefold()
+        if handle:
+            matches = []
+            for channel in channels:
+                external = _text(channel.get("externalLink")).rstrip("/").casefold()
+                names = {
+                    _text(channel.get("name")).lstrip("@").casefold(),
+                    _text(channel.get("displayName")).lstrip("@").casefold(),
+                }
+                if handle in names or external.endswith(f"/{handle}"):
+                    matches.append(channel)
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
     def channel_platforms(self) -> Dict[str, Dict[str, Any]]:
         """Return the connected Buffer channel for each supported platform."""
         channels = self.channels()
         result: Dict[str, Dict[str, Any]] = {}
         for platform in self.platforms:
+            # Instagram has multiple accounts in one organization, so it is
+            # resolved per Instagram user id instead of a platform-wide channel.
+            if platform == "instagram":
+                continue
             accepted = BUFFER_PLATFORM_SERVICES[platform]
             if platform == "linkedin":
                 selected = self._linkedin_company_channel(channels)
@@ -425,11 +464,23 @@ class BufferPublisher:
         videos: Optional[List[bytes]] = None,
         video_urls: Optional[List[str]] = None,
         scheduled_for: Optional[str] = None,
+        instagram_user_id: str = "",
+        instagram_username: str = "",
     ) -> Dict[str, Any]:
         platform = _text(platform).casefold()
         if platform not in BUFFER_PLATFORM_SERVICES:
-            raise PublisherError("Buffer is configured only for TikTok, X and LinkedIn.")
-        channel = self.channel_platforms().get(platform)
+            raise PublisherError("Buffer is configured for TikTok, X, LinkedIn and Instagram.")
+        if platform == "instagram":
+            channel = self.instagram_channel(
+                ig_user_id=instagram_user_id, username=instagram_username
+            )
+            if not channel:
+                label = _text(instagram_username).lstrip("@") or _text(instagram_user_id) or "Instagram"
+                raise PublisherError(
+                    f"Connect @{label} as an Instagram channel in Buffer before publishing through Buffer."
+                )
+        else:
+            channel = self.channel_platforms().get(platform)
         if not channel:
             if platform == "linkedin":
                 raise PublisherError(
@@ -485,6 +536,14 @@ class BufferPublisher:
         }
         if assets:
             post_input["assets"] = assets
+        if platform == "instagram":
+            has_video = any("video" in asset for asset in assets)
+            post_input["metadata"] = {
+                "instagram": {
+                    "type": "reel" if has_video else "post",
+                    "shouldShareToFeed": True,
+                }
+            }
         query = """mutation CreateBufferPost($input: CreatePostInput!) {
           createPost(input: $input) {
             ... on PostActionSuccess {

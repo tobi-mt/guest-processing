@@ -912,3 +912,131 @@ def test_buffer_long_rate_limit_does_not_retry_or_hammer_api(monkeypatch):
         assert len(calls) == 1
     finally:
         buffer_social._BUFFER_RATE_LIMIT_UNTIL.clear()
+
+
+def test_buffer_instagram_channel_matches_exact_user_id_and_posts_reel(monkeypatch):
+    import base64
+    import pytest
+
+    from guest_database_manager.buffer_social import BufferPublisher
+    from guest_database_manager.social_providers import PublisherError
+
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        if url == "https://uploads.buffer.com/uploads":
+            metadata = kwargs["headers"]["Upload-Metadata"]
+            decoded = {}
+            for pair in metadata.split(","):
+                key, value = pair.split(" ", 1)
+                decoded[key] = base64.b64decode(value).decode("utf-8")
+            assert decoded["filename"].endswith(".mp4")
+            return FakeResponse({"id": "vid-ig-1", "status": "ready", "type": "video"}, status=201)
+        if url == "https://api.buffer.com":
+            query = kwargs["json"]["query"]
+            if "channels(input" in query:
+                return FakeResponse({"data": {"channels": [
+                    {"id": "ig-other", "name": "thereelconvos", "service": "instagram",
+                     "type": "business", "serviceId": "17841400002",
+                     "externalLink": "https://instagram.com/thereelconvos"},
+                    {"id": "ig-main", "name": "mirrortalk.podcast", "service": "instagram",
+                     "type": "business", "serviceId": "17841400001",
+                     "externalLink": "https://instagram.com/mirrortalk.podcast"},
+                ]}})
+            if "createPost" in query:
+                payload = kwargs["json"]["variables"]["input"]
+                assert payload["channelId"] == "ig-main"
+                assert payload["assets"] == [{"video": {"id": "vid-ig-1"}}]
+                assert payload["metadata"]["instagram"]["type"] == "reel"
+                assert payload["metadata"]["instagram"]["shouldShareToFeed"] is True
+                return FakeResponse({"data": {"createPost": {"post": {
+                    "id": "buffer-ig-1", "text": payload["text"], "dueAt": payload["dueAt"],
+                }}}})
+        raise AssertionError(url)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    publisher = BufferPublisher({
+        "organization_id": "org-1", "api_key": "buffer-key", "platforms": ["instagram"],
+    })
+    result = publisher.create_post(
+        "instagram", "Reel caption",
+        videos=[b"vertical-mp4"],
+        instagram_user_id="17841400001",
+        instagram_username="mirrortalk.podcast",
+    )
+    assert result["provider_post_id"] == "buffer-ig-1"
+    with pytest.raises(PublisherError) as excinfo:
+        publisher.create_post(
+            "instagram", "Wrong account",
+            videos=[b"vertical-mp4"],
+            instagram_user_id="17841499999",
+            instagram_username="unknown",
+        )
+    assert "Connect @unknown" in str(excinfo.value)
+
+
+def test_direct_instagram_image_publish_falls_back_to_exact_buffer_channel(temp_db, monkeypatch):
+    from guest_database_manager.social_providers import InstagramPublisher, PublisherError
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "ig-image-buffer-key")
+    service = GuestWebService(temp_db.db_path)
+    for label, ig_id, token in (
+        ("@mirrortalk.podcast", "17841400001", "token-one"),
+        ("@thereelconvos", "17841400002", "token-two"),
+    ):
+        service.social_accounts.save(
+            platform="instagram", account_label=label, username=ig_id,
+            credentials={"ig_user_id": ig_id, "page_id": "page", "page_token": token},
+        )
+    episode = service.create_episode({"guest_name": "Guest", "episode_title": "Episode"})
+    episode_id = episode["id"] if isinstance(episode, dict) else int(episode)
+    monkeypatch.setattr(
+        service.content_amplification, "publish_slides",
+        lambda *args, **kwargs: [{"index": 0, "alt_text": "Slide alt", "png": b"slide-png"}],
+    )
+    monkeypatch.setattr(
+        service.social_media, "signed_carousel_path",
+        lambda *args, **kwargs: "/signed-slide.jpg",
+    )
+    direct_calls = []
+
+    def fake_publish_images(self, *, image_urls, caption, alt_texts=None):
+        direct_calls.append(self.ig_id)
+        if self.ig_id == "17841400001":
+            raise PublisherError("Instagram rejected the publish (HTTP 400): code -1/2207085.")
+        return {
+            "provider": "instagram",
+            "provider_post_id": "media-direct-2",
+            "provider_permalink": "https://instagram.com/p/media-direct-2/",
+        }
+
+    buffer_calls = []
+
+    class FakeBuffer:
+        def create_post(self, platform, caption, **kwargs):
+            buffer_calls.append({"platform": platform, "caption": caption, **kwargs})
+            return {
+                "provider": "buffer",
+                "provider_post_id": "buffer-ig-image-1",
+                "provider_permalink": "",
+                "provider_status": "SCHEDULED",
+                "due_at": "2026-12-25T16:50:00.000Z",
+            }
+
+    monkeypatch.setattr(InstagramPublisher, "publish_images", fake_publish_images)
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: FakeBuffer())
+    credentials = service._first_party_account_credentials("instagram")
+    result = service._direct_social_publish(
+        int(episode_id), "instagram", "Caption", credentials, actor="tester"
+    )
+    assert sorted(direct_calls) == ["17841400001", "17841400002"]
+    assert len(buffer_calls) == 1
+    assert buffer_calls[0]["platform"] == "instagram"
+    assert buffer_calls[0]["instagram_user_id"] == "17841400001"
+    assert buffer_calls[0]["images"] == [b"slide-png"]
+    deliveries = {item["account_label"]: item for item in result["deliveries"]}
+    assert deliveries["@mirrortalk.podcast"]["provider"] == "buffer"
+    assert deliveries["@mirrortalk.podcast"]["status"] == "posted"
+    assert deliveries["@thereelconvos"]["provider"] == "instagram"

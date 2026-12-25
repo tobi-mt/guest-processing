@@ -673,3 +673,194 @@ def test_stale_sending_clip_posts_are_recovered_with_a_bounded_retry(temp_db):
     assert rows["stale-3"]["status"] == "failed"
     assert "interrupted" in rows["stale-3"]["last_error"].lower()
     assert rows["stale-3"]["next_attempt_at"] is None
+
+
+def test_instagram_clip_main_account_falls_back_to_buffer_when_meta_rejects_publish(temp_db, monkeypatch):
+    from io import BytesIO
+
+    from guest_database_manager.social_providers import InstagramPublisher, PublisherError
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "ig-buffer-fallback-key")
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.com")
+    service = GuestWebService(temp_db.db_path)
+    for label, ig_id, token in (
+        ("@mirrortalk.podcast", "17841400001", "token-one"),
+        ("@thereelconvos", "17841400002", "token-two"),
+    ):
+        service.social_accounts.save(
+            platform="instagram", account_label=label, username=ig_id,
+            credentials={"ig_user_id": ig_id, "page_id": "page", "page_token": token},
+        )
+    episode_id = _episode(temp_db)
+    studio = service.social_studio
+    studio.import_clips(
+        [{
+            "source_filename": "BF - IG Buffer.mp4",
+            "initials": "BF",
+            "guest_name": "Buffer Fallback Guest",
+            "episode_id": episode_id,
+            "topic": "Buffer fallback clip",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_ig_buffer",
+        }],
+        actor="test",
+    )
+    clip_id = int(studio.library()["clips"][0]["id"])
+    studio.schedule_clip(
+        clip_id, platforms=["instagram"],
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+        actor="test", allow_local_media=True,
+    )
+    service.social_media.store(clip_id, BytesIO(b"fake-mp4-video"), expected_bytes=14)
+    post = studio.claim_due_posts(limit=5)[0]
+    direct_calls = []
+
+    def fake_publish_reel(self, *, video_url, caption):
+        direct_calls.append(self.ig_id)
+        if self.ig_id == "17841400001":
+            raise PublisherError(
+                "Instagram rejected the publish (HTTP 400): Fatal; code -1/2207085. "
+                "Verify this Instagram account is linked to its Facebook Page."
+            )
+        return {
+            "provider": "instagram",
+            "provider_post_id": "reel-direct-2",
+            "provider_permalink": "https://www.instagram.com/reel/reel-direct-2/",
+        }
+
+    buffer_calls = []
+
+    class FakeBuffer:
+        def create_post(self, platform, caption, **kwargs):
+            buffer_calls.append({"platform": platform, "caption": caption, **kwargs})
+            return {
+                "provider": "buffer",
+                "provider_post_id": "buffer-ig-reel-1",
+                "provider_permalink": "",
+                "provider_status": "SCHEDULED",
+                "due_at": "2026-12-25T06:10:00.000Z",
+            }
+
+    monkeypatch.setattr(InstagramPublisher, "publish_reel", fake_publish_reel)
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: FakeBuffer())
+    assert service._publish_first_party_post(post, attempts=1) is True
+    assert sorted(direct_calls) == ["17841400001", "17841400002"]
+    assert len(buffer_calls) == 1
+    assert buffer_calls[0]["platform"] == "instagram"
+    assert buffer_calls[0]["instagram_user_id"] == "17841400001"
+    assert buffer_calls[0]["instagram_username"] == "mirrortalk.podcast"
+    assert buffer_calls[0]["videos"] == [b"fake-mp4-video"]
+    assert "link in bio" in buffer_calls[0]["caption"].lower()
+    deliveries = {
+        item["account_label"]: item for item in studio.list_post_deliveries(int(post["id"]))
+    }
+    assert deliveries["@mirrortalk.podcast"]["status"] == "posted"
+    assert deliveries["@mirrortalk.podcast"]["provider"] == "buffer"
+    assert deliveries["@mirrortalk.podcast"]["provider_post_id"] == "buffer-ig-reel-1"
+    assert deliveries["@thereelconvos"]["status"] == "posted"
+    assert deliveries["@thereelconvos"]["provider"] == "instagram"
+    with temp_db._connect() as conn:
+        row = conn.execute(
+            "SELECT status, provider FROM social_clip_posts WHERE id=?",
+            (int(post["id"]),),
+        ).fetchone()
+    assert tuple(row) == ("posted", "buffer")
+
+
+def test_failed_instagram_delivery_retries_via_buffer_without_retrying_meta(temp_db, monkeypatch):
+    from io import BytesIO
+
+    from guest_database_manager.social_providers import InstagramPublisher, PublisherError
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "ig-buffer-retry-key")
+    monkeypatch.setenv("MIRROR_TALK_PUBLIC_URL", "https://go.mirrortalkpodcast.com")
+    service = GuestWebService(temp_db.db_path)
+    for label, ig_id, token in (
+        ("@mirrortalk.podcast", "17841400001", "token-one"),
+        ("@thereelconvos", "17841400002", "token-two"),
+    ):
+        service.social_accounts.save(
+            platform="instagram", account_label=label, username=ig_id,
+            credentials={"ig_user_id": ig_id, "page_id": "page", "page_token": token},
+        )
+    episode_id = _episode(temp_db)
+    studio = service.social_studio
+    studio.import_clips(
+        [{
+            "source_filename": "BR - IG Buffer Retry.mp4",
+            "initials": "BR",
+            "guest_name": "Buffer Retry Guest",
+            "episode_id": episode_id,
+            "topic": "Buffer retry clip",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_ig_buffer_retry",
+        }],
+        actor="test",
+    )
+    clip_id = int(studio.library()["clips"][0]["id"])
+    studio.schedule_clip(
+        clip_id, platforms=["instagram"],
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+        actor="test", allow_local_media=True,
+    )
+    service.social_media.store(clip_id, BytesIO(b"fake-mp4-video"), expected_bytes=14)
+    post = studio.claim_due_posts(limit=5)[0]
+    direct_calls = []
+
+    def fake_publish_reel(self, *, video_url, caption):
+        direct_calls.append(self.ig_id)
+        if self.ig_id == "17841400001":
+            raise PublisherError("Instagram rejected the publish (HTTP 400): code -1/2207085.")
+        return {
+            "provider": "instagram",
+            "provider_post_id": "reel-direct-retry",
+            "provider_permalink": "https://www.instagram.com/reel/reel-direct-retry/",
+        }
+
+    monkeypatch.setattr(InstagramPublisher, "publish_reel", fake_publish_reel)
+    assert service._publish_first_party_post(post, attempts=1) is True
+    failed = next(
+        item for item in studio.list_post_deliveries(int(post["id"]))
+        if item["account_label"] == "@mirrortalk.podcast"
+    )
+    assert failed["status"] == "failed"
+    assert "2207085" in failed["error"]
+    recent_iso = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    with temp_db._connect() as conn:
+        conn.execute(
+            """UPDATE social_clip_post_deliveries
+               SET next_attempt_at=? WHERE id=?""",
+            (recent_iso, int(failed["id"])),
+        )
+        conn.commit()
+    buffer_calls = []
+
+    class FakeBuffer:
+        def create_post(self, platform, caption, **kwargs):
+            buffer_calls.append({"platform": platform, "caption": caption, **kwargs})
+            return {
+                "provider": "buffer",
+                "provider_post_id": "buffer-ig-retry-1",
+                "provider_permalink": "",
+                "provider_status": "SCHEDULED",
+                "due_at": "2026-12-25T16:50:00.000Z",
+            }
+
+    direct_calls.clear()
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: FakeBuffer())
+    service._retry_failed_clip_deliveries()
+    assert direct_calls == []
+    assert len(buffer_calls) == 1
+    assert buffer_calls[0]["platform"] == "instagram"
+    assert buffer_calls[0]["instagram_user_id"] == "17841400001"
+    assert buffer_calls[0]["videos"] == [b"fake-mp4-video"]
+    updated = next(
+        item for item in studio.list_post_deliveries(int(post["id"]))
+        if item["account_label"] == "@mirrortalk.podcast"
+    )
+    assert updated["status"] == "posted"
+    assert updated["provider"] == "buffer"
+    assert updated["provider_post_id"] == "buffer-ig-retry-1"
+    assert not service.social_media.exists(clip_id)

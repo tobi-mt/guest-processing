@@ -1529,9 +1529,25 @@ class GuestWebService:
                         images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
                     )
                 elif platform == "instagram":
-                    result = InstagramPublisher(creds).publish_images(
-                        image_urls=instagram_urls, caption=body, alt_texts=alt_texts
-                    )
+                    try:
+                        result = InstagramPublisher(creds).publish_images(
+                            image_urls=instagram_urls, caption=body, alt_texts=alt_texts
+                        )
+                    except PublisherError as direct_exc:
+                        buffer_client = self._buffer_social_client()
+                        if buffer_client is None:
+                            raise
+                        try:
+                            result = self._publish_instagram_via_buffer(
+                                buffer_client,
+                                target,
+                                caption=body,
+                                images=[slide["png"] for slide in slides],
+                            )
+                        except PublisherError as buffer_exc:
+                            raise PublisherError(
+                                f"{direct_exc}; Buffer fallback: {buffer_exc}"
+                            ) from direct_exc
                 elif platform == "threads":
                     urls = [
                         f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
@@ -1631,7 +1647,7 @@ class GuestWebService:
                     "account_id": target.get("id"),
                     "platform": platform,
                     "account_label": str(target.get("account_label") or ""),
-                    "provider": platform,
+                    "provider": str(result.get("provider") or platform),
                     "provider_post_id": str(result.get("provider_post_id") or ""),
                     "provider_permalink": str(result.get("provider_permalink") or ""),
                     "status": "posted",
@@ -2976,6 +2992,83 @@ class GuestWebService:
         if not self.social_studio.clip_has_pending_posts(clip_id):
             self.social_media.delete(clip_id)
 
+    def _publish_instagram_via_buffer(
+        self,
+        buffer_client: BufferPublisher,
+        target: Dict[str, Any],
+        *,
+        caption: str,
+        images: Optional[list[bytes]] = None,
+        media_path: Optional[Path] = None,
+        video_url: str = "",
+    ) -> Dict[str, Any]:
+        """Publish one Instagram account through Buffer using an exact IG user-id match."""
+        credentials = target.get("credentials") or {}
+        ig_user_id = str(credentials.get("ig_user_id") or target.get("username") or "").strip()
+        username = str(target.get("account_label") or "").strip().lstrip("@")
+        kwargs: Dict[str, Any] = {}
+        if images:
+            kwargs["images"] = [bytes(item) for item in images]
+        elif media_path is not None and media_path.is_file():
+            try:
+                if media_path.stat().st_size <= BUFFER_SINGLE_UPLOAD_BYTES:
+                    kwargs["videos"] = [media_path.read_bytes()]
+                elif video_url:
+                    kwargs["video_urls"] = [video_url]
+            except OSError:
+                if video_url:
+                    kwargs["video_urls"] = [video_url]
+        elif video_url:
+            kwargs["video_urls"] = [video_url]
+        if not kwargs:
+            raise PublisherError("Instagram Buffer publishing needs an image or video asset.")
+        return buffer_client.create_post(
+            "instagram",
+            caption,
+            instagram_user_id=ig_user_id,
+            instagram_username=username,
+            **kwargs,
+        )
+
+    def _publish_instagram_reel_with_fallback(
+        self,
+        target: Dict[str, Any],
+        *,
+        video_url: str,
+        caption: str,
+        media_path: Optional[Path] = None,
+        prefer_buffer: bool = False,
+    ) -> Dict[str, Any]:
+        """Try Meta first and fall back to the exact Buffer Instagram channel on failure."""
+        direct_error: Optional[PublisherError] = None
+        if not prefer_buffer:
+            try:
+                return InstagramPublisher(target["credentials"]).publish_reel(
+                    video_url=video_url, caption=caption
+                )
+            except PublisherError as exc:
+                direct_error = exc
+        buffer_client = self._buffer_social_client()
+        if buffer_client is None:
+            if direct_error is not None:
+                raise direct_error
+            raise PublisherError("Buffer is not configured for Instagram publishing.")
+        try:
+            result = self._publish_instagram_via_buffer(
+                buffer_client,
+                target,
+                caption=caption,
+                media_path=media_path,
+                video_url=video_url,
+            )
+        except PublisherError as buffer_exc:
+            if direct_error is not None:
+                raise PublisherError(f"{direct_error}; Buffer fallback: {buffer_exc}") from direct_error
+            raise
+        result = dict(result)
+        result.setdefault("provider", "buffer")
+        return result
+
     def _publish_instagram_clip_post(self, post: Dict[str, Any], *, attempts: int) -> bool:
         """Publish one clip Reel to every connected Instagram account."""
         targets = self._connected_first_party_accounts("instagram")
@@ -2997,6 +3090,14 @@ class GuestWebService:
             )
             return True
         video_url = f"{self._service_public_url()}{signed}"
+        media_path: Optional[Path] = None
+        try:
+            media_path = (
+                self.social_media.post_path_for(post_id)
+                if has_post_media else self.social_media.path_for(clip_id)
+            )
+        except OSError:
+            media_path = None
         caption = clean_post_text(str(post.get("text") or ""))
         existing = {
             int(item["account_id"]): item
@@ -3019,8 +3120,11 @@ class GuestWebService:
                 continue
             delivery_attempts = int(previous.get("attempts") or 0) + 1
             try:
-                result = InstagramPublisher(target["credentials"]).publish_reel(
-                    video_url=video_url, caption=caption
+                result = self._publish_instagram_reel_with_fallback(
+                    target,
+                    video_url=video_url,
+                    caption=caption,
+                    media_path=media_path,
                 )
             except PublisherError as exc:
                 delivery = {
@@ -3047,7 +3151,7 @@ class GuestWebService:
                 "account_id": account_id,
                 "platform": "instagram",
                 "account_label": str(target.get("account_label") or ""),
-                "provider": "instagram",
+                "provider": str(result.get("provider") or "instagram"),
                 "provider_post_id": str(result.get("provider_post_id") or ""),
                 "provider_permalink": str(result.get("provider_permalink") or ""),
                 "status": "posted",
@@ -3072,7 +3176,7 @@ class GuestWebService:
             int(post["id"]),
             provider_post_id=str(primary.get("provider_post_id") or ""),
             provider_permalink=str(primary.get("provider_permalink") or ""),
-            provider="instagram",
+            provider=str(primary.get("provider") or "instagram"),
         )
         if failures and any(int(item.get("attempts") or 0) < 3 for item in failures):
             logger.warning(
@@ -3128,10 +3232,21 @@ class GuestWebService:
                     attempts=int(delivery.get("attempts") or 0), next_attempt_at=None,
                 )
                 continue
+            media_path: Optional[Path] = None
             try:
-                result = InstagramPublisher(target["credentials"]).publish_reel(
+                media_path = (
+                    self.social_media.post_path_for(post_id)
+                    if has_post_media else self.social_media.path_for(clip_id)
+                )
+            except OSError:
+                media_path = None
+            try:
+                result = self._publish_instagram_reel_with_fallback(
+                    target,
                     video_url=f"{self._service_public_url()}{signed}",
                     caption=clean_post_text(str(delivery.get("post_text") or "")),
+                    media_path=media_path,
+                    prefer_buffer="2207085" in str(delivery.get("error") or ""),
                 )
             except PublisherError as exc:
                 next_at = (
@@ -3150,6 +3265,7 @@ class GuestWebService:
                 error="",
                 attempts=attempts,
                 next_attempt_at=None,
+                provider=str(result.get("provider") or "instagram"),
                 provider_post_id=str(result.get("provider_post_id") or ""),
                 provider_permalink=str(result.get("provider_permalink") or ""),
             )

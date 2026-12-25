@@ -929,6 +929,7 @@ class SocialStudio:
         error: str = "",
         attempts: int = 0,
         next_attempt_at: Optional[str] = None,
+        provider: str = "",
         provider_post_id: str = "",
         provider_permalink: str = "",
     ) -> None:
@@ -936,6 +937,7 @@ class SocialStudio:
             conn.execute(
                 """UPDATE social_clip_post_deliveries
                    SET status = ?, error = ?, attempts = ?, next_attempt_at = ?,
+                       provider = CASE WHEN ? != '' THEN ? ELSE provider END,
                        provider_post_id = CASE WHEN ? != '' THEN ? ELSE provider_post_id END,
                        provider_permalink = CASE WHEN ? != '' THEN ? ELSE provider_permalink END,
                        updated_at = CURRENT_TIMESTAMP
@@ -945,6 +947,7 @@ class SocialStudio:
                     _clean(error)[:500],
                     int(attempts),
                     next_attempt_at,
+                    _clean(provider)[:80], _clean(provider)[:80],
                     _clean(provider_post_id)[:200], _clean(provider_post_id)[:200],
                     _clean(provider_permalink)[:1000], _clean(provider_permalink)[:1000],
                     int(delivery_id),
