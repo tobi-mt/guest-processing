@@ -37,3 +37,18 @@ Alice Johnson,,alice@example.com,https://alice.blog
     csv_file = tmp_path / "test_guests.csv"
     csv_file.write_text(sample_csv_content)
     return csv_file
+
+
+@pytest.fixture(autouse=True)
+def _clear_buffer_runtime_caches():
+    """Keep process-level Buffer channel and rate-limit caches isolated between tests."""
+    try:
+        from guest_database_manager import buffer_social
+    except Exception:
+        yield
+        return
+    buffer_social._BUFFER_CHANNEL_CACHE.clear()
+    buffer_social._BUFFER_RATE_LIMIT_UNTIL.clear()
+    yield
+    buffer_social._BUFFER_CHANNEL_CACHE.clear()
+    buffer_social._BUFFER_RATE_LIMIT_UNTIL.clear()

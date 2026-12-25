@@ -764,9 +764,15 @@ class InstagramPublisher:
             raise PublisherError("Instagram could not publish the post.") from exc
         if not published.ok:
             detail = _meta_graph_error_detail(published)
+            hint = ""
+            if "2207085" in detail:
+                hint = (
+                    " Verify this Instagram account is linked to its Facebook Page in "
+                    "Meta Business Suite, then reconnect it in Social Studio."
+                )
             raise PublisherError(
                 f"Instagram rejected the publish (HTTP {published.status_code})"
-                + (f": {detail}" if detail else "") + "."
+                + (f": {detail}" if detail else "") + "." + hint
             )
         media_id = str((published.json() or {}).get("id") or "")
         permalink = ""

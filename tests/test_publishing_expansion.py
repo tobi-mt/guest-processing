@@ -763,7 +763,11 @@ def test_buffer_channel_lookup_is_cached_to_protect_rate_limits(monkeypatch):
     })
     first = publisher.channel_platforms()
     second = publisher.channel_platforms()
-    assert set(first) == set(second) == {"x", "tiktok"}
+    other_instance = BufferPublisher({
+        "organization_id": "org-1", "api_key": "buffer-key", "platforms": ["x", "tiktok"],
+    })
+    third = other_instance.channel_platforms()
+    assert set(first) == set(second) == set(third) == {"x", "tiktok"}
     assert first["x"]["id"] == "ch-x"
     assert len(calls) == 1
 
@@ -810,8 +814,7 @@ def test_buffer_links_linkedin_company_page_and_rejects_personal_profile(monkeyp
     assert result["provider"] == "buffer"
     assert result["provider_post_id"] == "buffer-li-1"
 
-    publisher._channels_cache = [channels[0]]
-    publisher._channels_cache_at = __import__("time").monotonic()
+    monkeypatch.setattr(publisher, "channels", lambda: [channels[0]])
     assert publisher.channel_platforms() == {}
     with pytest.raises(PublisherError) as excinfo:
         publisher.create_post("linkedin", "Company page post", images=[b"png-bytes"])

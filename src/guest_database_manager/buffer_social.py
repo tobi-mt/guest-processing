@@ -25,6 +25,7 @@ BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
 BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
 BUFFER_CHANNEL_CACHE_ENV = "MIRROR_TALK_BUFFER_CHANNEL_CACHE_SECONDS"
 _BUFFER_RATE_LIMIT_UNTIL: Dict[str, float] = {}
+_BUFFER_CHANNEL_CACHE: Dict[str, tuple[float, List[Dict[str, Any]]]] = {}
 
 
 def _text(value: Any) -> str:
@@ -50,8 +51,6 @@ class BufferPublisher:
         ]
         if not self.api_key:
             raise PublisherError("Buffer API key is not configured.")
-        self._channels_cache: Optional[List[Dict[str, Any]]] = None
-        self._channels_cache_at = 0.0
 
     @staticmethod
     def enabled() -> bool:
@@ -136,12 +135,16 @@ class BufferPublisher:
 
     def channels(self) -> List[Dict[str, Any]]:
         try:
-            ttl = max(0, int(float(os.environ.get(BUFFER_CHANNEL_CACHE_ENV, "300") or 300)))
+            ttl = max(0, int(float(os.environ.get(BUFFER_CHANNEL_CACHE_ENV, "900") or 900)))
         except (TypeError, ValueError):
-            ttl = 300
-        if self._channels_cache is not None and (time.monotonic() - self._channels_cache_at) < ttl:
-            return [dict(item) for item in self._channels_cache]
+            ttl = 900
         organization_id = self.resolve_organization_id()
+        cache_key = hashlib.sha256(
+            f"{self.api_key}:{organization_id}".encode("utf-8")
+        ).hexdigest()[:24]
+        cached = _BUFFER_CHANNEL_CACHE.get(cache_key)
+        if cached and (time.monotonic() - float(cached[0])) < ttl:
+            return [dict(item) for item in cached[1]]
         data = self._graphql(
             """query BufferChannels($input: ChannelsInput!) {
                  channels(input: $input) { id name service type hasActiveMemberDevice }
@@ -149,8 +152,7 @@ class BufferPublisher:
             {"input": {"organizationId": organization_id}},
         )
         channels = [item for item in (data.get("channels") or []) if isinstance(item, dict)]
-        self._channels_cache = [dict(item) for item in channels]
-        self._channels_cache_at = time.monotonic()
+        _BUFFER_CHANNEL_CACHE[cache_key] = (time.monotonic(), [dict(item) for item in channels])
         return channels
 
     @staticmethod
