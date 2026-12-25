@@ -413,7 +413,7 @@ def test_insight_freshness_badges_have_explicit_dark_theme_contrast() -> None:
     javascript = (STATIC_ROOT / "insights.js").read_text(encoding="utf-8")
 
     assert "insights.css?v=20261216.1" in html
-    assert "insights.js?v=20261213.3" in html
+    assert "insights.js?v=20261225.1" in html
     assert "Copy browser reset" in javascript
     assert "MirrorTalkAnalyticsCollector/${profileName}" in javascript
     assert 'provider === "apple_podcasts" ? "apple_podcasts"' in javascript
@@ -426,7 +426,7 @@ def test_web_player_analytics_contract_is_copyable_and_tracks_completion_milesto
     javascript = insights
     styles = (STATIC_ROOT / "insights.css").read_text(encoding="utf-8")
 
-    assert "insights.js?v=20261213.3" in html
+    assert "insights.js?v=20261225.1" in html
     assert "Copy player tracking snippet" in insights
     assert "web-player-analytics.js?v=20261127.1" in insights
     for event in ("audio_play", "audio_pause", "audio_progress_25", "audio_progress_50", "audio_progress_75", "audio_complete"):
@@ -930,6 +930,9 @@ def test_auto_publish_controls_live_in_social_studio() -> None:
     assert "function renderAmplification" in social_js
     assert 'id="amplification-opportunities"' not in insights_html
     assert "function renderAmplification" not in insights_js
+    assert '"/api/podcast-insights?amplification=true"' not in insights_js
+    assert 'connectorRequest("/api/podcast-insights"' in insights_js
+    assert 'connectorRequest("/api/analytics-connectors/google/sync", {method:"POST", body:JSON.stringify({connection_id:Number(button.dataset.syncGoogle)}), timeoutMs:120000})' in insights_js
 
 
 def test_social_studio_hides_setup_fields_for_connected_accounts() -> None:

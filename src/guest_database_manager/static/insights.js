@@ -245,7 +245,7 @@ function renderWebPlayerIntelligence(intelligence = {}) {
 
 async function connectorRequest(path, options = {}) {
   const controller = new AbortController();
-  const timeoutMs = Number(options.timeoutMs || 30000);
+  const timeoutMs = Number(options.timeoutMs || 60000);
   const {timeoutMs: _timeout, ...fetchOptions} = options;
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   const headers = {Accept:"application/json", "Content-Type":"application/json", ...(fetchOptions.headers || {})};
@@ -306,7 +306,7 @@ function renderConnections(connectors) {
   }).join("");
   target.innerHTML = `${cards || '<div class="insights-empty"><strong>Connect YouTube</strong><p>Authorize the channel owner once to unlock viewing, audience, and discovery insights.</p></div>'}<article class="connection-card add-connection-card"><header><div><strong>Add a YouTube channel</strong><p>Each owner approves access independently.</p></div></header><button id="connect-google" class="primary-button" type="button" ${google.oauth_configured ? "" : "disabled"}>Connect YouTube</button></article><div class="connection-group-heading"><strong>Podcast analytics</strong><p>Hosting and native-platform reports refresh automatically; private sign-ins never leave the account owner's computer.</p></div>${localCards}`;
   document.getElementById("connect-google")?.addEventListener("click", async () => { try { const result = await connectorRequest("/api/analytics-connectors/google/connect", {method:"POST", body:"{}"}); window.location.assign(result.authorization_url); } catch (error) { target.prepend(Object.assign(document.createElement("p"), {className:"message error", textContent:error.message})); } });
-  target.querySelectorAll("[data-sync-google]").forEach((button) => button.addEventListener("click", async () => { try { await connectorRequest("/api/analytics-connectors/google/sync", {method:"POST", body:JSON.stringify({connection_id:Number(button.dataset.syncGoogle)})}); await load(); } catch (error) { target.prepend(Object.assign(document.createElement("p"), {className:"message error", textContent:error.message})); } }));
+  target.querySelectorAll("[data-sync-google]").forEach((button) => button.addEventListener("click", async () => { const original = button.textContent; button.disabled = true; button.textContent = "Updating…"; try { await connectorRequest("/api/analytics-connectors/google/sync", {method:"POST", body:JSON.stringify({connection_id:Number(button.dataset.syncGoogle)}), timeoutMs:120000}); await load(); } catch (error) { target.prepend(Object.assign(document.createElement("p"), {className:"message error", textContent:error.message})); } finally { button.disabled = false; button.textContent = original; } }));
   target.querySelectorAll("[data-disconnect-google]").forEach((button) => button.addEventListener("click", async () => { if (!window.confirm("Disconnect this channel and delete only its retained refresh token?")) return; try { await connectorRequest(`/api/analytics-connectors/google?connection_id=${encodeURIComponent(button.dataset.disconnectGoogle)}`, {method:"DELETE"}); await load(); } catch (error) { target.prepend(Object.assign(document.createElement("p"), {className:"message error", textContent:error.message})); } }));
   target.querySelectorAll("[data-local-provider]").forEach((button) => button.addEventListener("click", async () => { try { await connectorRequest("/api/analytics-connectors/local/configure", {method:"POST", body:JSON.stringify({provider:button.dataset.localProvider, enabled:button.dataset.localEnabled === "true"})}); await load(); } catch (error) { target.prepend(Object.assign(document.createElement("p"), {className:"message error", textContent:error.message})); } }));
   bindCopyButtons(target);
@@ -710,7 +710,9 @@ function renderGuestReach(payload) {
 }
 
 async function load() {
-  const payload = await connectorRequest("/api/podcast-insights?amplification=true");
+  // Amplification opportunities are rendered on Social Studio and are not part
+  // of this page; requesting them here doubled latency for no UI benefit.
+  const payload = await connectorRequest("/api/podcast-insights", {timeoutMs:60000});
   render(payload);
 }
 document.getElementById("insights-refresh")?.addEventListener("click", () => load().catch((error) => { document.getElementById("insights-quality").textContent = error.message; }));
