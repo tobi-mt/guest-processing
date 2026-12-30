@@ -36,3 +36,41 @@ def test_registry_evaluation_is_per_platform(temp_db):
     result = registry.evaluate_window("cross", window="d28", platform="x", observations=observations)
     assert result["platform"] == "x"
     assert result["decision"] == "collect_more"  # only one arm present on X
+
+
+def test_growth_loop_evaluates_d7_per_platform_and_promotes_clear_arm(temp_db):
+    from datetime import datetime, timedelta, timezone
+    from guest_database_manager.growth_loops import GrowthLoops
+
+    episode_id, _ = temp_db.upsert_episode({"guest_name": "Experiment Guest", "episode_title": "Experiment"})
+    sent = (datetime.now(timezone.utc) - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S")
+    today = datetime.now(timezone.utc).date().isoformat()
+    with temp_db._connect() as conn:
+        for index in range(5):
+            for arm, likes, saves in (("editorial", 40, 20), ("curiosity", 5, 1)):
+                cursor = conn.execute(
+                    """INSERT INTO amplification_posts
+                       (episode_id, platform, campaign, text, tracked_link, idempotency_key,
+                        status, sent_at, copy_arm)
+                       VALUES (?, 'x', 'exp', 'text', '', ?, 'sent', ?, ?)""",
+                    (episode_id, f"exp-{arm}-{index}", sent, arm),
+                )
+                conn.execute(
+                    """INSERT INTO social_post_engagement
+                       (amplification_post_id, episode_id, platform, permalink, platform_post_id,
+                        captured_date, impressions, likes, comments, shares, saves, source, error_code)
+                       VALUES (?, ?, 'x', 'https://x.com/i/status/1', ?, ?, 1000, ?, 2, 1, ?, 'x_api', '')""",
+                    (cursor.lastrowid, episode_id, f"p-{arm}-{index}", today, likes, saves),
+                )
+        conn.commit()
+
+    loops = GrowthLoops(temp_db.db_path)
+    loops.ensure_defaults()
+    summary = loops._evaluate_social_experiment_registry()
+    assert summary["promotions"] >= 1
+    assert any(item.get("decision") == "promote" and item.get("platform") == "x" for item in summary["latest"])
+    with temp_db._connect() as conn:
+        import json
+        settings = json.loads(conn.execute("SELECT settings_json FROM growth_loops WHERE name='social_timing'").fetchone()[0])
+    assert settings["preferred_arms"]["copy_arm"] == "editorial"
+    assert ExperimentRegistry(temp_db.db_path).latest_evaluations("social:copy_arm")[0]["window"] == "d7"

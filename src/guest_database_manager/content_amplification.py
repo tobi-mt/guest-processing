@@ -27,6 +27,7 @@ from PIL import ImageDraw
 from guest_database_manager.algorithm_playbook import preflight_package
 from guest_database_manager.autonomous_publisher import preflight_post
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.experiment_registry import ExperimentRegistry
 from guest_database_manager.episode_planner import build_episode_copy_assist
 from guest_database_manager.podcast_insights import PodcastInsights
 from guest_database_manager.media_packs import caption_limit, media_pack, media_pack_brief
@@ -1387,26 +1388,28 @@ class ContentAmplification:
 
     def assign_experiment_arms(
         self, episode_id: int, cycle_date: Optional[str] = None,
-        *, timing_experiment: Optional[bool] = None,
+        *, timing_experiment: Optional[bool] = None, conn: Any = None,
     ) -> Dict[str, str]:
         day = cycle_date or datetime.now(timezone.utc).date().isoformat()
-        copy_arm = self._choose_arm("copy_arm", EXPERIMENT_COPY_ARMS, int(episode_id), day)
-        art_arm = self._choose_arm("art_arm", EXPERIMENT_ART_ARMS, int(episode_id), day)
         timing_enabled = (
             self._timing_experiment_enabled() if timing_experiment is None
             else bool(timing_experiment)
         )
+        registry = ExperimentRegistry(self.db_path)
+        copy_arm = registry.assign("social:copy_arm", "episode", int(episode_id), EXPERIMENT_COPY_ARMS, conn=conn)["arm"]
+        art_arm = registry.assign("social:art_arm", "episode", int(episode_id), EXPERIMENT_ART_ARMS, conn=conn)["arm"]
         timing_arm = (
-            self._choose_arm("timing_arm", EXPERIMENT_TIMING_ARMS, int(episode_id), day)
+            registry.assign("social:timing_arm", "episode", int(episode_id), EXPERIMENT_TIMING_ARMS, conn=conn)["arm"]
             if timing_enabled else "immediate"
         )
-        cta_arm = self._choose_arm("cta_arm", EXPERIMENT_CTA_ARMS, int(episode_id), day)
+        cta_arm = registry.assign("social:cta_arm", "episode", int(episode_id), EXPERIMENT_CTA_ARMS, conn=conn)["arm"]
         return {
             "copy_arm": copy_arm,
             "art_arm": art_arm,
             "timing_arm": timing_arm,
             "cta_arm": cta_arm,
             "experiment_arm": f"copy:{copy_arm}|art:{art_arm}|timing:{timing_arm}|cta:{cta_arm}",
+            "assignment_day": day,
         }
 
     @staticmethod
@@ -1590,6 +1593,7 @@ class ContentAmplification:
         cutoff = (now - timedelta(days=max(1, int(cooldown_days)))).strftime("%Y-%m-%d %H:%M:%S")
         queued = 0
         skipped = 0
+        exposures: list[tuple[str, int, str, int, str]] = []
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             started_today = {
@@ -1664,7 +1668,7 @@ class ContentAmplification:
                 arms = existing_arms.get(episode_id)
                 if not arms:
                     arms = self.assign_experiment_arms(
-                        episode_id, today, timing_experiment=timing_enabled
+                        episode_id, today, timing_experiment=timing_enabled, conn=conn
                     )
                 if not arms.get("cta_arm"):
                     arms["cta_arm"] = self._choose_arm(
@@ -1740,12 +1744,27 @@ class ContentAmplification:
                     if cursor.rowcount:
                         created_here += 1
                         queued += 1
+                        post_id = int(cursor.lastrowid or 0)
+                        for lever, arm in (
+                            ("copy_arm", arms.get("copy_arm") or ""),
+                            ("art_arm", arms.get("art_arm") or ""),
+                            ("timing_arm", arms.get("timing_arm") or ""),
+                            ("cta_arm", arms.get("cta_arm") or ""),
+                        ):
+                            if arm:
+                                exposures.append((f"social:{lever}", episode_id, arm, post_id, platform))
                     else:
                         skipped += 1
                 if created_here and is_new_pack:
                     started_today.add(episode_id)
                     remaining_packs = max(0, remaining_packs - 1)
             conn.commit()
+        registry = ExperimentRegistry(self.db_path)
+        for experiment_key, episode_id, arm, post_id, platform in exposures:
+            registry.record_exposure(
+                experiment_key, "episode", episode_id, arm,
+                {"post_id": post_id, "platform": platform},
+            )
         return {"queued": queued, "skipped": skipped}
 
     def _queue_auto_publish_legacy(

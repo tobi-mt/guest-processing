@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from guest_database_manager.db_connection import connect_database
+from guest_database_manager.experiment_registry import ExperimentRegistry
 from guest_database_manager.scheduling_intelligence import (
     amplification_timing_observations,
     parse_observation_time,
@@ -602,6 +603,11 @@ class GrowthLoops:
                 )
                 conn.commit()
             preferred_arms = existing_preferred
+        try:
+            registry_summary = self._evaluate_social_experiment_registry()
+            decisions += int(registry_summary.get("promotions") or 0)
+        except Exception:
+            registry_summary = {"status": "error"}
         return {
             "status": "ok",
             "slots_updated": updated,
@@ -611,7 +617,97 @@ class GrowthLoops:
             "cta_experiment": cta_experiment,
             "preferred_arms": preferred_arms,
             "reverted_preferences": reverted,
+            "registry_evaluation": registry_summary,
         }
+
+    def _evaluate_social_experiment_registry(self) -> Dict[str, Any]:
+        """Evaluate per-platform D1/D7/D28 outcomes and promote clear D7/D28 winners."""
+        from datetime import date
+        registry = ExperimentRegistry(self.db_path)
+        observations: Dict[str, list[Dict[str, Any]]] = {}
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT s.platform, s.captured_date, s.impressions, s.views, s.likes,
+                          s.comments, s.shares, s.saves, p.sent_at, p.copy_arm, p.art_arm,
+                          p.timing_arm, p.cta_arm
+                   FROM social_post_engagement s
+                   JOIN amplification_posts p ON p.id = s.amplification_post_id
+                   WHERE s.error_code = '' AND p.sent_at IS NOT NULL
+                     AND s.captured_date >= date('now', '-45 day')"""
+            ).fetchall()
+        for row in rows:
+            try:
+                sent_day = date.fromisoformat(str(row["sent_at"])[:10])
+                captured_day = date.fromisoformat(str(row["captured_date"])[:10])
+            except ValueError:
+                continue
+            age = (captured_day - sent_day).days
+            if age < 0 or age > 35:
+                continue
+            window = "d1" if age <= 2 else ("d7" if age <= 10 else "d28")
+            metrics = {key: int(row[key]) for key in ("impressions", "views", "likes", "comments", "shares", "saves") if row[key] is not None}
+            if not metrics:
+                continue
+            reach = max([metrics.get("impressions") or 0, metrics.get("views") or 0], default=0)
+            engagement = (metrics.get("likes", 0) * 3 + metrics.get("comments", 0) * 4
+                          + metrics.get("shares", 0) * 5 + metrics.get("saves", 0) * 4)
+            score = min(2.0, 0.2 + (engagement / reach) * 20.0) if reach > 0 else min(2.0, 0.2 + engagement / 25.0)
+            for lever in ("copy_arm", "art_arm", "timing_arm", "cta_arm"):
+                arm = str(row[lever] or "").strip()
+                if arm and arm != "immediate":
+                    observations.setdefault(f"social:{lever}", []).append({
+                        "platform": str(row["platform"] or ""), "arm": arm, "score": score,
+                        "window": window, "unit_id": f"{row['platform']}:{row['sent_at']}:{row['captured_date']}",
+                    })
+        promotions = 0
+        results = []
+        settings_updates: Dict[str, str] = {}
+        with connect_database(self.db_path) as conn:
+            settings_row = conn.execute("SELECT settings_json FROM growth_loops WHERE name='social_timing'").fetchone()
+            try:
+                settings = json.loads(str(settings_row[0] or "{}")) if settings_row else {}
+            except ValueError:
+                settings = {}
+            preferred = dict(settings.get("preferred_arms") or {})
+        for experiment_key, items in observations.items():
+            platforms = sorted({item["platform"] for item in items})
+            for platform in platforms:
+                for window in ("d1", "d7", "d28"):
+                    window_items = [item for item in items if item["platform"] == platform and item["window"] == window]
+                    if len(window_items) < 2:
+                        continue
+                    result = registry.evaluate_window(
+                        experiment_key, window=window, platform=platform, observations=window_items,
+                    )
+                    results.append({key: result.get(key) for key in (
+                        "experiment_key", "platform", "window", "decision", "candidate_arm", "baseline_arm", "uplift_pct", "sample_size"
+                    )})
+                    lever = experiment_key.split(":", 1)[1]
+                    if result.get("decision") == "promote" and window in {"d7", "d28"}:
+                        if preferred.get(lever) != result.get("candidate_arm"):
+                            before = preferred.get(lever, "")
+                            preferred[lever] = result["candidate_arm"]
+                            promotions += 1
+                            settings_updates[lever] = result["candidate_arm"]
+                            self.log_decision(
+                                loop_name="social_timing", subject=f"{experiment_key} {platform} {window}",
+                                action="registry_arm_promoted", before={"preferred": before},
+                                after={"preferred": preferred[lever]},
+                                evidence={"evaluation_id": result.get("id"), "uplift_pct": result.get("uplift_pct"),
+                                          "sample_size": result.get("sample_size")},
+                                confidence=min(1.0, float(result.get("sample_size") or 0) / 30.0),
+                            )
+        if settings_updates:
+            settings["preferred_arms"] = preferred
+            with connect_database(self.db_path) as conn:
+                conn.execute(
+                    "UPDATE growth_loops SET settings_json=?, updated_at=CURRENT_TIMESTAMP WHERE name='social_timing'",
+                    (json.dumps(settings, ensure_ascii=False),),
+                )
+                conn.commit()
+        return {"status": "ok", "evaluations": len(results), "promotions": promotions,
+                "latest": results[-12:]}
 
     # ---------------------------------------------------------- domain runners
     def _record_domain_signals(self, loop: Dict[str, Any], items: list[Dict[str, Any]]) -> int:

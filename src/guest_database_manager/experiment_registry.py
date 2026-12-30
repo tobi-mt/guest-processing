@@ -18,24 +18,36 @@ class ExperimentRegistry:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
 
-    def assign(self, experiment_key: str, unit_type: str, unit_id: Any, arms: Iterable[str]) -> Dict[str, Any]:
+    def assign(self, experiment_key: str, unit_type: str, unit_id: Any, arms: Iterable[str], *, conn: Any = None) -> Dict[str, Any]:
         arm_list = [str(arm) for arm in arms if str(arm or "").strip()]
         if not experiment_key or not unit_type or not arm_list:
             raise ValueError("experiment_key, unit_type and at least one arm are required.")
         digest = int(hashlib.sha256(f"{experiment_key}:{unit_type}:{unit_id}".encode()).hexdigest()[:8], 16)
         arm = arm_list[digest % len(arm_list)]
-        with connect_database(self.db_path) as conn:
-            conn.row_factory = __import__("sqlite3").Row
-            conn.execute(
+
+        def _assign(connection: Any) -> Dict[str, Any]:
+            connection.execute(
                 """INSERT OR IGNORE INTO experiment_assignments
                    (experiment_key, unit_type, unit_id, arm) VALUES (?, ?, ?, ?)""",
                 (experiment_key, unit_type, str(unit_id), arm),
             )
-            row = dict(conn.execute(
+            row = dict(connection.execute(
                 "SELECT * FROM experiment_assignments WHERE experiment_key=? AND unit_type=? AND unit_id=?",
                 (experiment_key, unit_type, str(unit_id)),
             ).fetchone())
-            conn.commit()
+            return row
+
+        if conn is not None:
+            previous_factory = conn.row_factory
+            conn.row_factory = __import__("sqlite3").Row
+            try:
+                return _assign(conn)
+            finally:
+                conn.row_factory = previous_factory
+        with connect_database(self.db_path) as connection:
+            connection.row_factory = __import__("sqlite3").Row
+            row = _assign(connection)
+            connection.commit()
         return row
 
     def record_exposure(self, experiment_key: str, unit_type: str, unit_id: Any, arm: str, metadata: Dict[str, Any] | None = None) -> None:
