@@ -82,3 +82,34 @@ def test_reach_loop_uses_current_revision_once_and_is_idempotent(temp_db):
     assert json.loads(rows[0][1])["period_end"] == "2026-12-07"
     assert first["signals_recorded"] >= 1
     assert second["signals_recorded"] == 0
+
+
+def test_partner_evidence_verification_workflow_updates_status_and_audit(temp_db):
+    partner = PartnerIntelligence(temp_db)
+    prospect = partner.create_prospect({
+        "organisation_name": "Verification Example",
+        "website": "https://verify.example",
+        "partner_type": "author_publisher",
+        "research_summary": "A verified review candidate.",
+    }, actor="tester")
+    updated = partner.add_evidence(prospect["id"], {
+        "source_url": "https://verify.example/about",
+        "fact_text": "The organisation publishes community resilience and healing resources for families.",
+        "provider": "public_web",
+        "confidence": "high",
+    }, actor="tester")
+    evidence = updated["evidence"][0]
+    assert evidence["verification_status"] == "review_required"
+
+    verified = partner.review_evidence(
+        prospect["id"], evidence["id"], decision="verified", actor="reviewer", note="Checked the page.",
+    )
+    saved = next(item for item in verified["evidence"] if item["id"] == evidence["id"])
+    assert saved["verification_status"] == "verified"
+    assert saved["verified_at"]
+
+    rejected = partner.review_evidence(
+        prospect["id"], evidence["id"], decision="rejected", actor="reviewer", note="Source not independent.",
+    )
+    saved = next(item for item in rejected["evidence"] if item["id"] == evidence["id"])
+    assert saved["verification_status"] == "rejected"

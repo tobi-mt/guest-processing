@@ -3055,6 +3055,56 @@ class PartnerIntelligence:
             conn.commit()
         return self.get_prospect(prospect_id) or {}
 
+    def review_evidence(
+        self, prospect_id: int, evidence_id: int, *, decision: str, actor: str, note: str = "",
+    ) -> Dict[str, Any]:
+        """Explicitly verify, reject or re-queue one piece of evidence."""
+        decision = _text(decision).lower()
+        if decision not in {"verified", "rejected", "review_required"}:
+            raise PartnerIntelligenceError("Evidence decision must be verified, rejected or review_required.")
+        note = _text(note)[:500]
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            prospect = conn.execute("SELECT id FROM partner_prospects WHERE id = ?", (int(prospect_id),)).fetchone()
+            if not prospect:
+                raise PartnerIntelligenceError("Prospect not found.")
+            before = conn.execute(
+                "SELECT * FROM partner_evidence WHERE id = ? AND prospect_id = ?",
+                (int(evidence_id), int(prospect_id)),
+            ).fetchone()
+            if not before:
+                raise PartnerIntelligenceError("Evidence not found for this prospect.")
+            now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            if decision == "verified":
+                verification_note = note or "Verified by a human reviewer."
+                verified_at = now
+                expires_at = before["expires_at"] or ""
+            elif decision == "rejected":
+                verification_note = note or "Rejected by a human reviewer; excluded from fit and outreach."
+                verified_at = None
+                expires_at = before["expires_at"] or ""
+            else:
+                verification_note = note or "Returned to the review queue."
+                verified_at = None
+                expires_at = ""
+            cursor = conn.execute(
+                """UPDATE partner_evidence
+                   SET verification_status = ?, verification_note = ?, verified_at = ?, expires_at = ?
+                   WHERE id = ? AND prospect_id = ?""",
+                (decision, verification_note, verified_at, expires_at, int(evidence_id), int(prospect_id)),
+            )
+            if cursor.rowcount != 1:
+                raise PartnerIntelligenceError("Evidence could not be updated.")
+            after = dict(conn.execute("SELECT * FROM partner_evidence WHERE id = ?", (int(evidence_id),)).fetchone())
+            self.database._append_audit_event_conn(
+                conn, entity_type="partner_evidence", entity_id=int(evidence_id),
+                event_type=f"evidence_{decision}", actor=actor, source="partner_intelligence",
+                reason=note, before=dict(before), after=after,
+            )
+            self._refresh_rule_score(conn, int(prospect_id))
+            conn.commit()
+        return self.get_prospect(int(prospect_id)) or {}
+
     def add_evidence(self, prospect_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
         prospect = self.get_prospect(prospect_id)
         if not prospect:

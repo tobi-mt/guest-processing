@@ -81,6 +81,7 @@ class SocialEngagementCollector:
         threads_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
         linkedin_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
         buffer_client_factory: Optional[Callable[[], Any]] = None,
+        x_bearer_token: Optional[Callable[[], str]] = None,
     ):
         self.db_path = str(db_path)
         self._http_get = http_get
@@ -90,6 +91,7 @@ class SocialEngagementCollector:
         self._threads_credentials = threads_credentials
         self._linkedin_credentials = linkedin_credentials
         self._buffer_client_factory = buffer_client_factory
+        self._x_bearer_token = x_bearer_token
 
     # ------------------------------------------------------------------ status
     def due(self) -> bool:
@@ -192,6 +194,22 @@ class SocialEngagementCollector:
         direct_attempted: set[int] = set()
         meta_creds: Dict[str, Optional[Dict[str, Any]]] = {}
         threads_creds: Optional[Dict[str, Any]] = None
+        x_token = ""
+        try:
+            x_token = str(self._x_bearer_token() or "").strip() if self._x_bearer_token else ""
+        except Exception:
+            x_token = ""
+        if x_token:
+            x_posts = [
+                post for post in posts
+                if str(post.get("platform") or "").lower() == "x" and str(post.get("provider_post_id") or "").strip()
+            ]
+            if x_posts:
+                outcome = self._collect_x(x_posts, x_token)
+                results["collected"] += int(outcome.get("collected") or 0)
+                results["failed"] += int(outcome.get("failed") or 0)
+                direct_attempted.update(int(post["amplification_post_id"]) for post in x_posts)
+                direct_failed_ids.update(outcome.get("failed_ids") or [])
         buffer_client = self._buffer_client_factory() if self._buffer_client_factory else None
         if buffer_client:
             buffer_posts = [
@@ -609,6 +627,59 @@ class SocialEngagementCollector:
                 inserted += 1
             conn.commit()
         return inserted
+
+    def _collect_x(self, posts: list[Dict[str, Any]], bearer_token: str) -> Dict[str, Any]:
+        """Read public post metrics directly from X API v2 when Bundle is absent."""
+        by_id = {str(post.get("provider_post_id") or "").strip(): post for post in posts}
+        collected = 0
+        failed = 0
+        failed_ids: list[int] = []
+        for chunk in _chunks(list(by_id.items()), 100):
+            ids = [post_id for post_id, _ in chunk if post_id]
+            try:
+                payload = self._get_json(
+                    "https://api.x.com/2/tweets",
+                    params={"ids": ",".join(ids), "tweet.fields": "public_metrics"},
+                    headers={"Authorization": f"Bearer {bearer_token}"},
+                )
+            except (SocialEngagementError, requests.RequestException):
+                for post_id, post in chunk:
+                    self._record(post, platform_post_id=post_id, metrics={}, source="x_api",
+                                 error_code="request_failed")
+                    failed += 1
+                    failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            returned = {
+                str(item.get("id")): item.get("public_metrics") or {}
+                for item in payload.get("data") or [] if isinstance(item, dict)
+            }
+            for post_id, post in chunk:
+                metrics_raw = returned.get(post_id)
+                if not isinstance(metrics_raw, dict):
+                    self._record(post, platform_post_id=post_id, metrics={}, source="x_api",
+                                 error_code="post_not_found")
+                    failed += 1
+                    failed_ids.append(int(post["amplification_post_id"]))
+                    continue
+                metrics = {
+                    "impressions": _int(metrics_raw.get("impression_count")),
+                    "likes": _int(metrics_raw.get("like_count")),
+                    "comments": _int(metrics_raw.get("reply_count")),
+                    "shares": _sum(
+                        _int(metrics_raw.get("retweet_count")), _int(metrics_raw.get("quote_count"))
+                    ),
+                    "saves": _int(metrics_raw.get("bookmark_count")),
+                }
+                metrics = {key: value for key, value in metrics.items() if value is not None}
+                if not metrics:
+                    self._record(post, platform_post_id=post_id, metrics={}, source="x_api",
+                                 error_code="no_metrics")
+                    failed += 1
+                    failed_ids.append(int(post["amplification_post_id"]))
+                    continue
+                self._record(post, platform_post_id=post_id, metrics=metrics, source="x_api", error_code="")
+                collected += 1
+        return {"collected": collected, "failed": failed, "failed_ids": failed_ids}
 
     def _collect_linkedin(self, posts: list[Dict[str, Any]], *, credentials: Dict[str, Any]) -> Dict[str, Any]:
         collected = 0

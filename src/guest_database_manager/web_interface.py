@@ -1043,6 +1043,7 @@ class GuestWebService:
             threads_credentials=self._first_party_account_credentials,
             linkedin_credentials=self._first_party_account_credentials,
             buffer_client_factory=self._buffer_social_client,
+            x_bearer_token=lambda: os.environ.get("MIRROR_TALK_X_BEARER_TOKEN", "").strip(),
         )
         self.funnel = FunnelStore(self.db_path)
         self.newsletter = NewsletterService(
@@ -15836,6 +15837,23 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.CREATED, result)
+            return
+
+        evidence_review = re.fullmatch(r"/api/partners/(\d+)/evidence/(\d+)/(verify|reject|review)", urlsplit(self.path).path)
+        if evidence_review:
+            prospect_id, evidence_id, action = evidence_review.groups()
+            payload = self._read_json_payload(max_bytes=8_000)
+            try:
+                result = self.service.partner_intelligence.review_evidence(
+                    int(prospect_id), int(evidence_id),
+                    decision={"verify": "verified", "reject": "rejected", "review": "review_required"}[action],
+                    actor=str((self._session_claims() or {}).get("sub") or "operator"),
+                    note=_normalize_text(payload.get("note")),
+                )
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
             return
 
         if self.path.startswith("/api/partners/") and self.path.endswith("/evidence"):

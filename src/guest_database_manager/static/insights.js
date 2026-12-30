@@ -443,6 +443,27 @@ function renderPodcastAdvisory(advisory) {
   target.innerHTML = cards.map(([label, title, detail]) => `<article class="advisory-card"><span>${escapeHtml(label)}</span><strong>${escapeHtml(title)}</strong><p>${escapeHtml(detail)}</p></article>`).join("");
 }
 
+function renderReachBrief(payload) {
+  const target = document.getElementById("reach-brief-body");
+  if (!target) return;
+  const quality = payload.quality || {};
+  const topline = payload.topline || {};
+  const activity = topline.downloads_plays ?? topline.podcast_activity ?? null;
+  const recommendations = (payload.decision_intelligence?.recommendations || [])
+    .filter((item) => item.id !== "learning-evidence").slice(0, 3);
+  const stale = (payload.provider_strength || []).filter((item) => item.freshness === "stale").length;
+  const freshness = stale
+    ? `${stale} source${stale === 1 ? "" : "s"} need a refresh`
+    : quality.status === "complete" ? "Coverage current" : quality.message || "Coverage partial — review sources";
+  const headline = activity == null
+    ? "Activity is still being measured"
+    : `${number(activity)} measured downloads and plays`;
+  const actions = recommendations.length
+    ? recommendations.map((item, index) => `<article class="brief-action"><span>Next move ${index + 1}</span><strong>${escapeHtml(item.action)}</strong><p>${escapeHtml(item.rationale || "")}</p></article>`).join("")
+    : '<article class="brief-action"><span>Stay the course</span><strong>No change is supported yet</strong><p>Keep collecting comparable evidence before changing the release or promotion plan.</p></article>';
+  target.innerHTML = `<article class="brief-headline"><span>Headline</span><strong>${escapeHtml(headline)}</strong><small>${escapeHtml(freshness)}</small></article>${actions}`;
+}
+
 function render(payload) {
   latestPayload = payload;
   const summary = payload.summary || {}; const quality = payload.quality || {};
@@ -565,6 +586,7 @@ function render(payload) {
     ["How people watch", youtubeMobileShare == null ? "Connect YouTube for device mix" : `${youtubeMobileShare}% watch on mobile`, youtubeMobileShare == null ? "One connection unlocks mobile, TV, desktop, and tablet viewing." : `${number(youtubeMobileValue)} recent views came from mobile devices.`],
     ["How long they stay", hasViewDuration ? duration(weightedDuration) : "Watch-time detail unavailable", hasViewDuration ? "Average viewing time across connected channels." : "The connected source has not returned average viewing duration yet."],
   ].map(([label,value,detail]) => `<article class="highlight-card"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong><p>${escapeHtml(detail)}</p></article>`).join("");
+  renderReachBrief(payload);
   renderOverallPerformance(dailyAudio);
   renderPlatformPerformance(global, payload.monthly_trends || {}, payload.listening_apps || [], audio, platformMeasurement);
   renderSocialMedia(payload.social_media || {});
