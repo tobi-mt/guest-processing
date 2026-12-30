@@ -6210,6 +6210,63 @@ class GuestWebService:
                 history_by_episode.get(int(episode["id"]), []) if episode.get("id") is not None else []
             )
 
+    def _attach_measured_performance(self, episodes: list[Dict[str, Any]]) -> None:
+        """Attach source-backed released-episode outcomes and cohort-relative performance."""
+        try:
+            performance = self.podcast_insights.dashboard().get("episode_performance") or []
+        except Exception:
+            performance = []
+        by_episode = {
+            int(item["episode_id"]): item for item in performance
+            if item.get("episode_id") and item.get("measurement_status") == "measured" and item.get("activity") is not None
+        }
+        category_values: Dict[str, list[float]] = {}
+        for item in by_episode.values():
+            category = _normalize_text(item.get("category"))
+            if category:
+                category_values.setdefault(category, []).append(float(item.get("activity") or 0))
+        medians: Dict[str, float] = {}
+        for category, values in category_values.items():
+            ordered = sorted(values)
+            middle = len(ordered) // 2
+            medians[category] = ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+        all_values = sorted(float(item.get("activity") or 0) for item in by_episode.values())
+        global_median = 0.0
+        if all_values:
+            middle = len(all_values) // 2
+            global_median = all_values[middle] if len(all_values) % 2 else (all_values[middle - 1] + all_values[middle]) / 2
+        for episode in episodes:
+            episode_id = int(episode.get("id") or 0)
+            episode_category = _normalize_text(episode.get("category"))
+            category_median = medians.get(episode_category)
+            episode["category_performance_prior"] = (
+                {
+                    "category": episode_category,
+                    "median_activity": round(category_median, 2),
+                    "global_median_activity": round(global_median, 2) if global_median else None,
+                    "relative_to_global_median": round(category_median / global_median, 3) if category_median and global_median else None,
+                    "method": "released category cohort median relative to the all-category median",
+                }
+                if category_median else None
+            )
+            measured = by_episode.get(episode_id)
+            if not measured:
+                episode["measured_performance"] = None
+                continue
+            category = _normalize_text(measured.get("category") or episode.get("category"))
+            median = medians.get(category) or global_median
+            activity = float(measured.get("activity") or 0)
+            episode["measured_performance"] = {
+                "episode_id": episode_id,
+                "activity": activity,
+                "category": category,
+                "category_median": round(median, 2) if median else None,
+                "relative_to_category_median": round(activity / median, 3) if median else None,
+                "period_end": measured.get("period_end"),
+                "providers": measured.get("providers") or [],
+                "method": "equal-provider episode activity relative to the released category cohort median",
+            }
+
     def list_planning(self, compact: bool = False, force_refresh: bool = False) -> Dict[str, Any]:
         """Return episode planning data separate from interview operations."""
         cache_key = "planning_compact" if compact else "planning"
@@ -6222,6 +6279,7 @@ class GuestWebService:
         
         episodes = [self._normalize_episode_record(episode) for episode in self.database.list_episodes()]
         self._attach_recommendation_feedback(episodes)
+        self._attach_measured_performance(episodes)
         guests = [serialize_guest(guest) for guest in self.database.get_all_guests()]
         
         # Build guest lookup indexes ONCE for O(1) lookups instead of O(n) per episode
@@ -6229,6 +6287,21 @@ class GuestWebService:
         
         ai_copilot = self._build_openai_scheduling_copilot()
         release_heads_up_outbox = self.database.list_release_heads_up_outbox()
+        share_kit_by_episode: Dict[int, Dict[str, Any]] = {}
+        social_posts_by_episode: Dict[int, int] = {}
+        try:
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                for row in conn.execute("SELECT episode_id, status, sent_at, approved_at FROM guest_share_kits").fetchall():
+                    share_kit_by_episode[int(row["episode_id"])] = dict(row)
+                for row in conn.execute(
+                    """SELECT episode_id, COUNT(*) AS n FROM amplification_posts
+                       WHERE status = 'sent' GROUP BY episode_id"""
+                ).fetchall():
+                    social_posts_by_episode[int(row["episode_id"])] = int(row["n"])
+        except Exception:
+            share_kit_by_episode = {}
+            social_posts_by_episode = {}
         enriched_episodes = []
         for episode in episodes:
             enriched = dict(episode)
@@ -6251,6 +6324,42 @@ class GuestWebService:
                 "requires_review": not heads_up_matches_release
                 or _normalize_text(heads_up.get("status")).lower() in {"failed", "dead_letter", "cancelled"},
             }
+            if _normalize_text(episode.get("release_status")).lower() == "released":
+                episode_id_value = int(episode.get("id") or 0)
+                kit = share_kit_by_episode.get(episode_id_value) or {}
+                social_count = int(social_posts_by_episode.get(episode_id_value, 0))
+                heads_up_sent = bool(heads_up_matches_release and _normalize_text(heads_up.get("sent_at")))
+                checklist = [
+                    {
+                        "key": "guest_share_kit", "label": "Guest share kit",
+                        "done": _normalize_text(kit.get("status")).lower() == "sent",
+                        "status": _normalize_text(kit.get("status")) or "not_started",
+                        "action": "Prepare and send guest share kit",
+                    },
+                    {
+                        "key": "social_amplification", "label": "Social amplification",
+                        "done": social_count > 0, "status": f"{social_count} sent",
+                        "action": "Queue measured social amplification",
+                    },
+                    {
+                        "key": "release_heads_up", "label": "Guest release notice",
+                        "done": heads_up_sent, "status": "sent" if heads_up_sent else enriched["release_heads_up"]["status"],
+                        "action": "Confirm release heads-up",
+                    },
+                    {
+                        "key": "newsletter_pr_partners", "label": "Newsletter, PR and partner follow-up",
+                        "done": False, "status": "manual_review",
+                        "action": "Review newsletter/PR/partner angle",
+                    },
+                ]
+                enriched["post_release_checklist"] = {
+                    "status": "complete" if all(item["done"] for item in checklist[:3]) else "in_progress",
+                    "done_count": sum(1 for item in checklist if item["done"]),
+                    "total_count": len(checklist),
+                    "steps": checklist,
+                }
+            else:
+                enriched["post_release_checklist"] = None
             
             # Replace episode's potentially incorrect guest_name with actual guest's name from DB
             matched_guest = self._find_matching_guest_with_indexes(enriched, guest_indexes)
@@ -6318,6 +6427,7 @@ class GuestWebService:
 
         episodes = [self._normalize_episode_record(episode) for episode in self.database.list_episodes()]
         self._attach_recommendation_feedback(episodes)
+        self._attach_measured_performance(episodes)
         guests = [serialize_guest(guest) for guest in self.database.get_all_guests()]
         
         # Build guest indexes for filtering recommendations

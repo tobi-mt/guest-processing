@@ -1099,6 +1099,44 @@ def build_release_recommendations(
             if eligibility.get("needs_review"):
                 watchouts.append(eligibility["reason"])
 
+            # Measured outcome feedback: only source-backed released episode
+            # performance enters scheduling, and always with an explainable reason.
+            outcome = episode.get("measured_performance") if isinstance(episode.get("measured_performance"), dict) else None
+            relative = outcome.get("relative_to_category_median") if outcome else None
+            if relative is not None:
+                if relative >= 1.15:
+                    score += 6
+                    outcome_reason = (
+                        f"related released episode reached {relative:.2f}x its category cohort median "
+                        f"({int(outcome.get('activity') or 0):,} measured activity)"
+                    )
+                    reasons.append(outcome_reason)
+                    why_now.append(outcome_reason)
+                elif relative < 0.8:
+                    score -= 3
+                    watchouts.append(
+                        f"related released episode measured {relative:.2f}x its category cohort median; "
+                        "test a sharper angle before giving it the next slot"
+                    )
+            else:
+                prior = episode.get("category_performance_prior") if isinstance(episode.get("category_performance_prior"), dict) else None
+                prior_relative = prior.get("relative_to_global_median") if prior else None
+                if prior_relative is not None:
+                    if prior_relative >= 1.2:
+                        score += 4
+                        prior_reason = (
+                            f"{prior.get('category')} episodes are measuring {prior_relative:.2f}x "
+                            "the all-category release median"
+                        )
+                        reasons.append(prior_reason)
+                        why_now.append(prior_reason)
+                    elif prior_relative < 0.7:
+                        score -= 2
+                        watchouts.append(
+                            f"{prior.get('category')} episodes are measuring {prior_relative:.2f}x "
+                            "the all-category median; consider a stronger promotion angle"
+                        )
+
             season_score, season_reason, season_keywords = _month_theme_score(episode, slot)
             score += season_score
             if season_reason:
