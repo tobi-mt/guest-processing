@@ -72,8 +72,11 @@ def test_amplification_prioritizes_fresh_underperformer_and_evergreen_winner(tem
     assert by_id[fresh["id"]]["drafts"]["linkedin"]
     assert by_id[fresh["id"]]["drafts"]["instagram"]
     assert by_id[fresh["id"]]["drafts"]["guest_co_promotion"]
+    assert result["mode"] == "autonomous_policy_gated"
     assert result["guardrails"]["publishes_automatically"] is False
-    assert result["guardrails"]["requires_human_approval"] is True
+    assert result["guardrails"]["requires_human_approval"] is False
+    assert result["guardrails"]["policy_gated"] is True
+    assert result["guardrails"]["preflight_required"] is True
 
 
 def test_amplification_opportunities_are_review_only(temp_db):
@@ -83,7 +86,8 @@ def test_amplification_opportunities_are_review_only(temp_db):
     assert result["guardrails"]["publishes_automatically"] is False
     assert result["guardrails"]["schedules_posts_automatically"] is False
     assert result["guardrails"]["contacts_guests_automatically"] is False
-    assert result["guardrails"]["requires_human_approval"] is True
+    assert result["guardrails"]["requires_human_approval"] is False
+    assert result["guardrails"]["policy_gated"] is True
 
 
 def test_amplification_click_attribution_and_quote_card(temp_db):

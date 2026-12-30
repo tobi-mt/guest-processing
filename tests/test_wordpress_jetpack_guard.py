@@ -40,3 +40,33 @@ def test_wordpress_gallery_excerpt_does_not_cut_mid_word_or_repeat_title(monkeyp
     assert excerpt.endswith("…")
     assert "belie…" not in excerpt
     assert not excerpt.casefold().startswith(title.casefold())
+
+
+def test_social_pack_waits_six_hours_after_recent_wordpress_post(temp_db):
+    from datetime import datetime, timedelta, timezone
+    episode_id, _ = temp_db.upsert_episode({"guest_name": "Clash Guest", "episode_title": "Clash"})
+    wp_time = datetime.now(timezone.utc) - timedelta(hours=1)
+    with temp_db._connect() as conn:
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, tracked_link, idempotency_key, status, sent_at)
+               VALUES (?, 'wordpress', ?, 'WordPress promo', '', 'wp-clash-1', 'sent', ?)""",
+            (episode_id, f"amplify_episode_{episode_id}", wp_time.strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+    amplifier = ContentAmplification(temp_db.db_path)
+    result = amplifier.queue_auto_publish(
+        [{
+            "episode_id": episode_id, "score": 95,
+            "drafts": {"mastodon": "Clean Mastodon promotion"},
+            "tracked_links": {"mastodon": "https://go.mirrortalkpodcast.com/l/1/mastodon"},
+        }],
+        allowed_platforms=["mastodon"], min_score=85, daily_limit=1, timing_experiment=False,
+    )
+    assert result["queued"] == 1
+    with temp_db._connect() as conn:
+        scheduled = conn.execute(
+            "SELECT scheduled_for FROM amplification_posts WHERE platform='mastodon' ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
+    expected_min = (wp_time + timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+    assert scheduled >= expected_min

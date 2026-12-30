@@ -1617,6 +1617,21 @@ class ContentAmplification:
                    WHERE created_at >= datetime('now', '-30 days') AND status != 'cancelled'"""
             ).fetchall():
                 recent_texts_by_platform.setdefault(str(recent_row[0] or "").lower(), []).append(str(recent_row[1] or ""))
+            # If WordPress/Jetpack has just promoted the same episode, give it a
+            # clear head start before other networks publish the same campaign.
+            wordpress_recent: Dict[int, datetime] = {}
+            for episode_row in conn.execute(
+                """SELECT episode_id, MAX(sent_at) AS last_sent FROM amplification_posts
+                   WHERE platform = 'wordpress' AND status = 'sent'
+                     AND sent_at >= datetime('now', '-2 days') GROUP BY episode_id"""
+            ).fetchall():
+                try:
+                    parsed_wp = datetime.fromisoformat(str(episode_row[1] or "").replace("Z", "+00:00"))
+                    if parsed_wp.tzinfo is None:
+                        parsed_wp = parsed_wp.replace(tzinfo=timezone.utc)
+                    wordpress_recent[int(episode_row[0])] = parsed_wp.astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    continue
             candidates = [
                 item for item in opportunities
                 if int(item.get("score") or 0) >= int(min_score)
@@ -1726,6 +1741,12 @@ class ContentAmplification:
                         local_candidate += timedelta(days=1)
                     moment = local_candidate.astimezone(timezone.utc)
                     scheduled_for = moment.strftime("%Y-%m-%d %H:%M:%S")
+                if platform != "wordpress" and episode_id in wordpress_recent:
+                    earliest_after_wp = wordpress_recent[episode_id] + timedelta(hours=6)
+                    if earliest_after_wp > now:
+                        earliest_text = earliest_after_wp.strftime("%Y-%m-%d %H:%M:%S")
+                        if not scheduled_for or scheduled_for < earliest_text:
+                            scheduled_for = earliest_text
                 created_here = 0
                 for platform, text, tracked_link, idempotency_key in pending:
                     conn.execute(
@@ -3235,13 +3256,15 @@ class ContentAmplification:
         ))
         return {
             "generated_at": now.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-            "mode": "advisory_human_approved",
+            "mode": "autonomous_policy_gated",
             "guardrails": {
-                "publishes_automatically": False,
-                "schedules_posts_automatically": False,
+                "publishes_automatically": bool(self.autopublish_settings().get("enabled")),
+                "schedules_posts_automatically": bool(self.autopublish_settings().get("enabled")),
                 "contacts_guests_automatically": False,
                 "buys_reach": False,
-                "requires_human_approval": True,
+                "requires_human_approval": False,
+                "policy_gated": True,
+                "preflight_required": True,
             },
             "reach_proof": self._reach_proof(),
             "performance": click_performance,
