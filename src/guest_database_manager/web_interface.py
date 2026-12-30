@@ -2049,6 +2049,17 @@ class GuestWebService:
                             provider_post_id = ""
                             provider_permalink = ""
                             platform = str(post.get("platform") or "").lower()
+                            if platform == "wordpress" and os.environ.get(
+                                "MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", "false"
+                            ).strip().lower() not in {"1", "true", "yes", "on"}:
+                                # Prevent Jetpack Publicize from duplicating the
+                                # episode on Mastodon and other connected networks.
+                                self.content_amplification.hold_post(
+                                    int(post["id"]),
+                                    error="WordPress promo auto-publishing is disabled to prevent Jetpack duplicate shares.",
+                                    retry_minutes=1440,
+                                )
+                                continue
                             direct_credentials = (
                                 self._first_party_account_credentials(platform)
                                 if platform in DIRECT_PUBLISH_PLATFORMS

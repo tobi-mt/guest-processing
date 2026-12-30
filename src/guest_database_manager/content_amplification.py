@@ -1318,6 +1318,12 @@ class ContentAmplification:
                 "flipboard", "telegram", "discord",
             }
         ]
+        # WordPress promo posts trigger Jetpack Publicize, which then cross-posts
+        # the same episode to Mastodon/other networks and duplicates our cleaner
+        # Mirror Talk Publisher posts. Keep WordPress promo posts out of the
+        # automatic pack unless explicitly opted in by an operator.
+        if os.environ.get("MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", "false").strip().lower() not in {"1", "true", "yes", "on"}:
+            platforms = [item for item in platforms if item != "wordpress"]
         try:
             min_score = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_MIN_SCORE", "85")))
         except (TypeError, ValueError):

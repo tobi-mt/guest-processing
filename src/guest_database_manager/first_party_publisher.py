@@ -517,7 +517,14 @@ class WordPressPublisher:
                 'padding:12px 20px;border-radius:999px;font-weight:700;">Listen to the full conversation →</a></p>'
             )
         content_html = body_html + gallery_html + cta_html
-        excerpt = plain_line(" ".join(paragraphs))[:280]
+        # Jetpack Publicize uses the WordPress excerpt. Never cut mid-word and
+        # never begin the excerpt by repeating the post title.
+        excerpt_source = plain_line(" ".join(paragraphs))
+        if excerpt_source.casefold().startswith(clean_title.casefold()):
+            excerpt_source = excerpt_source[len(clean_title):].lstrip(" -–—:|")
+        if len(excerpt_source) > 280:
+            excerpt_source = excerpt_source[:280].rsplit(" ", 1)[0].rstrip(" ,;:-–—") + "…"
+        excerpt = excerpt_source
         try:
             response = requests.post(
                 f"{self.base_url}/wp-json/wp/v2/posts",
