@@ -628,14 +628,18 @@ class GrowthLoops:
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                """SELECT s.platform, s.captured_date, s.impressions, s.views, s.likes,
-                          s.comments, s.shares, s.saves, p.sent_at, p.copy_arm, p.art_arm,
-                          p.timing_arm, p.cta_arm
+                """SELECT s.amplification_post_id AS post_id, s.platform, s.captured_date,
+                          s.impressions, s.views, s.likes, s.comments, s.shares, s.saves,
+                          p.sent_at, p.copy_arm, p.art_arm, p.timing_arm, p.cta_arm
                    FROM social_post_engagement s
                    JOIN amplification_posts p ON p.id = s.amplification_post_id
                    WHERE s.error_code = '' AND p.sent_at IS NOT NULL
                      AND s.captured_date >= date('now', '-45 day')"""
             ).fetchall()
+        # One observation per post per maturity window (the latest snapshot in
+        # that window), never one row per daily snapshot. This prevents pseudo-
+        # replication when a post has several daily captures in D7/D28.
+        best_by_post_window: Dict[tuple[Any, str], tuple[date, Dict[str, Any]]] = {}
         for row in rows:
             try:
                 sent_day = date.fromisoformat(str(row["sent_at"])[:10])
@@ -646,6 +650,11 @@ class GrowthLoops:
             if age < 0 or age > 35:
                 continue
             window = "d1" if age <= 2 else ("d7" if age <= 10 else "d28")
+            key = (row["post_id"], window)
+            current = best_by_post_window.get(key)
+            if current is None or captured_day > current[0]:
+                best_by_post_window[key] = (captured_day, dict(row))
+        for (_post_id, window), (_captured_day, row) in best_by_post_window.items():
             metrics = {key: int(row[key]) for key in ("impressions", "views", "likes", "comments", "shares", "saves") if row[key] is not None}
             if not metrics:
                 continue
@@ -658,7 +667,7 @@ class GrowthLoops:
                 if arm and arm != "immediate":
                     observations.setdefault(f"social:{lever}", []).append({
                         "platform": str(row["platform"] or ""), "arm": arm, "score": score,
-                        "window": window, "unit_id": f"{row['platform']}:{row['sent_at']}:{row['captured_date']}",
+                        "window": window, "unit_id": f"{row['platform']}:{row['post_id']}:{window}",
                     })
         promotions = 0
         results = []

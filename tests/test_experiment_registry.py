@@ -74,3 +74,37 @@ def test_growth_loop_evaluates_d7_per_platform_and_promotes_clear_arm(temp_db):
         settings = json.loads(conn.execute("SELECT settings_json FROM growth_loops WHERE name='social_timing'").fetchone()[0])
     assert settings["preferred_arms"]["copy_arm"] == "editorial"
     assert ExperimentRegistry(temp_db.db_path).latest_evaluations("social:copy_arm")[0]["window"] == "d7"
+
+
+def test_growth_loop_counts_one_latest_snapshot_per_post_window(temp_db):
+    from datetime import datetime, timedelta, timezone
+    from guest_database_manager.growth_loops import GrowthLoops
+    from guest_database_manager.experiment_registry import ExperimentRegistry
+
+    episode_id, _ = temp_db.upsert_episode({"guest_name": "Snap Guest", "episode_title": "Snap"})
+    sent = (datetime.now(timezone.utc) - timedelta(days=12)).strftime("%Y-%m-%d %H:%M:%S")
+    with temp_db._connect() as conn:
+        for arm in ("editorial", "curiosity"):
+            cursor = conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, tracked_link, idempotency_key, status, sent_at, copy_arm)
+                   VALUES (?, 'x', 'exp', 'text', '', ?, 'sent', ?, ?)""",
+                (episode_id, f"snap-{arm}", sent, arm),
+            )
+            post_id = cursor.lastrowid
+            for days_after in (3, 4, 5, 6, 7, 8, 9, 10):
+                captured = (datetime.now(timezone.utc) - timedelta(days=12 - days_after)).date().isoformat()
+                conn.execute(
+                    """INSERT INTO social_post_engagement
+                       (amplification_post_id, episode_id, platform, permalink, platform_post_id,
+                        captured_date, impressions, likes, saves, source, error_code)
+                       VALUES (?, ?, 'x', 'https://x.com/i/status/1', ?, ?, 1000, 10, 5, 'x_api', '')
+                       ON CONFLICT(amplification_post_id, captured_date) DO NOTHING""",
+                    (post_id, episode_id, f"{arm}-{days_after}", captured),
+                )
+        conn.commit()
+    GrowthLoops(temp_db.db_path)._evaluate_social_experiment_registry()
+    eval_row = ExperimentRegistry(temp_db.db_path).latest_evaluations("social:copy_arm")[0]
+    assert eval_row["window"] == "d7"
+    assert eval_row["sample_size"] == 2  # one per post, not one per daily snapshot
+    assert eval_row["decision"] == "collect_more"
