@@ -5435,6 +5435,34 @@ class GuestWebService:
             guest_id = int(guest.get("id") or 0)
             application = latest_applications.get(guest_id) or {}
             application_status = _normalize_text(application.get("status")).lower()
+            guest_title = _normalize_text(guest.get("full_name") or guest.get("name")) or "Guest application"
+            if link_indexes is None:
+                link_indexes = self._build_guest_link_indexes(interviews, episodes)
+            link_keys = self._guest_link_keys(guest)
+            linked_interviews_for_guest = self._linked_guest_records(link_indexes["interviews"], link_keys)
+            if application_status == "needs_information":
+                add_item(
+                    key=f"guest:{guest_id}:needs_information", domain="guest", title=guest_title,
+                    next_action="Review requested information",
+                    reason="The team is waiting for the guest to provide the requested details.",
+                    href=f"/dashboard?{urlencode({'q': guest_title})}", action_label="Review application",
+                    owner=guest.get("owner"), score=84, due_at=application.get("submitted_at"),
+                )
+                continue
+            if application_status == "accepted":
+                has_active_interview = any(
+                    _normalize_text(item.get("status")).lower() != "cancelled"
+                    for item in linked_interviews_for_guest
+                )
+                if not has_active_interview:
+                    add_item(
+                        key=f"guest:{guest_id}:schedule", domain="guest", title=guest_title,
+                        next_action="Schedule interview",
+                        reason="The guest is accepted but has no active interview booked.",
+                        href=f"/operations?{urlencode({'q': guest_title})}", action_label="Schedule interview",
+                        owner=guest.get("owner"), score=88, due_at=application.get("submitted_at"),
+                    )
+                continue
             # Review Queue is for intake only. Downstream records are maintained
             # independently, so is_processed may still be false after the guest
             # has moved into interview operations or episode planning.
@@ -5446,9 +5474,6 @@ class GuestWebService:
                 }
             ):
                 continue
-            if link_indexes is None:
-                link_indexes = self._build_guest_link_indexes(interviews, episodes)
-            link_keys = self._guest_link_keys(guest)
             has_downstream_work = bool(
                 self._linked_guest_records(link_indexes["interviews"], link_keys)
                 or self._linked_guest_records(link_indexes["episodes"], link_keys)
@@ -9151,6 +9176,17 @@ class GuestWebService:
                 return period
         return None
 
+    @staticmethod
+    def _closure_payload(period: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not period:
+            return None
+        payload = dict(period)
+        try:
+            payload["reopens_on"] = (date.fromisoformat(str(period.get("end_date"))) + timedelta(days=1)).isoformat()
+        except (TypeError, ValueError):
+            payload["reopens_on"] = ""
+        return payload
+
     def get_booking_availability(self) -> Dict[str, Any]:
         """Return the effective operator availability, with environment defaults for first use."""
         stored = self.database.get_booking_availability()
@@ -9366,8 +9402,9 @@ class GuestWebService:
         if client is not None:
             try:
                 events = client.list_busy_events(days_ahead=days_ahead, reference=reference)
-            except GOOGLE_CALENDAR_CLIENT_ERRORS as exc:
-                raise WebInterfaceError(str(exc)) from exc
+            except GOOGLE_CALENDAR_CLIENT_ERRORS:
+                logger.warning("Google Calendar busy lookup failed; falling back to locally booked interviews only.")
+                events = []
             for event in events:
                 event_start = event.get("start") or {}
                 event_end = event.get("end") or {}
@@ -9439,7 +9476,7 @@ class GuestWebService:
             "booking_timezone": _normalize_text((proposal or {}).get("timezone")) or booking_settings["timezone"],
             "booking_override_active": booking_settings["has_override"],
             "reschedule_mode": bool(target["reschedule_mode"]),
-            "booking_closed": closure,
+            "booking_closed": self._closure_payload(closure),
             "existing_booking": self._serialize_public_booking_interview(existing_interview) if existing_interview else None,
             "reschedule_proposal": self._serialize_public_reschedule_proposal(proposal),
         }
@@ -9575,7 +9612,7 @@ class GuestWebService:
             "booking_timezone": _normalize_text((proposal or {}).get("timezone")) or booking_settings["timezone"],
             "booking_override_active": booking_settings["has_override"],
             "reschedule_mode": reschedule_mode,
-            "booking_closed": closure_today,
+            "booking_closed": self._closure_payload(closure_today),
             "existing_booking": self._serialize_public_booking_interview(existing_interview) if existing_interview else None,
             "booking_window": {
                 "months_ahead": booking_settings["months_ahead"],
@@ -16020,6 +16057,20 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.CREATED, result)
+            return
+
+        close_partner = re.fullmatch(r"/api/partners/(\d+)/close", urlsplit(self.path).path)
+        if close_partner:
+            payload = self._read_json_payload(max_bytes=8_000)
+            try:
+                result = self.service.partner_intelligence.close_prospect(
+                    int(close_partner.group(1)), reason=_normalize_text(payload.get("reason")),
+                    actor=str((self._session_claims() or {}).get("sub") or "operator"),
+                )
+            except PartnerIntelligenceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
             return
 
         evidence_review = re.fullmatch(r"/api/partners/(\d+)/evidence/(\d+)/(verify|reject|review)", urlsplit(self.path).path)

@@ -114,13 +114,26 @@ function formatSlotDay(dateText) {
   });
 }
 
-function formatSlotTime(dateText) {
+function formatSlotTime(dateText, timezoneName = slotTimezone) {
   const date = new Date(dateText);
   return date.toLocaleTimeString(undefined, {
-    timeZone: slotTimezone,
+    timeZone: timezoneName,
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function viewerTimezoneName() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; }
+}
+
+function appendGuestLocalTime(button, dateText) {
+  const viewer = viewerTimezoneName();
+  if (!viewer || viewer === slotTimezone) return;
+  const small = document.createElement("small");
+  small.className = "guest-local-time";
+  small.textContent = `${formatSlotTime(dateText, viewer)} your time · ${viewer}`;
+  button.appendChild(small);
 }
 
 function slotLocalDate(slot) {
@@ -298,6 +311,7 @@ function renderTimeOptions(dateKey) {
       button.textContent = `Selected: ${slotTime} · ${slotTimezone}`;
       button.setAttribute("aria-pressed", "true");
     }
+    appendGuestLocalTime(button, slot.start);
     button.addEventListener("click", () => {
       selectSlot(slot);
     });
@@ -471,7 +485,8 @@ async function loadBookingPage() {
     }
     const closure = availability.booking_closed || context.booking_closed;
     if (closure) {
-      setMessage(`${closure.reason || "Booking is paused"} through ${closure.end_date}. Dates inside a closure cannot be booked; choose a date after the closure or reply to your Mirror Talk email.`, "success");
+      const reopenText = closure.reopens_on ? ` Booking reopens on ${closure.reopens_on}.` : " Choose a date after the closure.";
+      setMessage(`${closure.reason || "Booking is paused"} through ${closure.end_date}.${reopenText} Dates inside a closure cannot be booked; reply to your Mirror Talk email if you need help sooner.`, "success");
     } else if (context.existing_booking && !rescheduleMode) {
       setMessage("Your interview is already booked. If you need any change, just reply to the Mirror Talk email and we’ll help you personally.", "success");
     } else if (rescheduleMode) {

@@ -3055,6 +3055,35 @@ class PartnerIntelligence:
             conn.commit()
         return self.get_prospect(prospect_id) or {}
 
+    def close_prospect(self, prospect_id: int, *, reason: str, actor: str) -> Dict[str, Any]:
+        """Close/reject a prospect with a required human reason and audit trail."""
+        reason_text = _text(reason)
+        if not reason_text:
+            raise PartnerIntelligenceError("A reason is required to reject or close a partner prospect.")
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            before = conn.execute("SELECT * FROM partner_prospects WHERE id = ?", (int(prospect_id),)).fetchone()
+            if not before:
+                raise PartnerIntelligenceError("Prospect not found.")
+            conn.execute(
+                """UPDATE partner_prospects SET status = 'rejected', updated_at = CURRENT_TIMESTAMP,
+                       row_version = row_version + 1 WHERE id = ?""",
+                (int(prospect_id),),
+            )
+            conn.execute(
+                """UPDATE partner_pitch_drafts SET status = 'retired'
+                   WHERE prospect_id = ? AND status IN ('draft', 'approved') AND outbox_id IS NULL""",
+                (int(prospect_id),),
+            )
+            after = dict(conn.execute("SELECT * FROM partner_prospects WHERE id = ?", (int(prospect_id),)).fetchone())
+            self.database._append_audit_event_conn(
+                conn, entity_type="partner_prospect", entity_id=int(prospect_id),
+                event_type="prospect_closed", actor=actor, source="partner_intelligence",
+                reason=reason_text[:500], before=dict(before), after=after,
+            )
+            conn.commit()
+        return self.get_prospect(int(prospect_id)) or {}
+
     def review_evidence(
         self, prospect_id: int, evidence_id: int, *, decision: str, actor: str, note: str = "",
     ) -> Dict[str, Any]:

@@ -946,3 +946,8 @@ button.is-busy::before {
   .partner-page-simple .partner-next-action { grid-template-columns: 1fr; }
   .partner-progress-steps { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
+.recipient-outcome-inline { display: inline-flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-top: .45rem; }
+.recipient-outcome-inline select, .recipient-outcome-inline input, .partner-close-row input { min-height: 36px; padding: .4rem .55rem; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+.evidence-review-actions { display: inline-flex; gap: .35rem; margin-left: .35rem; }
+.partner-close-row { margin-top: .75rem; padding-top: .75rem; border-top: 1px solid var(--border); }
+.partner-close-row input { min-width: min(100%, 240px); }

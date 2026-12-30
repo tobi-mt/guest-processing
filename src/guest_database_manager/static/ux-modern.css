@@ -161,3 +161,4 @@ dialog::backdrop { background: rgba(5, 4, 7, 0.72); backdrop-filter: blur(4px); 
   .workspace-utility-bar.workspace-topbar { display: none !important; }
   .has-workspace-shell .page-shell { padding-top: 32px; }
 }
+.guest-local-time { display: block; margin-top: 2px; font-size: .76rem; font-weight: 600; opacity: .82; }

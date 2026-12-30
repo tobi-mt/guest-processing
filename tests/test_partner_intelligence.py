@@ -890,3 +890,14 @@ def test_outcome_summary_includes_rates_and_template_confidence_intervals(intell
     assert row["reply_rate_pct"] == 100.0
     assert row["reply_rate_pct_ci_low"] is not None
     assert row["reply_rate_pct_ci_high"] is not None
+
+
+def test_close_prospect_requires_reason_and_audits(intelligence):
+    from guest_database_manager.partner_intelligence import PartnerIntelligenceError
+    prospect = _prospect(intelligence)
+    with pytest.raises(PartnerIntelligenceError, match="reason"):
+        intelligence.close_prospect(prospect["id"], reason="", actor="editor")
+    closed = intelligence.close_prospect(prospect["id"], reason="Not aligned with this season", actor="editor")
+    assert closed["status"] == "rejected"
+    events = intelligence.database.list_audit_events("partner_prospect", prospect["id"])
+    assert any(event["event_type"] == "prospect_closed" for event in events)

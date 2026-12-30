@@ -148,7 +148,22 @@
     if (button.dataset.handoff) return {url: `/api/partner-pitches/${button.dataset.handoff}/handoff`, body: '{}', busy: 'Queueing…', status: 'Queueing the approved email in the outbox…', success: 'Approved email queued — moved to Sent / Outreach.', focusSelector: '.partner-outreach-state', stageAfter: 'outreach'};
     if (button.dataset.outcome) {
       const select = document.querySelector(`[data-outcome-select="${button.dataset.outcome}"]`);
-      return {url: `/api/partners/${button.dataset.outcome}/outcomes`, body: JSON.stringify({outcome: select?.value || 'contacted', pitch_draft_id: Number(button.dataset.pitch)}), busy: 'Saving…', status: 'Saving the outreach outcome…', success: 'Outreach outcome saved.', focusSelector: '.partner-outreach-state'};
+      const note = document.querySelector(`[data-outcome-notes="${button.dataset.outcome}"]`);
+      return {url: `/api/partners/${button.dataset.outcome}/outcomes`, body: JSON.stringify({outcome: select?.value || 'contacted', pitch_draft_id: Number(button.dataset.pitch), notes: note?.value || ''}), busy: 'Saving…', status: 'Saving the outreach outcome…', success: 'Outreach outcome saved.', focusSelector: '.partner-outreach-state'};
+    }
+    if (button.dataset.threadOutcome) {
+      const pitch = button.dataset.threadPitch;
+      const select = document.querySelector(`[data-thread-outcome-select="${pitch}"]`);
+      const note = document.querySelector(`[data-thread-outcome-note="${pitch}"]`);
+      return {url: `/api/partners/${button.dataset.threadOutcome}/outcomes`, body: JSON.stringify({outcome: select?.value || 'contacted', pitch_draft_id: Number(pitch), notes: note?.value || ''}), busy: 'Saving…', status: 'Saving this recipient outcome…', success: 'Recipient outcome saved.'};
+    }
+    if (button.dataset.closePartner) {
+      const note = document.querySelector(`[data-close-note="${button.dataset.closePartner}"]`);
+      return {url: `/api/partners/${button.dataset.closePartner}/close`, body: JSON.stringify({reason: note?.value || ''}), busy: 'Closing…', status: 'Closing this prospect with your reason…', success: 'Prospect closed and retained in the audit trail.'};
+    }
+    if (button.dataset.evidenceReview) {
+      const decision = button.dataset.decision === 'reject' ? 'reject' : 'verify';
+      return {url: `/api/partners/${button.dataset.evidenceReview}/evidence/${button.dataset.evidenceId}/${decision}`, body: JSON.stringify({note: decision === 'verify' ? 'Verified in Partner workspace.' : 'Rejected in Partner workspace.'}), busy: 'Saving evidence review…', status: 'Updating evidence verification…', success: 'Evidence review saved.'};
     }
     return null;
   }
@@ -763,7 +778,7 @@
         const outSubject = outreach.subject || outreachDraft?.subject || '';
         const outBody = outreachDraft?.body || '';
         const latestOutcome = outreach.latest_outcome || {};
-        const outcomeChoices = [['contacted','Contacted'],['replied','Replied'],['meeting','Meeting'],['booked','Booked'],['declined','Declined'],['opted_out','Opted out']];
+        const outcomeChoices = [['contacted','Contacted'],['replied','Replied'],['meeting','Meeting'],['booked','Booked'],['declined','Declined'],['opted_out','Opted out'],['bounced','Bounced'],['complained','Complained']];
         const outcomeOptions = outcomeChoices.map(([value, label]) => `<option value="${value}" ${latestOutcome.outcome === value ? 'selected' : ''}>${label}</option>`).join('');
         const whenQueued = outbox.created_at ? new Date(outbox.created_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
         const whenSent = outbox.sent_at ? new Date(outbox.sent_at).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '';
@@ -781,10 +796,10 @@
           ${followUpDraft ? `<form data-draft-edit-form="${followUpDraft.id}" class="pitch-editor partner-follow-up-editor"><label>Subject<input name="subject" value="${escape(followUpDraft.subject)}" required></label><label>Email<textarea name="body" required>${escape(followUpDraft.body)}</textarea></label>${followUpDraft.status === 'draft' ? '<button class="secondary-button">Save follow-up edits</button>' : ''}</form>${followUpDraft.status === 'draft' ? `<div class="partner-follow-up-preview">${renderEmailPreviewNode(followUpDraft.id, {label: 'Rendered follow-up email'})}<details class="partner-sent-preview"><summary>Plain-text version</summary><pre>${escape(followUpDraft.body)}</pre></details></div><button class="primary-button" type="button" data-approve-handoff="${followUpDraft.id}">Approve and queue follow-up</button>` : '<p><strong>Follow-up queued — moved back to Sent / Outreach.</strong></p>'}` : `<button class="primary-button" type="button" data-follow-up="${escape(followUpState.original_draft_id || outreach.draft_id || '')}">Draft follow-up</button>`}
           <p class="field-hint">${escape(FOLLOW_UP_PREVIEW_NOTE)}</p>
         </section>` : '';
-        const outcomeControl = `<div class="partner-outreach-outcome"><label>Record outcome<select data-outcome-select="${id}">${outcomeOptions}</select></label><button class="secondary-button" type="button" data-outcome="${id}" data-pitch="${escape(outreach.draft_id || '')}">Save outcome</button></div>`;
+        const outcomeControl = `<div class="partner-outreach-outcome"><label>Record outcome<select data-outcome-select="${id}">${outcomeOptions}</select></label><label>Reason or note<input data-outcome-notes="${id}" maxlength="240" placeholder="Optional context for the team"></label><button class="secondary-button" type="button" data-outcome="${id}" data-pitch="${escape(outreach.draft_id || '')}">Save outcome</button></div>`;
         const previewBlock = outreachDraft && outBody ? `<details class="partner-sent-preview"><summary>View ${outbox.status === 'sent' ? 'sent' : 'queued'} email</summary>${renderEmailPreviewNode(outreachDraft.id, {label: 'Rendered email'})}<p class="partner-email-preview-label">Plain-text version</p><pre>${escape(outBody)}</pre></details>` : '';
         const threads = item.outreach_recipients || [];
-        const threadsBlock = threads.length > 1 ? `<details class="partner-sent-preview"><summary>Individual recipient threads (${escape(threads.length)})</summary><ul>${threads.map((thread) => `<li><strong>${escape(thread.recipient_name || 'Recipient')}</strong> &lt;${escape(thread.recipient_email || '')}&gt; — ${escape(thread.subject || 'No subject')} · ${escape((thread.outbox && thread.outbox.status) || thread.draft_status || 'draft')}${thread.tracking ? ` · ${escape(thread.tracking.opens || 0)} open(s) · ${escape(thread.tracking.clicks || 0)} click(s)` : ''}${thread.latest_outcome ? ` · outcome: ${escape(String(thread.latest_outcome.outcome || '').replaceAll('_', ' '))}` : ''}</li>`).join('')}</ul></details>` : '';
+        const threadsBlock = threads.length > 1 ? `<details class="partner-sent-preview"><summary>Individual recipient threads (${escape(threads.length)})</summary><ul>${threads.map((thread) => `<li><strong>${escape(thread.recipient_name || 'Recipient')}</strong> &lt;${escape(thread.recipient_email || '')}&gt; — ${escape(thread.subject || 'No subject')} · ${escape((thread.outbox && thread.outbox.status) || thread.draft_status || 'draft')}${thread.tracking ? ` · ${escape(thread.tracking.opens || 0)} open(s) · ${escape(thread.tracking.clicks || 0)} click(s)` : ''}${thread.latest_outcome ? ` · outcome: ${escape(String(thread.latest_outcome.outcome || '').replaceAll('_', ' '))}` : ''}${thread.draft_id ? `<span class="recipient-outcome-inline"><select data-thread-outcome-select="${escape(thread.draft_id)}">${outcomeChoices.map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select><input data-thread-outcome-note="${escape(thread.draft_id)}" placeholder="Note"><button class="ghost-button" type="button" data-thread-outcome="${id}" data-thread-pitch="${escape(thread.draft_id)}">Save</button></span>` : ''}</li>`).join('')}</ul></details>` : '';
         outreachView = {
           stateText,
           outSubject,
@@ -827,7 +842,7 @@
         const templateOptions = (data.pitch_templates || []).map((template) => `<option value="${escape(template.id)}">${escape(template.name)} — ${escape(template.objective)}</option>`).join('');
         const recipientPicker = recipientPickerHtml(item);
         const generator = `<form data-pitch-generate-form="${id}" class="pitch-controls"><label>Objective<select name="template_id">${templateOptions}</select></label><label>Tone<select name="tone"><option value="warm">Warm</option><option value="conversational">Conversational</option><option value="concise">Concise</option><option value="bold">Bold</option></select></label><button class="primary-button">${activeDrafts.length ? 'Regenerate primary recipient variants' : 'Generate primary recipient variants'}</button></form>`;
-        const sources = [...item.evidence, ...item.contact_research].map((source) => `<li><strong>${escape(source.provider) || 'manual'} · ${escape(source.confidence) || 'reviewed'}</strong> — <a href="${escape(source.source_url)}" target="_blank" rel="noopener">${escape(source.source_title) || 'Source'}</a>: ${escape(source.fact_text)}</li>`).join('');
+        const sources = [...item.evidence, ...item.contact_research].map((source) => `<li><strong>${escape(source.provider) || 'manual'} · ${escape(source.confidence) || 'reviewed'}${source.verification_status ? ` · ${escape(source.verification_status)}` : ''}</strong> — <a href="${escape(source.source_url)}" target="_blank" rel="noopener">${escape(source.source_title) || 'Source'}</a>: ${escape(source.fact_text)}${source.id && source.verification_status && source.verification_status !== 'verified' ? ` <span class="evidence-review-actions"><button class="ghost-button" type="button" data-evidence-review="${id}" data-evidence-id="${escape(source.id)}" data-decision="verify">Verify</button><button class="ghost-button" type="button" data-evidence-review="${id}" data-evidence-id="${escape(source.id)}" data-decision="reject">Reject</button></span>` : ''}</li>`).join('');
         const draftGroups = [];
         const draftGroupIndex = {};
         activeDrafts.forEach((draft) => {
@@ -873,7 +888,7 @@
       const evidenceNote = Number(evidenceHealth.review_required || 0) || Number(evidenceHealth.stale || 0) ? ` · ${escape(evidenceHealth.fit_ready ?? 0)} verified/fresh, ${escape(evidenceHealth.review_required ?? 0)} review-required, ${escape(evidenceHealth.stale ?? 0)} stale` : '';
       const facts = `<dl class="partner-facts"><div><dt>Evidence</dt><dd>${item.evidence.length} source${item.evidence.length === 1 ? '' : 's'} · ${item.readiness.independent_source_domains}/2 domains${evidenceNote}</dd></div><div><dt>Recipient research</dt><dd>${item.contact_research.length ? 'Verified' : (item.recipient_kind === 'role_inbox' ? 'Team inbox fallback' : 'Needed')}</dd></div><div><dt>Pitch drafts</dt><dd>${item.drafts.length || 'None'}</dd></div><div><dt>Audience proof</dt><dd>${reach.lifetime_downloads_plays_views ? `${formatCount(reach.lifetime_downloads_plays_views)} lifetime · ${formatCount(reach.countries_reached)} countries` : 'Building'}</dd></div></dl>`;
       const sponsorBrief = `<details class="sponsor-brief"><summary>Sponsor brief & audience proof</summary><dl><div><dt>Why this sponsor</dt><dd>${escape(item.strategy?.rationale || item.research_summary || 'Evidence is still being gathered.')}</dd></div><div><dt>Audience proof</dt><dd>${escape(reachSummary)}</dd></div><div><dt>Recommended ask</dt><dd>${escape(stageHelp[stage])}</dd></div></dl>${reach.source_note ? `<p class="field-hint">${escape(reach.source_note)}</p>` : ''}</details>`;
-      const secondaryTools = `<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}${isOutreach ? '' : `<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div>`}</div></details>`;
+      const secondaryTools = `<details class="partner-secondary-tools"><summary>Research and scoring details</summary><div>${rationale}<p>${item.evidence.length} organisation source(s) across ${item.readiness.independent_source_domains} domain(s); ${item.contact_research.length} recipient source(s); ${item.drafts.length} draft(s).</p>${coverage}${isOutreach ? '' : `<div class="partner-actions"><button class="secondary-button" type="button" data-automate="${id}">Enrich public sources</button><button class="secondary-button" type="button" data-analyze="${id}">Refresh fit</button></div>`}<div class="partner-actions partner-close-row"><input data-close-note="${id}" maxlength="240" placeholder="Reason for rejecting or closing"><button class="ghost-button" type="button" data-close-partner="${id}">Reject / close</button></div></div></details>`;
       if (isOutreach) {
         const view = outreachView || {};
         const outcomeTone = ['replied', 'meeting', 'booked'].includes(view.latestOutcome?.outcome) ? ' is-named' : (['opted_out', 'bounced', 'complained', 'declined'].includes(view.latestOutcome?.outcome) ? ' is-missing' : '');
@@ -991,7 +1006,7 @@
     }
   }
   async function handleProspectClick(event) {
-    const button = event.target.closest('[data-next-step], [data-review], [data-outcome], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-best-contact], [data-select-draft], [data-approve-handoff], [data-handoff], [data-follow-up], [data-draft-candidate], [data-draft-all-recipients]');
+    const button = event.target.closest('[data-next-step], [data-review], [data-outcome], [data-thread-outcome], [data-evidence-review], [data-close-partner], [data-research-contact], [data-automate], [data-analyze], [data-select-contact], [data-select-best-contact], [data-select-draft], [data-approve-handoff], [data-handoff], [data-follow-up], [data-draft-candidate], [data-draft-all-recipients]');
     if (!button || button.disabled) return;
     const prospectId = button.closest('.partner-card')?.dataset.prospectId;
     if (button.dataset.nextStep) {
