@@ -3157,6 +3157,55 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_086_experiment_registry(conn: sqlite3.Connection) -> None:
+        """Unified experiment assignments, exposures and D1/D7/D28 evaluations."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS experiment_assignments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                experiment_key TEXT NOT NULL,
+                unit_type TEXT NOT NULL,
+                unit_id TEXT NOT NULL,
+                arm TEXT NOT NULL,
+                assigned_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                UNIQUE(experiment_key, unit_type, unit_id)
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS experiment_exposures (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                experiment_key TEXT NOT NULL,
+                unit_type TEXT NOT NULL,
+                unit_id TEXT NOT NULL,
+                arm TEXT NOT NULL,
+                exposed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS experiment_evaluations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                experiment_key TEXT NOT NULL,
+                platform TEXT NOT NULL DEFAULT '',
+                window TEXT NOT NULL CHECK(window IN ('d1','d7','d28')),
+                candidate_arm TEXT NOT NULL,
+                baseline_arm TEXT NOT NULL,
+                metric_name TEXT NOT NULL,
+                candidate_mean REAL,
+                baseline_mean REAL,
+                sample_size INTEGER NOT NULL DEFAULT 0,
+                uplift_pct REAL,
+                confidence_low REAL,
+                confidence_high REAL,
+                decision TEXT NOT NULL CHECK(decision IN ('collect_more','promote','keep_baseline','reject')),
+                evidence_json TEXT NOT NULL DEFAULT '{}',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_experiment_assignments_key ON experiment_assignments(experiment_key, arm)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_experiment_evaluations_key ON experiment_evaluations(experiment_key, window, platform)")
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3247,6 +3296,7 @@ class SchemaManager:
             (83, "partner_multi_recipient_drafts", SchemaManager._migration_083_partner_multi_recipient_drafts),
             (84, "booking_closed_periods", SchemaManager._migration_084_booking_closed_periods),
             (85, "persisted_worker_health", SchemaManager._migration_085_persisted_worker_health),
+            (86, "experiment_registry", SchemaManager._migration_086_experiment_registry),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:
