@@ -3802,7 +3802,8 @@ class GuestWebService:
         queue = self._build_action_queue()
         episode_ids = {
             int(item["key"].split(":")[1])
-            for item in queue["items"] if item["domain"] == "episode"
+            for item in queue["items"]
+            if item["domain"] == "episode" and item["key"].startswith("episode:")
         }
         candidates = [
             item for item in self.database.list_released_duplicate_candidates(
@@ -3812,7 +3813,9 @@ class GuestWebService:
         candidate_ids = {item["episode_id"] for item in candidates}
         remaining = [
             dict(item) for item in queue["items"]
-            if item["domain"] != "episode" or int(item["key"].split(":")[1]) not in candidate_ids
+            if item["domain"] != "episode"
+            or not item["key"].startswith("episode:")
+            or int(item["key"].split(":")[1]) not in candidate_ids
         ]
         episodes, feed = self.database.list_queue_rss_review_inputs(self.rss_release_reconciler.feed_url)
         episodes_by_id = {episode["id"]: episode for episode in episodes}
@@ -3822,7 +3825,7 @@ class GuestWebService:
         ]
         released_episodes = [item for item in episodes if _normalize_text(item["release_status"]).lower() == "released"]
         for action in remaining:
-            if action["domain"] != "episode":
+            if action["domain"] != "episode" or not action["key"].startswith("episode:"):
                 continue
             episode = episodes_by_id.get(int(action["key"].split(":")[1]))
             if not episode:
@@ -5402,6 +5405,7 @@ class GuestWebService:
         rss_release_evidence = self.database.list_rss_release_evidence_by_episode()
         latest_applications = self.database.list_latest_guest_applications()
         release_heads_up_outbox = self.database.list_release_heads_up_outbox()
+        post_release_activity = self._post_release_activity_indexes()
         reminder_ids = {
             int(item["id"])
             for item in self.get_due_weekly_reminders(reference=reference)
@@ -5666,9 +5670,46 @@ class GuestWebService:
             production_status = _normalize_text(episode.get("production_status")).lower()
             promotion_status = _normalize_text(episode.get("promotion_status")).lower()
             disposition = _normalize_text(episode.get("editorial_disposition") or "active").lower()
-            if release_status == "released" or disposition != "active":
+            if disposition != "active":
                 continue
             title = _normalize_text(episode.get("episode_title")) or _normalize_text(episode.get("guest_name")) or "Episode"
+            if release_status == "released":
+                if rss_release_evidence.get(episode_id):
+                    continue
+                checklist = self._build_post_release_checklist(
+                    episode,
+                    heads_up=release_heads_up_outbox.get(f"episode:{episode_id}"),
+                    activity=post_release_activity,
+                )
+                if checklist and checklist["status"] != "complete":
+                    open_steps = [
+                        step for step in checklist["steps"]
+                        if step.get("required", True) and not step.get("done")
+                    ]
+                    if open_steps:
+                        step = open_steps[0]
+                        release_dt = self._parse_datetime_static(episode.get("release_date"))
+                        days_since_release = (reference - release_dt).days if release_dt else None
+                        score = 86 if step["key"] == "release_heads_up" else 76
+                        if days_since_release is not None and days_since_release > 14:
+                            score = max(50, score - min(20, (days_since_release - 14) // 3))
+                        add_item(
+                            key=f"post-release:episode:{episode_id}",
+                            domain="episode",
+                            title=title,
+                            next_action=step.get("action") or "Finish post-release follow-through",
+                            reason=(
+                                "Released episode follow-through is incomplete: "
+                                + ", ".join(str(item.get("label") or item.get("key")) for item in open_steps[:3])
+                                + (f" (+{len(open_steps) - 3} more)." if len(open_steps) > 3 else ".")
+                            ),
+                            href=step.get("href") or f"/planning#post-release-{episode_id}",
+                            action_label="Finish follow-through",
+                            owner=episode.get("owner"),
+                            score=score,
+                            due_at=episode.get("release_date"),
+                        )
+                continue
             href = f"/planning?{urlencode({'tab': 'release_planning', 'episode_id': episode_id})}"
             release_date = self._parse_datetime_static(episode.get("release_date"))
             days_until_release = (release_date - reference).total_seconds() / 86400 if release_date else None
@@ -6279,6 +6320,196 @@ class GuestWebService:
                 "method": "equal-provider episode activity relative to the released category cohort median",
             }
 
+    def _post_release_activity_indexes(self) -> Dict[str, Any]:
+        """Collect source evidence used to auto-complete post-release checklist steps."""
+        indexes: Dict[str, Any] = {
+            "share_kits": {},
+            "social_counts": {},
+            "newsletter_episode_ids": set(),
+            "newsletter_campaigns": [],
+            "partner_activity": [],
+        }
+        try:
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                for row in conn.execute(
+                    "SELECT episode_id, status, sent_at, approved_at FROM guest_share_kits"
+                ).fetchall():
+                    indexes["share_kits"][int(row["episode_id"])] = dict(row)
+                for row in conn.execute(
+                    """SELECT episode_id, COUNT(*) AS n FROM amplification_posts
+                       WHERE status = 'sent' GROUP BY episode_id"""
+                ).fetchall():
+                    indexes["social_counts"][int(row["episode_id"])] = int(row["n"])
+
+                def collect_pick_episode_ids(node: Any) -> None:
+                    if isinstance(node, dict):
+                        if node.get("episode_id") is not None:
+                            try:
+                                indexes["newsletter_episode_ids"].add(int(node["episode_id"]))
+                            except (TypeError, ValueError):
+                                pass
+                        for value in node.values():
+                            collect_pick_episode_ids(value)
+                    elif isinstance(node, list):
+                        for item in node:
+                            collect_pick_episode_ids(item)
+                    elif isinstance(node, (int, str)):
+                        try:
+                            indexes["newsletter_episode_ids"].add(int(node))
+                        except (TypeError, ValueError):
+                            pass
+
+                for row in conn.execute(
+                    "SELECT picks_json FROM newsletter_issues WHERE sent_at IS NOT NULL"
+                ).fetchall():
+                    try:
+                        picks = json.loads(row["picks_json"] or "{}")
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(picks, dict):
+                        for key in ("fresh", "recommended", "loved"):
+                            collect_pick_episode_ids(picks.get(key))
+                        collect_pick_episode_ids(
+                            {k: v for k, v in picks.items() if k not in {"fresh", "recommended", "loved"}}
+                        )
+                    else:
+                        collect_pick_episode_ids(picks)
+
+                for row in conn.execute(
+                    """SELECT subject, body_text, updated_at FROM newsletter_campaigns
+                       WHERE status IN ('sent', 'completed_with_failures')"""
+                ).fetchall():
+                    when = self._parse_datetime_static(row["updated_at"])
+                    if when:
+                        text = f"{row['subject'] or ''} {row['body_text'] or ''}".casefold()
+                        indexes["newsletter_campaigns"].append((when, text))
+
+                for row in conn.execute(
+                    """SELECT approved_at, subject, body FROM partner_pitch_drafts
+                       WHERE status = 'approved' AND approved_at IS NOT NULL"""
+                ).fetchall():
+                    when = self._parse_datetime_static(row["approved_at"])
+                    if when:
+                        text = f"{row['subject'] or ''} {row['body'] or ''}".casefold()
+                        indexes["partner_activity"].append((when, text))
+        except Exception:
+            return indexes
+        return indexes
+
+    def _build_post_release_checklist(
+        self,
+        episode: Dict[str, Any],
+        *,
+        heads_up: Optional[Dict[str, Any]] = None,
+        activity: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Build an evidence-driven post-release checklist for one released episode."""
+        if _normalize_text(episode.get("release_status")).lower() != "released":
+            return None
+        episode_id = int(episode.get("id") or 0)
+        release_dt = self._parse_datetime_static(episode.get("release_date"))
+        activity = activity or self._post_release_activity_indexes()
+        kit = (activity.get("share_kits") or {}).get(episode_id) or {}
+        social_count = int((activity.get("social_counts") or {}).get(episode_id, 0))
+        heads_up = heads_up or {}
+        heads_up_matches_release = bool(
+            heads_up
+            and _normalize_text(heads_up.get("idempotency_key")).endswith(
+                f":{_normalize_text(episode.get('release_date'))}"
+            )
+        )
+        heads_up_sent = bool(heads_up_matches_release and _normalize_text(heads_up.get("sent_at")))
+        heads_up_status = (
+            _normalize_text(heads_up.get("status")) if heads_up_matches_release else "not_scheduled"
+        )
+        title = (
+            _normalize_text(episode.get("episode_title"))
+            or _normalize_text(episode.get("working_title"))
+            or ""
+        )
+        guest_name = _normalize_text(episode.get("guest_name"))
+        title_key = title.casefold()
+        guest_key = guest_name.casefold()
+
+        newsletter_done = episode_id in (activity.get("newsletter_episode_ids") or set())
+        if not newsletter_done and title_key:
+            for when, text in activity.get("newsletter_campaigns") or []:
+                if release_dt and when < release_dt:
+                    continue
+                if title_key in text:
+                    newsletter_done = True
+                    break
+
+        partner_done = False
+        for when, text in activity.get("partner_activity") or []:
+            if release_dt and when < release_dt:
+                continue
+            if (title_key and title_key in text) or (len(guest_key) >= 4 and guest_key in text):
+                partner_done = True
+                break
+
+        episode_query = urlencode({"tab": "release_planning", "episode_id": episode_id})
+        heads_up_query = urlencode(
+            {"tab": "release_planning", "episode_id": episode_id, "action": "release_heads_up"}
+        )
+        steps = [
+            {
+                "key": "guest_share_kit",
+                "label": "Guest share kit",
+                "done": _normalize_text(kit.get("status")).lower() == "sent",
+                "status": _normalize_text(kit.get("status")) or "not_started",
+                "action": "Prepare and send guest share kit",
+                "href": f"/planning?{episode_query}",
+                "required": True,
+            },
+            {
+                "key": "social_amplification",
+                "label": "Social amplification",
+                "done": social_count > 0,
+                "status": f"{social_count} sent" if social_count else "not_started",
+                "action": "Queue measured social amplification",
+                "href": f"/social?episode_id={episode_id}",
+                "required": True,
+            },
+            {
+                "key": "release_heads_up",
+                "label": "Guest release notice",
+                "done": heads_up_sent,
+                "status": "sent" if heads_up_sent else heads_up_status,
+                "action": "Confirm release heads-up",
+                "href": f"/planning?{heads_up_query}",
+                "required": True,
+            },
+            {
+                "key": "newsletter_feature",
+                "label": "Newsletter feature",
+                "done": newsletter_done,
+                "status": "included" if newsletter_done else "not_included",
+                "action": "Include episode in newsletter or campaign",
+                "href": "/newsletter",
+                "required": True,
+            },
+            {
+                "key": "partner_pr_followup",
+                "label": "Partner & PR follow-up",
+                "done": partner_done,
+                "status": "outreach_active" if partner_done else "not_started",
+                "action": "Review partner and PR angle",
+                "href": "/partners",
+                "required": False,
+            },
+        ]
+        required_steps = [step for step in steps if step["required"]]
+        done_count = sum(1 for step in required_steps if step["done"])
+        total_count = len(required_steps)
+        return {
+            "status": "complete" if done_count == total_count else "in_progress",
+            "done_count": done_count,
+            "total_count": total_count,
+            "steps": steps,
+        }
+
     def list_planning(self, compact: bool = False, force_refresh: bool = False) -> Dict[str, Any]:
         """Return episode planning data separate from interview operations."""
         cache_key = "planning_compact" if compact else "planning"
@@ -6299,21 +6530,7 @@ class GuestWebService:
         
         ai_copilot = self._build_openai_scheduling_copilot()
         release_heads_up_outbox = self.database.list_release_heads_up_outbox()
-        share_kit_by_episode: Dict[int, Dict[str, Any]] = {}
-        social_posts_by_episode: Dict[int, int] = {}
-        try:
-            with connect_database(self.db_path) as conn:
-                conn.row_factory = sqlite3.Row
-                for row in conn.execute("SELECT episode_id, status, sent_at, approved_at FROM guest_share_kits").fetchall():
-                    share_kit_by_episode[int(row["episode_id"])] = dict(row)
-                for row in conn.execute(
-                    """SELECT episode_id, COUNT(*) AS n FROM amplification_posts
-                       WHERE status = 'sent' GROUP BY episode_id"""
-                ).fetchall():
-                    social_posts_by_episode[int(row["episode_id"])] = int(row["n"])
-        except Exception:
-            share_kit_by_episode = {}
-            social_posts_by_episode = {}
+        post_release_activity = self._post_release_activity_indexes()
         enriched_episodes = []
         for episode in episodes:
             enriched = dict(episode)
@@ -6336,42 +6553,12 @@ class GuestWebService:
                 "requires_review": not heads_up_matches_release
                 or _normalize_text(heads_up.get("status")).lower() in {"failed", "dead_letter", "cancelled"},
             }
-            if _normalize_text(episode.get("release_status")).lower() == "released":
-                episode_id_value = int(episode.get("id") or 0)
-                kit = share_kit_by_episode.get(episode_id_value) or {}
-                social_count = int(social_posts_by_episode.get(episode_id_value, 0))
-                heads_up_sent = bool(heads_up_matches_release and _normalize_text(heads_up.get("sent_at")))
-                checklist = [
-                    {
-                        "key": "guest_share_kit", "label": "Guest share kit",
-                        "done": _normalize_text(kit.get("status")).lower() == "sent",
-                        "status": _normalize_text(kit.get("status")) or "not_started",
-                        "action": "Prepare and send guest share kit",
-                    },
-                    {
-                        "key": "social_amplification", "label": "Social amplification",
-                        "done": social_count > 0, "status": f"{social_count} sent",
-                        "action": "Queue measured social amplification",
-                    },
-                    {
-                        "key": "release_heads_up", "label": "Guest release notice",
-                        "done": heads_up_sent, "status": "sent" if heads_up_sent else enriched["release_heads_up"]["status"],
-                        "action": "Confirm release heads-up",
-                    },
-                    {
-                        "key": "newsletter_pr_partners", "label": "Newsletter, PR and partner follow-up",
-                        "done": False, "status": "manual_review",
-                        "action": "Review newsletter/PR/partner angle",
-                    },
-                ]
-                enriched["post_release_checklist"] = {
-                    "status": "complete" if all(item["done"] for item in checklist[:3]) else "in_progress",
-                    "done_count": sum(1 for item in checklist if item["done"]),
-                    "total_count": len(checklist),
-                    "steps": checklist,
-                }
-            else:
-                enriched["post_release_checklist"] = None
+            enriched["post_release_checklist"] = self._build_post_release_checklist(
+                episode,
+                heads_up=heads_up,
+                activity=post_release_activity,
+            )
+
             
             # Replace episode's potentially incorrect guest_name with actual guest's name from DB
             matched_guest = self._find_matching_guest_with_indexes(enriched, guest_indexes)
@@ -9634,7 +9821,10 @@ class GuestWebService:
 
         slots: list[Dict[str, Any]] = []
         conflicts: list[Dict[str, Any]] = []
-        current_local = min_notice.astimezone(timezone_obj)
+        # Booking window length is measured from today's date in the booking
+        # timezone, not from the notice cutoff (which can cross midnight and
+        # otherwise extend availability one extra day past closures/policies).
+        current_local = reference.astimezone(timezone_obj)
         for day_offset in range(booking_settings["days_ahead"] + 1):
             candidate_day = (current_local + timedelta(days=day_offset)).date()
             if candidate_day.isoformat() in blackouts:

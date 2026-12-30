@@ -2444,3 +2444,26 @@
   .import-history-list article, .outcome-review-row { align-items: flex-start; flex-direction: column; }
   .outcome-review-actions { justify-content: flex-start; width: 100%; }
 }
+.post-release-panel { margin: 18px 0 22px; }
+.post-release-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 14px; align-items: start; }
+.post-release-card { border: 1px solid var(--border); border-radius: 18px; padding: 16px; background: var(--color-surface); display: grid; gap: 12px; }
+.post-release-card.is-complete { border-color: rgba(93, 205, 169, .35); }
+.post-release-card header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.post-release-card h3 { margin: 4px 0 0; font-size: 1rem; line-height: 1.3; }
+.post-release-date { color: var(--muted); font-size: .76rem; text-transform: uppercase; letter-spacing: .06em; font-weight: 800; }
+.post-release-progress { height: 7px; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; }
+.post-release-progress span { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--gold)); }
+.post-release-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.post-release-step { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 12px; border: 1px solid var(--border); }
+.post-release-step.is-done { background: rgba(93,205,169,.08); }
+.post-release-step-mark { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 999px; background: rgba(255,255,255,.07); flex: 0 0 auto; font-weight: 800; }
+.post-release-step > div { min-width: 0; flex: 1; display: grid; gap: 2px; }
+.post-release-step small { color: var(--muted); font-size: .78rem; }
+.post-release-step.is-optional { border-style: dashed; opacity: .92; }
+.post-release-card.is-open { border-color: rgba(251, 191, 36, .35); }
+.post-release-step .small-button { padding: .4rem .75rem; font-size: .78rem; white-space: nowrap; }
+.post-release-step strong { font-size: .9rem; }
+@media (max-width: 640px) {
+  .post-release-step { flex-wrap: wrap; }
+  .post-release-step .small-button { width: 100%; text-align: center; }
+}
