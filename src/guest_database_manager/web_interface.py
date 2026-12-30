@@ -7996,6 +7996,38 @@ class GuestWebService:
         # browser history and referrers; the guest types these fields on the form.
         return base_url
 
+    def _activate_referral_agent_contact(self, guest: Dict[str, Any]) -> None:
+        """Attach the recorded agency representative after the guest applies directly."""
+        try:
+            original = json.loads(str(guest.get("original_data") or "{}"))
+        except (TypeError, ValueError):
+            original = {}
+        if not isinstance(original, dict):
+            return
+        if _normalize_text(original.get("application_role")).lower() != "on_behalf":
+            return
+        agency_email = _normalize_text(original.get("agency_email"))
+        agency_name = _normalize_text(original.get("agency_name")) or "Agency representative"
+        guest_email = _normalize_text(guest.get("email"))
+        if not agency_email or not _is_valid_email_address(agency_email):
+            return
+        if guest_email and agency_email.casefold() == guest_email.casefold():
+            return
+        guest_id = guest.get("id")
+        if not str(guest_id or "").isdigit():
+            return
+        existing_contacts = self.database.list_guest_communication_contacts(int(guest_id))
+        if any(_normalize_text(item.get("email")).casefold() == agency_email.casefold() for item in existing_contacts):
+            return
+        self.database.upsert_guest_communication_contact(
+            int(guest_id),
+            email=agency_email,
+            name=agency_name,
+            role="representative",
+            cc_policy="all_guest_emails",
+            source="verified_agency_referral",
+        )
+
     def _create_agency_referral(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Create a soft agency referral and send the real intake link to the guest."""
         agency_name = _normalize_text(payload.get("agency_name"))
@@ -8084,6 +8116,11 @@ class GuestWebService:
         if existing:
             guest_id = int(existing["id"])
             self.database.create_guest_application(guest_id, guest_data)
+            # An agency representative is attached only after the guest has
+            # personally completed the application from the referral invite.
+            # This keeps agents in the loop without letting the public referral
+            # endpoint attach arbitrary CC recipients.
+            self._activate_referral_agent_contact(existing)
             if bool(existing.get("is_processed")):
                 self.database.mark_guest_unprocessed(guest_id)
             self._invalidate_payload_cache("guests", "guests_lite", "planning", "planning_ai_copilot")
