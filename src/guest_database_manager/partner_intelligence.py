@@ -3555,25 +3555,47 @@ class PartnerIntelligence:
             conn.row_factory = sqlite3.Row
             rows = [dict(row) for row in conn.execute(
                 """SELECT d.template_id, d.angle_title,
-                          COUNT(DISTINCT CASE WHEN o.outcome IN
-                              ('handed_off', 'contacted', 'replied', 'meeting', 'booked', 'declined')
-                              THEN d.id END) AS sent,
+                          COUNT(DISTINCT CASE WHEN d.outbox_id IS NOT NULL THEN d.id END) AS sent,
                           COUNT(DISTINCT CASE WHEN o.outcome = 'handed_off' THEN d.id END) AS handed_off,
                           COUNT(DISTINCT CASE WHEN o.outcome = 'replied' THEN d.id END) AS replies,
                           COUNT(DISTINCT CASE WHEN o.outcome = 'meeting' THEN d.id END) AS meetings,
-                          COUNT(DISTINCT CASE WHEN o.outcome = 'booked' THEN d.id END) AS bookings
+                          COUNT(DISTINCT CASE WHEN o.outcome = 'booked' THEN d.id END) AS bookings,
+                          COUNT(DISTINCT CASE WHEN o.outcome = 'declined' THEN d.id END) AS declined,
+                          COUNT(DISTINCT CASE WHEN o.outcome = 'bounced' THEN d.id END) AS bounced,
+                          COUNT(DISTINCT CASE WHEN o.outcome = 'complained' THEN d.id END) AS complained,
+                          COUNT(DISTINCT CASE WHEN o.outcome = 'opted_out' THEN d.id END) AS opted_out
                    FROM partner_pitch_drafts d
                    LEFT JOIN partner_outreach_outcomes o ON o.pitch_draft_id = d.id
-                   WHERE d.selected_at IS NOT NULL OR d.status = 'approved'
+                   WHERE (d.selected_at IS NOT NULL OR d.status = 'approved')
+                     AND d.follow_up_of_draft_id IS NULL
                    GROUP BY d.template_id, d.angle_title
                    ORDER BY bookings DESC, meetings DESC, replies DESC, sent DESC"""
             ).fetchall()]
+
+        def wilson(successes: int, total: int) -> tuple[float | None, float | None]:
+            if total <= 0:
+                return None, None
+            z = 1.96
+            p = successes / total
+            denom = 1 + z * z / total
+            center = (p + z * z / (2 * total)) / denom
+            half = z * ((p * (1 - p) / total + z * z / (4 * total * total)) ** 0.5) / denom
+            return round(max(0.0, center - half) * 100, 1), round(min(1.0, center + half) * 100, 1)
+
         for item in rows:
             sent = int(item.get("sent") or 0)
             item["sample_size"] = sent
-            item["reply_rate_pct"] = round(item["replies"] * 100 / sent, 1) if sent else None
-            item["meeting_rate_pct"] = round(item["meetings"] * 100 / sent, 1) if sent else None
-            item["booking_rate_pct"] = round(item["bookings"] * 100 / sent, 1) if sent else None
+            for key, count_key in (
+                ("reply_rate_pct", "replies"), ("meeting_rate_pct", "meetings"),
+                ("booking_rate_pct", "bookings"), ("decline_rate_pct", "declined"),
+                ("bounce_rate_pct", "bounced"), ("complaint_rate_pct", "complained"),
+                ("opt_out_rate_pct", "opted_out"),
+            ):
+                successes = int(item.get(count_key) or 0)
+                item[key] = round(successes * 100 / sent, 1) if sent else None
+                low, high = wilson(successes, sent)
+                item[f"{key}_ci_low"] = low
+                item[f"{key}_ci_high"] = high
         return rows
 
     def update_draft(self, draft_id: int, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
@@ -3694,21 +3716,45 @@ class PartnerIntelligence:
         draft_id = payload.get("pitch_draft_id")
         primary_email = _normalise_contact(prospect.get("contact_email"))
         target_email = primary_email
+        matching = None
         if draft_id not in (None, ""):
             matching = next((item for item in prospect.get("drafts", []) if int(item.get("id") or 0) == int(draft_id)), None)
-            if matching:
-                _, draft_email, _ = self._draft_recipient_fields(matching, prospect)
-                target_email = _normalise_contact(draft_email) or primary_email
-        status = "suppressed" if outcome in SUPPRESSING_OUTCOMES else ({
-            "handed_off": "approved", "replied": "responded", "meeting": "responded",
-            "booked": "booked", "declined": "rejected",
-        }.get(outcome, outcome))
-        if outcome in SUPPRESSING_OUTCOMES and target_email and primary_email and target_email != primary_email:
-            status = _text(prospect.get("status")) or "research"
-        notes = _text(payload.get("notes"))
+            if not matching:
+                raise PartnerIntelligenceError("The pitch draft does not belong to this prospect.")
+            _, draft_email, _ = self._draft_recipient_fields(matching, prospect)
+            target_email = _normalise_contact(draft_email) or primary_email
+        progression = {"handed_off": 1, "contacted": 2, "replied": 3, "meeting": 4, "booked": 5}
+        terminal_negative = {"declined", "opted_out", "bounced", "complained"}
         with self.database._connect() as conn:
-            cursor = conn.execute("INSERT INTO partner_outreach_outcomes (prospect_id, pitch_draft_id, outcome, notes, actor) VALUES (?, ?, ?, ?, ?)",
-                                  (prospect_id, draft_id, outcome, notes, actor))
+            conn.row_factory = sqlite3.Row
+            prior_rows = conn.execute(
+                """SELECT outcome FROM partner_outreach_outcomes
+                   WHERE prospect_id = ? AND COALESCE(pitch_draft_id, 0) = COALESCE(?, 0)
+                     AND lower(COALESCE(recipient_email, '')) = ?
+                   ORDER BY id DESC""",
+                (int(prospect_id), draft_id, target_email),
+            ).fetchall()
+            prior = [str(row["outcome"] or "").lower() for row in prior_rows]
+            if prior:
+                if prior[0] == outcome:
+                    return self.get_prospect(prospect_id) or {}
+                if any(item in terminal_negative for item in prior):
+                    raise PartnerIntelligenceError("This outreach is already closed with a terminal outcome.")
+                if outcome in progression and prior[0] in progression and progression[outcome] < progression[prior[0]]:
+                    raise PartnerIntelligenceError("Outreach outcomes cannot move backwards in the relationship lifecycle.")
+            status = "suppressed" if outcome in SUPPRESSING_OUTCOMES else ({
+                "handed_off": "approved", "replied": "responded", "meeting": "responded",
+                "booked": "booked", "declined": "rejected",
+            }.get(outcome, outcome))
+            if outcome in SUPPRESSING_OUTCOMES and target_email and primary_email and target_email != primary_email:
+                status = _text(prospect.get("status")) or "research"
+            notes = _text(payload.get("notes"))
+            cursor = conn.execute(
+                """INSERT INTO partner_outreach_outcomes
+                   (prospect_id, pitch_draft_id, outcome, notes, actor, recipient_email)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (prospect_id, draft_id, outcome, notes, actor, target_email),
+            )
             if outcome in SUPPRESSING_OUTCOMES:
                 contact = target_email or _normalise_contact(prospect.get("website"))
                 if contact:
@@ -4608,7 +4654,20 @@ class PartnerIntelligence:
                     "SELECT outcome, COUNT(*) FROM partner_outreach_outcomes GROUP BY outcome ORDER BY outcome"
                 ).fetchall()
             }
-        return {"counts": counts, "total": sum(counts.values())}
+            touched = int(conn.execute(
+                "SELECT COUNT(DISTINCT COALESCE(pitch_draft_id, prospect_id)) FROM partner_outreach_outcomes"
+            ).fetchone()[0] or 0)
+        rates = {
+            outcome: round(count * 100.0 / touched, 1) if touched else None
+            for outcome, count in counts.items()
+        }
+        return {
+            "counts": counts,
+            "total": sum(counts.values()),
+            "distinct_outreach_threads": touched,
+            "rates_pct": rates,
+            "by_template_angle": self.pitch_performance(),
+        }
 
     def remove_unreviewed_discovery_prospects(
         self, prospect_ids: List[Any], *, actor: str, reason: str = ""

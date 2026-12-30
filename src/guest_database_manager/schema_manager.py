@@ -3232,6 +3232,15 @@ class SchemaManager:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_newsletter_confirmations_email ON newsletter_confirmations(normalized_email, status)")
 
     @staticmethod
+    def _migration_088_partner_outcome_loop(conn: sqlite3.Connection) -> None:
+        """Add recipient attribution and idempotency fields for partner outcomes."""
+        SchemaManager._add_column_if_missing(conn, "partner_outreach_outcomes", "recipient_email", "TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_partner_outcomes_recipient "
+            "ON partner_outreach_outcomes(recipient_email, outcome)"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3324,6 +3333,7 @@ class SchemaManager:
             (85, "persisted_worker_health", SchemaManager._migration_085_persisted_worker_health),
             (86, "experiment_registry", SchemaManager._migration_086_experiment_registry),
             (87, "newsletter_double_opt_in", SchemaManager._migration_087_newsletter_double_opt_in),
+            (88, "partner_outcome_loop", SchemaManager._migration_088_partner_outcome_loop),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

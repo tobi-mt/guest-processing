@@ -840,3 +840,53 @@ def test_rescore_prospects_previews_and_updates_stale_scores(intelligence: Partn
     assert refreshed["recommendation"]["recommended"] is True
     events = intelligence.database.list_audit_events("partner_prospect", prospect["id"])
     assert any(event["event_type"] == "prospect_rescored" for event in events)
+
+
+def temp_db_connect(intelligence):
+    return intelligence.database._connect()
+
+
+def test_outcome_loop_blocks_backwards_and_duplicate_outcomes_and_tracks_recipient(intelligence):
+    from guest_database_manager.partner_intelligence import PartnerIntelligenceError
+    prospect = _prospect(intelligence)
+    _add_two_sources(intelligence, prospect["id"])
+    intelligence.add_contact_research(prospect["id"], {
+        "contact_name": "Ava", "source_url": "https://hope.example/team", "source_title": "Team",
+        "fact_text": "Ava leads Hope Press's current resilience and personal growth publishing programme.",
+    }, actor="tester")
+    drafted = intelligence.draft_pitch(prospect["id"], actor="tester")
+    draft_id = drafted["drafts"][0]["id"]
+    intelligence.review_draft(draft_id, "approved", actor="editor")
+    intelligence.record_outcome(prospect["id"], {"outcome": "contacted", "pitch_draft_id": draft_id}, actor="editor")
+    intelligence.record_outcome(prospect["id"], {"outcome": "replied", "pitch_draft_id": draft_id, "notes": "Interested"}, actor="editor")
+    with pytest.raises(PartnerIntelligenceError, match="backwards"):
+        intelligence.record_outcome(prospect["id"], {"outcome": "contacted", "pitch_draft_id": draft_id}, actor="editor")
+    with temp_db_connect(intelligence) as conn:
+        rows = conn.execute(
+            "SELECT outcome, recipient_email FROM partner_outreach_outcomes WHERE pitch_draft_id=? ORDER BY id",
+            (draft_id,),
+        ).fetchall()
+    assert [row[0] for row in rows] == ["contacted", "replied"]
+    assert rows[-1][1] == "ava@hope.example"
+
+
+def test_outcome_summary_includes_rates_and_template_confidence_intervals(intelligence):
+    prospect = _prospect(intelligence)
+    _add_two_sources(intelligence, prospect["id"])
+    intelligence.add_contact_research(prospect["id"], {
+        "contact_name": "Ava", "source_url": "https://hope.example/team", "source_title": "Team",
+        "fact_text": "Ava leads Hope Press's current resilience and personal growth publishing programme.",
+    }, actor="tester")
+    drafted = intelligence.draft_pitch(prospect["id"], actor="tester")
+    draft_id = drafted["drafts"][0]["id"]
+    intelligence.review_draft(draft_id, "approved", actor="editor")
+    intelligence.queue_approved_draft(draft_id, actor="editor")
+    intelligence.record_outcome(prospect["id"], {"outcome": "replied", "pitch_draft_id": draft_id}, actor="editor")
+    summary = intelligence.outcome_summary()
+    assert summary["distinct_outreach_threads"] >= 1
+    assert summary["rates_pct"]["replied"] > 0
+    row = next(item for item in summary["by_template_angle"] if item["replies"] == 1)
+    assert row["sample_size"] == 1
+    assert row["reply_rate_pct"] == 100.0
+    assert row["reply_rate_pct_ci_low"] is not None
+    assert row["reply_rate_pct_ci_high"] is not None
