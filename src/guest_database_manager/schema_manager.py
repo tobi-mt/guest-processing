@@ -3141,6 +3141,22 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_085_persisted_worker_health(conn: sqlite3.Connection) -> None:
+        """Persist background worker cycle health across restarts and replicas."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS worker_health (
+                worker_name TEXT PRIMARY KEY,
+                cycles INTEGER NOT NULL DEFAULT 0,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                last_started_at TEXT NOT NULL DEFAULT '',
+                last_finished_at TEXT NOT NULL DEFAULT '',
+                last_success_at TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3230,6 +3246,7 @@ class SchemaManager:
             (82, "partner_region_discovery", SchemaManager._migration_082_partner_region_discovery),
             (83, "partner_multi_recipient_drafts", SchemaManager._migration_083_partner_multi_recipient_drafts),
             (84, "booking_closed_periods", SchemaManager._migration_084_booking_closed_periods),
+            (85, "persisted_worker_health", SchemaManager._migration_085_persisted_worker_health),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

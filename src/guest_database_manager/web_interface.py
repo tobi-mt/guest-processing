@@ -48,6 +48,7 @@ from guest_database_manager.accounts import AccountError, AccountStore
 from guest_database_manager.apollo_client import ApolloClient
 from guest_database_manager.constants import DEFAULT_DB_PATH
 from guest_database_manager.database import GuestDatabase
+from guest_database_manager.alerting import send_alert
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.email_manager import EmailManager
 EMAIL_TEMPLATE_MANAGER_CLASS = EmailManager
@@ -1075,10 +1076,11 @@ class GuestWebService:
         self, name: str, *, started_at: str, ok: bool, error: str = ""
     ) -> None:
         """Keep a bounded in-memory health record for one background worker cycle."""
+        finished = self._utc_stamp()
+        previous_failures = 0
         with self._worker_health_lock:
             state = self._worker_health.setdefault(name, {"cycles": 0, "consecutive_failures": 0})
             state["cycles"] = int(state.get("cycles") or 0) + 1
-            finished = self._utc_stamp()
             state["last_started_at"] = started_at
             state["last_finished_at"] = finished
             if ok:
@@ -1088,6 +1090,53 @@ class GuestWebService:
             else:
                 state["consecutive_failures"] = int(state.get("consecutive_failures") or 0) + 1
                 state["last_error"] = str(error or "worker cycle failed")[:300]
+            snapshot = dict(state)
+        # Persist health so restarts and other replicas can diagnose failures.
+        try:
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                existing = conn.execute(
+                    "SELECT consecutive_failures FROM worker_health WHERE worker_name = ?", (name,)
+                ).fetchone()
+                previous_failures = int(existing["consecutive_failures"] or 0) if existing else 0
+                conn.execute(
+                    """INSERT INTO worker_health
+                       (worker_name, cycles, consecutive_failures, last_started_at, last_finished_at,
+                        last_success_at, last_error, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                       ON CONFLICT(worker_name) DO UPDATE SET
+                         cycles=excluded.cycles, consecutive_failures=excluded.consecutive_failures,
+                         last_started_at=excluded.last_started_at, last_finished_at=excluded.last_finished_at,
+                         last_success_at=excluded.last_success_at, last_error=excluded.last_error,
+                         updated_at=CURRENT_TIMESTAMP""",
+                    (
+                        name, int(snapshot.get("cycles") or 0), int(snapshot.get("consecutive_failures") or 0),
+                        started_at, finished, str(snapshot.get("last_success_at") or ""),
+                        str(snapshot.get("last_error") or "")[:300],
+                    ),
+                )
+                conn.commit()
+        except Exception:
+            logger.exception("Worker health could not be persisted for %s", name)
+        # External alert routing (webhook/Slack-compatible), best-effort and no-op when unset.
+        try:
+            failures = int(snapshot.get("consecutive_failures") or 0)
+            if not ok and (failures == 1 or failures % 5 == 0):
+                send_alert(
+                    title=f"Worker failure: {name}",
+                    message=str(error or "worker cycle failed")[:500],
+                    severity="critical" if failures >= 3 else "warning",
+                    context={"worker": name, "consecutive_failures": failures, "finished_at": finished},
+                )
+            elif ok and previous_failures >= 3:
+                send_alert(
+                    title=f"Worker recovered: {name}",
+                    message=f"Worker {name} succeeded after {previous_failures} consecutive failures.",
+                    severity="info",
+                    context={"worker": name, "previous_failures": previous_failures, "finished_at": finished},
+                )
+        except Exception:
+            logger.exception("Worker alert routing failed for %s", name)
 
     def pipeline_health(self) -> Dict[str, Any]:
         """Return worker liveness, last-cycle health and publishing queue state."""
@@ -1100,8 +1149,25 @@ class GuestWebService:
             "social_studio_publisher": self._social_studio_worker_thread,
             "newsletter_automation": self._newsletter_worker_thread,
         }
+        recorded: Dict[str, Dict[str, Any]] = {}
+        try:
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                for row in conn.execute("SELECT * FROM worker_health").fetchall():
+                    item = dict(row)
+                    recorded[str(item.get("worker_name"))] = {
+                        "cycles": int(item.get("cycles") or 0),
+                        "consecutive_failures": int(item.get("consecutive_failures") or 0),
+                        "last_started_at": item.get("last_started_at") or "",
+                        "last_finished_at": item.get("last_finished_at") or "",
+                        "last_success_at": item.get("last_success_at") or "",
+                        "last_error": item.get("last_error") or "",
+                    }
+        except Exception:
+            recorded = {}
         with self._worker_health_lock:
-            recorded = {name: dict(value) for name, value in self._worker_health.items()}
+            for name, value in self._worker_health.items():
+                recorded[name] = dict(value)
         workers: Dict[str, Any] = {}
         for name, thread in watched.items():
             item = recorded.get(name, {})
