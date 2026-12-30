@@ -5897,6 +5897,7 @@ class GuestWebService:
                 episodes,
                 linked_interviews=guest_interviews,
                 linked_episodes=guest_episodes,
+                application_status=str((latest_application or {}).get("status") or ""),
             )
             guest["workflow"] = build_guest_workflow(
                 guest,
@@ -6863,6 +6864,7 @@ class GuestWebService:
         *,
         linked_interviews: Optional[list[Dict[str, Any]]] = None,
         linked_episodes: Optional[list[Dict[str, Any]]] = None,
+        application_status: str = "",
     ) -> Dict[str, Any]:
         """Summarize whether a dashboard guest is already active beyond intake review."""
         linked_interviews = (
@@ -6909,7 +6911,29 @@ class GuestWebService:
             if _normalize_text(episode.get("release_status")).lower() == "scheduled"
         )
 
-        if _normalize_text(guest.get("email_status")):
+        canonical_status = _normalize_text(application_status).lower()
+        canonical_dashboard = {
+            "accepted": ("accepted", "Accepted"),
+            "declined": ("rejected", "Declined"),
+            "withdrawn": ("skipped", "Withdrawn"),
+        }.get(canonical_status)
+        if canonical_dashboard:
+            dashboard_status, dashboard_status_label = canonical_dashboard
+        elif canonical_status in {"submitted", "triage", "needs_information"}:
+            # Canonical pending/review states override a stale legacy decision field.
+            if released_episodes:
+                dashboard_status, dashboard_status_label = "released_episode", "released episode"
+            elif scheduled_episodes:
+                dashboard_status, dashboard_status_label = "scheduled_episode", "scheduled episode"
+            elif linked_episodes:
+                dashboard_status, dashboard_status_label = "in_planning", "in planning"
+            elif future_interviews:
+                dashboard_status, dashboard_status_label = "scheduled_interview", "scheduled interview"
+            elif past_interviews:
+                dashboard_status, dashboard_status_label = "interviewed", "interviewed"
+            else:
+                dashboard_status, dashboard_status_label = "unprocessed", "unprocessed"
+        elif _normalize_text(guest.get("email_status")):
             dashboard_status = _normalize_text(guest.get("email_status")).lower()
             dashboard_status_label = _normalize_text(guest.get("email_status"))
         elif released_episodes:
@@ -8089,33 +8113,24 @@ class GuestWebService:
         """Update a guest processing status."""
         normalized_status = status.strip().lower()
 
-        legacy_updates = {
-            "accepted": lambda: self.database.accept_guest_without_email(guest_id),
-            "rejected": lambda: self.database.reject_guest_without_email(guest_id),
-            "skipped": lambda: self.database.skip_guest(guest_id, skip_reason),
-            "unprocessed": lambda: self.database.mark_guest_unprocessed(guest_id),
-            "processed": lambda: self.database.mark_guest_processed(guest_id),
-        }
-        if normalized_status not in legacy_updates:
-            raise WebInterfaceError(f"Unsupported status: {status}")
         application_status = {
             "accepted": "accepted",
             "rejected": "declined",
             "skipped": "withdrawn",
             "unprocessed": "submitted",
             "processed": "triage",
-        }[normalized_status]
-        # Validate the canonical application transition BEFORE mutating the
-        # legacy projection; otherwise an invalid transition leaves partial state.
+        }.get(normalized_status)
+        if not application_status:
+            raise WebInterfaceError(f"Unsupported status: {status}")
+        # One transactional service updates canonical application state and the
+        # legacy guest projection together; no partial writes can survive.
         try:
-            self.database.transition_latest_guest_application(
-                guest_id,
-                application_status,
-                reason=skip_reason,
+            self.database.apply_guest_application_status(
+                guest_id, application_status, reason=skip_reason,
+                actor="operator", source="guest_dashboard", email_sent=False,
             )
         except (ValueError, RuntimeError) as exc:
             raise WebInterfaceError(str(exc)) from exc
-        legacy_updates[normalized_status]()
 
         guest = self.database.get_guest_by_id(guest_id)
         if not guest:
@@ -8128,12 +8143,9 @@ class GuestWebService:
     ) -> Dict[str, Any]:
         """Move the latest application through its explicit review lifecycle."""
         try:
-            application = self.database.transition_latest_guest_application(
-                guest_id,
-                status,
-                reason=reason,
-                actor=actor,
-                source="guest_dashboard",
+            application = self.database.apply_guest_application_status(
+                guest_id, status, reason=reason, actor=actor,
+                source="guest_dashboard", email_sent=False,
             )
         except (ValueError, RuntimeError) as exc:
             raise WebInterfaceError(str(exc)) from exc
@@ -8366,10 +8378,15 @@ class GuestWebService:
             correlation_id=f"guest:{guest_id}", cc_recipients=cc_recipients,
         )
 
-        if normalized_status == "accepted":
-            self.database.accept_guest_with_email(guest_id, custom_message)
-        else:
-            self.database.reject_guest_with_email(guest_id, custom_message)
+        try:
+            self.database.apply_guest_application_status(
+                guest_id, "accepted" if normalized_status == "accepted" else "declined",
+                reason=custom_message, actor="operator", source="decision_email", email_sent=True,
+            )
+        except (ValueError, RuntimeError) as exc:
+            # Outbox entry is already idempotently queued; record the failure
+            # visibly instead of leaving a misleading legacy projection.
+            raise WebInterfaceError(f"The email was queued but the decision could not be recorded: {exc}") from exc
 
         self._invalidate_payload_cache("guests", "guests_lite", "planning", "planning_ai_copilot")
         updated_guest = self.database.get_guest_by_id(guest_id)

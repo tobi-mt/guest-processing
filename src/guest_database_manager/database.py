@@ -595,6 +595,88 @@ class GuestDatabase:
             conn.commit()
             return updated
 
+    def apply_guest_application_status(
+        self,
+        guest_id: int,
+        status: str,
+        *,
+        reason: str = "",
+        actor: str = "operator",
+        source: str = "guest_dashboard",
+        email_sent: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically transition the canonical application and sync the legacy guest projection."""
+        allowed = {"submitted", "triage", "needs_information", "accepted", "declined", "withdrawn"}
+        if status not in allowed:
+            raise ValueError(f"Unsupported application status: {status}")
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            current_row = conn.execute(
+                "SELECT * FROM guest_applications WHERE guest_id = ? ORDER BY submitted_at DESC, id DESC LIMIT 1",
+                (int(guest_id),),
+            ).fetchone()
+            if not current_row:
+                raise ValueError("Guest application not found")
+            current = dict(current_row)
+            new_status = validate_transition("application", current["status"], status)
+            cursor = conn.execute(
+                """UPDATE guest_applications
+                   SET status = ?, decision_reason = ?,
+                       decided_at = CASE WHEN ? IN ('accepted', 'declined', 'withdrawn') THEN CURRENT_TIMESTAMP ELSE NULL END,
+                       row_version = row_version + 1, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND row_version = ?""",
+                (new_status, reason or None, new_status, current["id"], current["row_version"]),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Application was changed by another request")
+            updated = dict(conn.execute(
+                "SELECT * FROM guest_applications WHERE id = ?", (current["id"],)
+            ).fetchone())
+            guest_row = conn.execute("SELECT * FROM guests WHERE id = ?", (int(guest_id),)).fetchone()
+            if guest_row:
+                before_guest = dict(guest_row)
+                legacy = {
+                    "accepted": ("accepted", True),
+                    "declined": ("rejected", True),
+                    "withdrawn": ("skipped", True),
+                    "submitted": (None, False),
+                    "triage": (None, False),
+                    "needs_information": (None, False),
+                }[new_status]
+                email_status, processed = legacy
+                email_sent_at = (
+                    datetime.now(timezone.utc).isoformat() if email_sent else (
+                        before_guest.get("email_sent_at") if email_status and before_guest.get("email_status") == email_status else None
+                    )
+                )
+                skip_reason = reason if new_status == "withdrawn" else ""
+                conn.execute(
+                    """UPDATE guests SET is_processed = ?, email_status = ?, email_sent_at = ?,
+                           skip_reason = ?, row_version = row_version + 1, updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ? AND row_version = ?""",
+                    (1 if processed else 0, email_status, email_sent_at, skip_reason,
+                     int(guest_id), before_guest["row_version"]),
+                )
+                after_guest = dict(conn.execute("SELECT * FROM guests WHERE id = ?", (int(guest_id),)).fetchone())
+                self._append_audit_event_conn(
+                    conn, entity_type="guest", entity_id=int(guest_id),
+                    event_type="projection_synced", actor=actor, source=source,
+                    reason=reason, before=before_guest, after=after_guest,
+                )
+            conn.execute(
+                """INSERT INTO audit_events
+                   (entity_type, entity_id, event_type, actor, source, reason, before_json, after_json)
+                   VALUES ('application', ?, 'status_changed', ?, ?, ?, ?, ?)""",
+                (
+                    str(current["id"]), actor, source, reason or None,
+                    dumps(current, ensure_ascii=False, default=str, sort_keys=True),
+                    dumps(updated, ensure_ascii=False, default=str, sort_keys=True),
+                ),
+            )
+            conn.commit()
+            return updated
+
     def append_audit_event(
         self,
         *,
