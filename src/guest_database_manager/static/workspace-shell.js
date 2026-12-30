@@ -55,6 +55,7 @@
           <a href="/partners">Partners</a>
           <a href="/newsletter">Newsletter</a>
           <a href="/availability">Availability</a>
+          <a href="/intake">Intake</a>
         </nav>
         <div class="workspace-topbar-actions">
           <button type="button" data-open-command class="workspace-search-trigger" aria-label="Search workspace">Search <kbd>⌘K</kbd></button>
@@ -69,6 +70,16 @@
       <dialog id="workspace-command-dialog" class="workspace-dialog"><form method="dialog"><button class="dialog-close" aria-label="Close">×</button></form><p class="eyebrow">Global command menu</p><h2>Find anything</h2><label class="command-search-label">Search guests, interviews, episodes, transcripts, and actions<input id="workspace-command-input" type="search" autocomplete="off" placeholder="Search or type a command…" /></label><div id="workspace-command-results" class="command-results" aria-live="polite"></div><div id="workspace-recent-results" class="recent-results"></div></dialog>
       <dialog id="workspace-briefing-dialog" class="workspace-dialog"><form method="dialog"><button class="dialog-close" aria-label="Close">×</button></form><p class="eyebrow">Personal operating view</p><h2>My work</h2><div class="briefing-switch"><button type="button" data-briefing-window="daily">Today</button><button type="button" data-briefing-window="weekly">This week</button></div><div id="workspace-briefing-results" aria-live="polite"><p>Loading…</p></div></dialog>
       <dialog id="workspace-decision-dialog" class="workspace-dialog governed-dialog"><form method="dialog"><button class="dialog-close" value="cancel" formnovalidate aria-label="Close">×</button><p class="eyebrow" data-decision-eyebrow>Review required</p><h2 data-decision-title>Confirm action</h2><p data-decision-description></p><label data-decision-field>Reason<input data-decision-input autocomplete="off" /></label><p class="field-hint" data-decision-hint></p><div class="form-actions"><button class="ghost-button" value="cancel" formnovalidate>Cancel</button><button class="primary-button" value="confirm" data-decision-confirm>Confirm</button></div></form></dialog>`);
+    // Remove duplicate workspace navigations already available in the global
+    // top bar. Page-specific actions, downloads and in-page anchors stay.
+    const shellPaths = new Set(
+      [...document.querySelectorAll(".workspace-primary-nav a")].map((link) => new URL(link.href, location.origin).pathname)
+    );
+    document.querySelectorAll(".hero-actions a, .partner-quick-links a, .social-nav a, .newsletter-nav a, .insights-nav a, .decision-shortcuts a").forEach((link) => {
+      if (link.hasAttribute("download") || (link.getAttribute("href") || "").startsWith("#")) return;
+      const target = new URL(link.href, location.origin);
+      if (target.origin === location.origin && shellPaths.has(target.pathname)) link.remove();
+    });
     const currentPath = location.pathname.replace(/\.html$/, "");
     document.querySelectorAll(".mobile-workspace-nav a, .workspace-utility-bar a").forEach((link) => {
       if (new URL(link.href, location.origin).pathname.replace(/\.html$/, "") === currentPath) link.setAttribute("aria-current", "page");

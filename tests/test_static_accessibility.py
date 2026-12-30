@@ -605,7 +605,7 @@ def test_authenticated_workspaces_share_search_personal_view_and_mobile_navigati
     styles = (STATIC_ROOT / "styles.css").read_text(encoding="utf-8")
     for name in ("index.html", "operations.html", "planning.html", "partners.html", "social.html", "insights.html", "availability.html"):
         html = (STATIC_ROOT / name).read_text(encoding="utf-8")
-        assert 'workspace-shell.js?v=20261231.1' in html
+        assert 'workspace-shell.js?v=20261231.2' in html
         assert 'brand-system.css?v=20261018.1' in html
         assert 'styles.css?v=20261221.2' in html
         assert 'performance-utils.js?v=20261215.1' in html
