@@ -107,3 +107,27 @@ class LoginRateLimiter:
         with self._lock:
             self._failures.pop(client, None)
             self._locked_until.pop(client, None)
+
+
+@dataclass
+class SlidingWindowLimiter:
+    """Bounded in-memory rate limiter for public write endpoints."""
+
+    max_events: int = 30
+    window_seconds: int = 60
+    _events: dict[str, list[float]] = field(default_factory=dict, init=False, repr=False)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+
+    def allow(self, key: str, *, now: float | None = None) -> bool:
+        timestamp = time.time() if now is None else float(now)
+        cutoff = timestamp - self.window_seconds
+        with self._lock:
+            recent = [item for item in self._events.get(key, []) if item > cutoff]
+            if len(recent) >= self.max_events:
+                self._events[key] = recent
+                return False
+            recent.append(timestamp)
+            self._events[key] = recent
+            if len(self._events) > 10_000:
+                self._events = {k: v for k, v in self._events.items() if v and v[-1] > cutoff}
+            return True

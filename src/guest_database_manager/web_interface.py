@@ -76,7 +76,7 @@ from guest_database_manager.google_service_account_calendar import (
     GoogleServiceAccountCalendarClient,
 )
 from guest_database_manager.openai_scheduling_copilot import OpenAISchedulingCopilot, build_month_context
-from guest_database_manager.security import LoginRateLimiter, SessionError, SessionSigner, role_allows
+from guest_database_manager.security import LoginRateLimiter, SessionError, SessionSigner, SlidingWindowLimiter, role_allows
 from guest_database_manager.maintenance import build_integrity_report, is_database_ready, prune_pre_deploy_backups
 from guest_database_manager.metrics import build_operational_metrics
 from guest_database_manager.partner_intelligence import (
@@ -1041,6 +1041,8 @@ class GuestWebService:
             bundle_client_factory=self._bundle_social_client,
             meta_credentials=self._first_party_account_credentials,
             threads_credentials=self._first_party_account_credentials,
+            linkedin_credentials=self._first_party_account_credentials,
+            buffer_client_factory=self._buffer_social_client,
         )
         self.funnel = FunnelStore(self.db_path)
         self.newsletter = NewsletterService(
@@ -2869,6 +2871,13 @@ class GuestWebService:
                     platform=platform, posted_at=posted_at, score=score
                 )
                 local = posted_at.astimezone(platform_timezones.get(platform, local_tz))
+                experiment_arm = str(post.get("experiment_arm") or "")
+                arm_parts = {
+                    key.strip(): value.strip()
+                    for key, _, value in (
+                        part.partition(":") for part in experiment_arm.split("|") if ":" in part
+                    )
+                }
                 self.growth_loops.record_signal(
                     domain="social",
                     entity_type="social_post",
@@ -2879,8 +2888,13 @@ class GuestWebService:
                     source=platform,
                     meta={
                         "measured": True,
-                        "style": str(post.get("experiment_arm") or "default"),
-                        "experiment_arm": str(post.get("experiment_arm") or ""),
+                        "style": arm_parts.get("copy_arm") or experiment_arm or "default",
+                        "experiment_arm": experiment_arm,
+                        "copy_arm": arm_parts.get("copy_arm", ""),
+                        "art_arm": arm_parts.get("art_arm", ""),
+                        "timing_arm": arm_parts.get("timing_arm", ""),
+                        "cta_arm": arm_parts.get("cta_arm", ""),
+                        "dedupe_key": f"social-post-score:{post_id}",
                         **totals,
                     },
                 )
@@ -3686,10 +3700,10 @@ class GuestWebService:
             "promotion_automation_enabled": bool(status.get("settings", {}).get("automation_enabled")),
             "kill_switch": bool(status.get("settings", {}).get("kill_switch", 1)),
             "rss_auto_release_enabled": os.environ.get(
-                RSS_AUTO_RELEASE_ENABLED_ENV_VAR, "true"
+                RSS_AUTO_RELEASE_ENABLED_ENV_VAR, "false"
             ).strip().lower() == "true",
             "transcript_auto_sync_enabled": os.environ.get(
-                TRANSCRIPT_AUTO_SYNC_ENABLED_ENV_VAR, "true"
+                TRANSCRIPT_AUTO_SYNC_ENABLED_ENV_VAR, "false"
             ).strip().lower() == "true",
             "transcript_worker_running": bool(
                 self._transcript_thread and self._transcript_thread.is_alive()
@@ -4949,7 +4963,7 @@ class GuestWebService:
 
                 try:
                     auto_release = os.environ.get(
-                        RSS_AUTO_RELEASE_ENABLED_ENV_VAR, "true"
+                        RSS_AUTO_RELEASE_ENABLED_ENV_VAR, "false"
                     ).strip().lower() == "true"
                     self.reconcile_rss_releases(
                         actor="rss-release-automation", apply_lifecycle=auto_release
@@ -5091,7 +5105,7 @@ class GuestWebService:
 
     def start_transcript_worker(self, *, interval_seconds: float | None = None) -> None:
         """Poll for transcripts and import only previously approved source links."""
-        if os.environ.get(TRANSCRIPT_AUTO_SYNC_ENABLED_ENV_VAR, "true").strip().lower() != "true":
+        if os.environ.get(TRANSCRIPT_AUTO_SYNC_ENABLED_ENV_VAR, "false").strip().lower() != "true":
             return
         if self._build_ask_mirror_talk_client() is None:
             return
@@ -5172,10 +5186,18 @@ class GuestWebService:
         if not cache_keys:
             self._payload_cache.clear()
             return
-        for cache_key in cache_keys:
+        workspace_keys = {
+            "guests", "guests_lite", "operations", "planning", "planning_compact",
+            "planning_ai_copilot",
+        }
+        keys_to_drop = set(cache_keys)
+        # Every workspace payload embeds cross-domain workflow/action-queue
+        # projections. Invalidate all of them together rather than serving a
+        # stale queue for up to five minutes.
+        if keys_to_drop & workspace_keys:
+            keys_to_drop |= workspace_keys
+        for cache_key in keys_to_drop:
             self._payload_cache.pop(cache_key, None)
-            if cache_key == "planning":
-                self._payload_cache.pop("planning_compact", None)
 
     def _calendar_sync_enabled(self) -> bool:
         """Return whether Google Calendar sync is configured without crashing the page on config errors."""
@@ -6232,36 +6254,23 @@ class GuestWebService:
         
         filtered_recommendations = self._filter_trusted_recommendations(recommendations, guest_indexes)
         
+        # Planning AI copilot is a read-only projection. It may reuse already
+        # stored research in memory, but must never fetch external data or
+        # persist guest rows during a GET request.
         auto_researched_count = 0
-        candidate_ids = {
-            item.get("id")
-            for item in filtered_recommendations[:AI_AUTORESEARCH_CANDIDATE_LIMIT]
-            if item.get("id") is not None
-        }
-        if candidate_ids:
-            for episode in enriched_episodes:
-                if episode.get("id") not in candidate_ids:
-                    continue
-                if _normalize_text(episode.get("release_status")).lower() == "released":
-                    continue
-                auto_research = self._auto_research_guest_for_episode(episode, guests)
-                if not auto_research and not episode.get("guest_research"):
-                    auto_research = self._auto_research_episode_profile(episode)
-                if auto_research:
-                    previous_updated_at = _normalize_text((episode.get("guest_research") or {}).get("updated_at"))
-                    previous_mode = _normalize_text((episode.get("guest_research") or {}).get("research_mode"))
-                    episode["guest_research"] = auto_research
-                    if previous_updated_at != _normalize_text(auto_research.get("updated_at")) or previous_mode != _normalize_text(auto_research.get("research_mode")):
-                        auto_researched_count += 1
-            if auto_researched_count:
-                trusted_planning_episodes, _trust_excluded_count = self._trusted_recommendation_planning_inputs(
-                    enriched_episodes, guest_indexes
-                )
-                recommendations = apply_active_policy(
-                    self.db_path, build_release_recommendations(trusted_planning_episodes, reference=datetime.now())
-                )
-                filtered_recommendations = self._filter_trusted_recommendations(recommendations, guest_indexes)
-        
+        for episode in enriched_episodes:
+            if episode.get("guest_research"):
+                continue
+            matched_guest = self._find_matching_guest(episode, guests)
+            if not matched_guest:
+                continue
+            stored = self._decorate_research_payload(
+                self._research_payload(matched_guest.get("guest_research")),
+                matched_guest.get("guest_research_updated_at"),
+            )
+            if stored and stored.get("cache_status") != "failed":
+                episode["guest_research"] = stored
+
         ai_diagnostics = self._build_ai_candidate_diagnostics(filtered_recommendations)
         ai_diagnostics["human_suppressed_candidates"] = sum(
             1
@@ -7892,20 +7901,9 @@ class GuestWebService:
                     base_url = f"{normalized_booking_base}/intake"
             else:
                 base_url = "https://go.mirrortalkpodcast.com/intake"
-        params = urlencode(
-            {
-                key: value
-                for key, value in {
-                    "full_name": full_name.strip(),
-                    "email": email.strip(),
-                }.items()
-                if value
-            }
-        )
-        if not params:
-            return base_url
-        separator = "&" if "?" in base_url else "?"
-        return f"{base_url}{separator}{params}"
+        # Never place guest PII (name/email) in a URL. URLs leak into access logs,
+        # browser history and referrers; the guest types these fields on the form.
+        return base_url
 
     def _create_agency_referral(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Create a soft agency referral and send the real intake link to the guest."""
@@ -7927,7 +7925,9 @@ class GuestWebService:
             + (f" ({agency_email})" if agency_email else "")
             + ". Awaiting a personal intake submission from the guest."
         )
-        guest = self.create_guest(
+        # Public referrals must never overwrite an existing guest or attach a CC
+        # recipient. Unverified agencies only trigger a guest-owned invitation.
+        guest_data = build_guest_payload(
             {
                 "application_role": "on_behalf",
                 "agency_name": agency_name,
@@ -7945,17 +7945,18 @@ class GuestWebService:
             },
             source_name=AGENCY_REFERRAL_SOURCE_NAME,
         )
-        if agency_email:
-            self.database.upsert_guest_communication_contact(
-                int(guest["id"]),
-                email=agency_email,
-                name=agency_name,
-                source="agency_referral",
-            )
+        validate_intake_payload(guest_data)
+        existing = self.database.find_existing_guest({"full_name": "", "email": guest_email})
+        if existing:
+            guest = serialize_guest(existing)
+        else:
+            guest_id = self.database.insert_guest(guest_data)
+            self._invalidate_payload_cache("guests", "guests_lite", "planning", "planning_ai_copilot")
+            guest = serialize_guest(self.database.get_guest_by_id(int(guest_id)) or {"id": guest_id})
         self._send_guest_self_application_request_email(
             guest_name,
             guest_email,
-            self._public_intake_link(guest_name, guest_email),
+            self._public_intake_link(),
             agency_name,
             agency_email,
         )
@@ -7984,7 +7985,21 @@ class GuestWebService:
                 "Please use the guest's own personal or professional email address. We noticed this email is already associated with a different guest."
             )
         validate_intake_payload(payload, require_required_fields=True)
-        guest = self.create_guest(payload, source_name=INTAKE_SOURCE_NAME)
+        guest_data = build_guest_payload(payload, source_name=INTAKE_SOURCE_NAME)
+        # A public submission may append an application for an existing verified
+        # email identity, but it must never select a guest by name alone or clear
+        # an existing acceptance/booking token.
+        existing = self.database.find_existing_guest({"full_name": "", "email": email})
+        if existing:
+            guest_id = int(existing["id"])
+            self.database.create_guest_application(guest_id, guest_data)
+            if bool(existing.get("is_processed")):
+                self.database.mark_guest_unprocessed(guest_id)
+            self._invalidate_payload_cache("guests", "guests_lite", "planning", "planning_ai_copilot")
+        else:
+            guest_id = self.database.insert_guest(guest_data)
+            self._invalidate_payload_cache("guests", "guests_lite", "planning", "planning_ai_copilot")
+        guest = serialize_guest(self.database.get_guest_by_id(guest_id) or {"id": guest_id})
         self._send_intake_confirmation_email(guest)
         return guest
 
@@ -8007,19 +8022,15 @@ class GuestWebService:
         """Update a guest processing status."""
         normalized_status = status.strip().lower()
 
-        if normalized_status == "accepted":
-            self.database.accept_guest_without_email(guest_id)
-        elif normalized_status == "rejected":
-            self.database.reject_guest_without_email(guest_id)
-        elif normalized_status == "skipped":
-            self.database.skip_guest(guest_id, skip_reason)
-        elif normalized_status == "unprocessed":
-            self.database.mark_guest_unprocessed(guest_id)
-        elif normalized_status == "processed":
-            self.database.mark_guest_processed(guest_id)
-        else:
+        legacy_updates = {
+            "accepted": lambda: self.database.accept_guest_without_email(guest_id),
+            "rejected": lambda: self.database.reject_guest_without_email(guest_id),
+            "skipped": lambda: self.database.skip_guest(guest_id, skip_reason),
+            "unprocessed": lambda: self.database.mark_guest_unprocessed(guest_id),
+            "processed": lambda: self.database.mark_guest_processed(guest_id),
+        }
+        if normalized_status not in legacy_updates:
             raise WebInterfaceError(f"Unsupported status: {status}")
-
         application_status = {
             "accepted": "accepted",
             "rejected": "declined",
@@ -8027,11 +8038,17 @@ class GuestWebService:
             "unprocessed": "submitted",
             "processed": "triage",
         }[normalized_status]
-        self.database.transition_latest_guest_application(
-            guest_id,
-            application_status,
-            reason=skip_reason,
-        )
+        # Validate the canonical application transition BEFORE mutating the
+        # legacy projection; otherwise an invalid transition leaves partial state.
+        try:
+            self.database.transition_latest_guest_application(
+                guest_id,
+                application_status,
+                reason=skip_reason,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise WebInterfaceError(str(exc)) from exc
+        legacy_updates[normalized_status]()
 
         guest = self.database.get_guest_by_id(guest_id)
         if not guest:
@@ -8599,6 +8616,9 @@ class GuestWebService:
             "source": _normalize_text(payload.get("source")),
             "reason": _normalize_text(payload.get("reason")),
             "correlation_id": _normalize_text(payload.get("correlation_id")),
+            "enforce_conflict_check": bool(payload.get("enforce_conflict_check")),
+            "conflict_duration_minutes": payload.get("conflict_duration_minutes"),
+            "conflict_buffer_minutes": payload.get("conflict_buffer_minutes"),
         }
 
         if not interview_data["guest_name"]:
@@ -8728,6 +8748,15 @@ class GuestWebService:
         interview = self.database.get_interview_by_reschedule_token(normalized_token)
         if not interview:
             return None
+        if _normalize_text(interview.get("status")).lower() in {"cancelled", "completed", "no_show"}:
+            raise WebInterfaceError(
+                "This reschedule link is no longer active. Please reply to the Mirror Talk email and we’ll help you personally."
+            )
+        created_at = self._parse_datetime(interview.get("reschedule_token_created_at"))
+        if created_at and datetime.now(timezone.utc) - created_at.astimezone(timezone.utc) > timedelta(days=30):
+            raise WebInterfaceError(
+                "This reschedule link has expired. Please reply to the Mirror Talk email and we’ll send a fresh link."
+            )
         if not _normalize_text(interview.get("guest_email")):
             raise WebInterfaceError("This interview cannot be rescheduled yet because it is missing the guest email.")
         return interview
@@ -8944,6 +8973,63 @@ class GuestWebService:
             "has_override": bool(override),
         }
 
+    @staticmethod
+    def _normalize_closed_periods(value: Any) -> list[Dict[str, Any]]:
+        """Validate first-class booking closure periods (podcast breaks, holidays)."""
+        if isinstance(value, str):
+            try:
+                value = json.loads(value or "[]")
+            except (TypeError, ValueError) as exc:
+                raise WebInterfaceError("Closed booking periods must be a valid list.") from exc
+        if value in (None, ""):
+            return []
+        if not isinstance(value, (list, tuple)):
+            raise WebInterfaceError("Closed booking periods must be a list.")
+        periods: list[Dict[str, Any]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                raise WebInterfaceError("Each closed booking period must be structured data.")
+            raw_start = _normalize_text(item.get("start_date") or item.get("start"))
+            raw_end = _normalize_text(item.get("end_date") or item.get("end") or raw_start)
+            try:
+                start_date = date.fromisoformat(raw_start)
+                end_date = date.fromisoformat(raw_end)
+            except ValueError as exc:
+                raise WebInterfaceError("Closed booking periods must use valid YYYY-MM-DD dates.") from exc
+            if end_date < start_date:
+                raise WebInterfaceError("A closed booking period cannot end before it starts.")
+            if (end_date - start_date).days > 366:
+                raise WebInterfaceError("A closed booking period cannot exceed 366 days.")
+            reason = _normalize_text(item.get("reason"))[:200] or "Podcast break"
+            blocks_new = item.get("blocks_new_booking", True)
+            blocks_reschedule = item.get("blocks_reschedule", True)
+            periods.append({
+                "start_date": start_date.isoformat(),
+                "end_date": end_date.isoformat(),
+                "reason": reason,
+                "blocks_new_booking": bool(blocks_new) if not isinstance(blocks_new, str) else blocks_new.strip().lower() in {"1", "true", "yes", "on"},
+                "blocks_reschedule": bool(blocks_reschedule) if not isinstance(blocks_reschedule, str) else blocks_reschedule.strip().lower() in {"1", "true", "yes", "on"},
+            })
+        periods.sort(key=lambda item: (item["start_date"], item["end_date"]))
+        for previous, current in zip(periods, periods[1:]):
+            if current["start_date"] <= previous["end_date"]:
+                raise WebInterfaceError("Closed booking periods cannot overlap.")
+        return periods
+
+    @staticmethod
+    def _closed_period_for_day(
+        day: date, periods: list[Dict[str, Any]], *, reschedule: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        iso_day = day.isoformat()
+        for period in periods or []:
+            if period.get("start_date", "") <= iso_day <= period.get("end_date", ""):
+                if reschedule and not period.get("blocks_reschedule", True):
+                    return None
+                if not reschedule and not period.get("blocks_new_booking", True):
+                    return None
+                return period
+        return None
+
     def get_booking_availability(self) -> Dict[str, Any]:
         """Return the effective operator availability, with environment defaults for first use."""
         stored = self.database.get_booking_availability()
@@ -8954,16 +9040,21 @@ class GuestWebService:
             except (TypeError, json.JSONDecodeError):
                 weekdays, slot_times = [], []
             if weekdays and slot_times:
+                try:
+                    closed_periods = self._normalize_closed_periods(stored.get("closed_periods_json") or "[]")
+                except WebInterfaceError:
+                    closed_periods = []
                 return {"timezone": stored["timezone"], "weekdays": weekdays, "slot_times": slot_times,
                         "days_ahead": stored["days_ahead"], "min_notice_hours": stored["min_notice_hours"],
                         "conflict_buffer_minutes": int(stored.get("conflict_buffer_minutes") or BOOKING_DEFAULT_BUFFER_MINUTES),
                         "blackouts": json.loads(stored.get("blackouts_json") or "[]"),
+                        "closed_periods": closed_periods,
                         "source": "saved", "updated_at": stored["updated_at"], "updated_by": stored["updated_by"]}
         reverse = {value: key for key, value in BOOKING_WEEKDAY_CODE_TO_INT.items()}
         return {"timezone": self._booking_timezone_name(), "weekdays": [reverse[value] for value in self._booking_slot_weekdays()],
                 "slot_times": list(self._booking_slot_times()), "days_ahead": self._booking_days_ahead(),
                 "min_notice_hours": self._booking_min_notice_hours(), "conflict_buffer_minutes": self._booking_buffer_minutes(),
-                "blackouts": [], "source": "environment", "updated_at": None, "updated_by": None}
+                "blackouts": [], "closed_periods": [], "source": "environment", "updated_at": None, "updated_by": None}
 
     def get_availability_calendar_snapshot(self, *, year: int, month: int) -> Dict[str, Any]:
         """Read-only calendar view for operators; never reconciles or changes interviews."""
@@ -9015,11 +9106,21 @@ class GuestWebService:
             raise WebInterfaceError("Booking window must be 7–180 days and notice 2–168 hours.")
         if not 0 <= conflict_buffer <= 120:
             raise WebInterfaceError("Calendar conflict buffer must be between 0 and 120 minutes.")
-        if any(not re.fullmatch(r"\d{4}-\d{2}-\d{2}", item) for item in blackouts):
-            raise WebInterfaceError("Blackout dates must use YYYY-MM-DD.")
+        for item in blackouts:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", item):
+                raise WebInterfaceError("Blackout dates must use YYYY-MM-DD.")
+            try:
+                date.fromisoformat(item)
+            except ValueError as exc:
+                raise WebInterfaceError("Blackout dates must be real calendar dates.") from exc
+        if "closed_periods" in payload:
+            closed_periods = self._normalize_closed_periods(payload.get("closed_periods"))
+        else:
+            closed_periods = self.get_booking_availability().get("closed_periods", [])
         saved = self.database.save_booking_availability({"timezone": timezone_name, "weekdays": weekdays,
             "slot_times": sorted(slot_times), "days_ahead": days_ahead, "min_notice_hours": min_notice,
-            "conflict_buffer_minutes": conflict_buffer, "blackouts": blackouts}, actor=actor)
+            "conflict_buffer_minutes": conflict_buffer, "blackouts": blackouts,
+            "closed_periods": closed_periods}, actor=actor)
         return self.get_booking_availability() | {"updated_at": saved["updated_at"], "updated_by": saved["updated_by"]}
 
     def _find_future_interview_for_guest(self, guest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -9205,12 +9306,19 @@ class GuestWebService:
         existing_interview = target["reschedule_interview"] or self._find_future_interview_for_guest(guest)
         booking_settings = self._guest_booking_settings(guest)
         proposal = target.get("reschedule_proposal")
+        availability_settings = self.get_booking_availability()
+        closure = self._closed_period_for_day(
+            datetime.now(timezone.utc).astimezone(booking_settings["timezone_obj"]).date(),
+            availability_settings.get("closed_periods", []),
+            reschedule=bool(target["reschedule_mode"]),
+        )
         return {
             "guest_name": _normalize_text(guest.get("full_name") or guest.get("name")) or "Guest",
             "guest_email": _normalize_text(guest.get("email")),
             "booking_timezone": _normalize_text((proposal or {}).get("timezone")) or booking_settings["timezone"],
             "booking_override_active": booking_settings["has_override"],
             "reschedule_mode": bool(target["reschedule_mode"]),
+            "booking_closed": closure,
             "existing_booking": self._serialize_public_booking_interview(existing_interview) if existing_interview else None,
             "reschedule_proposal": self._serialize_public_reschedule_proposal(proposal),
         }
@@ -9235,13 +9343,23 @@ class GuestWebService:
         proposal = target.get("reschedule_proposal")
         availability_settings = self.get_booking_availability()
         buffer_minutes = int(availability_settings.get("conflict_buffer_minutes", self._booking_buffer_minutes()))
+        blackouts = set(availability_settings.get("blackouts", []))
+        closed_periods = availability_settings.get("closed_periods", [])
+        reschedule_mode = bool(target["reschedule_mode"])
+        closure_today = self._closed_period_for_day(
+            datetime.now(timezone.utc).astimezone(timezone_obj).date(),
+            closed_periods,
+            reschedule=reschedule_mode,
+        )
 
         slots: list[Dict[str, Any]] = []
         conflicts: list[Dict[str, Any]] = []
         current_local = min_notice.astimezone(timezone_obj)
         for day_offset in range(booking_settings["days_ahead"] + 1):
             candidate_day = (current_local + timedelta(days=day_offset)).date()
-            if candidate_day.isoformat() in availability_settings.get("blackouts", []):
+            if candidate_day.isoformat() in blackouts:
+                continue
+            if self._closed_period_for_day(candidate_day, closed_periods, reschedule=reschedule_mode):
                 continue
             weekday = datetime(candidate_day.year, candidate_day.month, candidate_day.day).weekday()
             if weekday not in weekdays:
@@ -9301,11 +9419,17 @@ class GuestWebService:
                 proposed_start = proposed_start.replace(tzinfo=timezone.utc)
             proposed_start = proposed_start.astimezone(timezone.utc)
             normalized_start = proposed_start.isoformat()
-            is_available = proposed_start > reference and not self._slot_overlaps_busy(
-                proposed_start,
-                proposed_start + duration,
-                busy_windows,
-                buffer_minutes=buffer_minutes,
+            local_proposed_day = proposed_start.astimezone(timezone_obj).date()
+            is_available = (
+                proposed_start >= min_notice
+                and local_proposed_day.isoformat() not in blackouts
+                and self._closed_period_for_day(local_proposed_day, closed_periods, reschedule=reschedule_mode) is None
+                and not self._slot_overlaps_busy(
+                    proposed_start,
+                    proposed_start + duration,
+                    busy_windows,
+                    buffer_minutes=buffer_minutes,
+                )
             )
             offered_availability[str(option)] = is_available
             if is_available and normalized_start not in existing_starts:
@@ -9329,7 +9453,8 @@ class GuestWebService:
             "guest_name": _normalize_text(guest.get("full_name") or guest.get("name")) or "Guest",
             "booking_timezone": _normalize_text((proposal or {}).get("timezone")) or booking_settings["timezone"],
             "booking_override_active": booking_settings["has_override"],
-            "reschedule_mode": bool(target["reschedule_mode"]),
+            "reschedule_mode": reschedule_mode,
+            "booking_closed": closure_today,
             "existing_booking": self._serialize_public_booking_interview(existing_interview) if existing_interview else None,
             "booking_window": {
                 "months_ahead": booking_settings["months_ahead"],
@@ -9348,6 +9473,9 @@ class GuestWebService:
         reschedule_interview = target["reschedule_interview"]
         scheduled_for = _normalize_text(payload.get("scheduled_for"))
         booking_settings = self._guest_booking_settings(guest)
+        conflict_buffer_minutes = int(
+            self.get_booking_availability().get("conflict_buffer_minutes", self._booking_buffer_minutes())
+        )
         timezone_label = booking_settings["timezone"]
         browser_timezone_label = _normalize_text(payload.get("timezone"))
         guest_timezone = self._resolve_booking_timezone_name(browser_timezone_label) if browser_timezone_label else timezone_label
@@ -9373,6 +9501,9 @@ class GuestWebService:
                     "confirmation_status": "confirmed",
                     "reschedule_token": None,
                     "reschedule_token_created_at": None,
+                    "enforce_conflict_check": True,
+                    "conflict_duration_minutes": self._booking_duration_minutes(),
+                    "conflict_buffer_minutes": conflict_buffer_minutes,
                     "notes": "\n".join(
                         part
                         for part in [
@@ -9442,6 +9573,9 @@ class GuestWebService:
                 "status": "scheduled",
                 "confirmation_status": "confirmed",
                 "reminder_status": "not_scheduled",
+                "enforce_conflict_check": True,
+                "conflict_duration_minutes": self._booking_duration_minutes(),
+                "conflict_buffer_minutes": conflict_buffer_minutes,
                 "notes": "\n".join(
                     part for part in [
                         "Booked through the Mirror Talk guest booking flow.",
@@ -11226,6 +11360,8 @@ class GuestWebService:
         episode = self.database.get_episode_by_id(episode_id)
         if not episode:
             raise WebInterfaceError("Episode not found.")
+        if _normalize_text(episode.get("release_status")).lower() != "released":
+            raise WebInterfaceError("Mark the episode as released before sending the release follow-up.")
 
         guest_email = _normalize_text(episode.get("guest_email"))
         if not guest_email:
@@ -12144,6 +12280,14 @@ class GuestWebService:
                     )
                     results["cancelled"] += 1
                     continue
+            if _normalize_text(entry.get("email_type")) == "partner_outreach":
+                block_reason = self.partner_intelligence.outreach_send_block_reason(int(entry["id"]))
+                if block_reason:
+                    self.database.cancel_claimed_email_outbox(
+                        int(entry["id"]), worker_id=worker_id, reason=block_reason
+                    )
+                    results["cancelled"] += 1
+                    continue
             attachments_payload = []
             raw_attachments = entry.get("attachments_json") or ""
             if raw_attachments:
@@ -12566,6 +12710,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
     _session_signer: SessionSigner
     _login_limiter: LoginRateLimiter
     _recovery_limiter: LoginRateLimiter
+    _public_write_limiter: SlidingWindowLimiter
 
     def end_headers(self) -> None:
         """Apply browser protections consistently to every response."""
@@ -12776,6 +12921,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 campaign=_normalize_text(query.get("utm_campaign"))[:120],
                 episode_url=episode_url,
                 share_url=f"{self.service._public_base_url()}/listen/{episode_id}",
+                source_platform=_normalize_text(query.get("utm_source"))[:40],
             )
             self._send_html(
                 HTTPStatus.OK, html_payload, visitor_cookie=new_cookie,
@@ -14516,7 +14662,17 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if urlsplit(self.path).path == "/api/webhooks/resend":
+        public_paths = {
+            "/api/intake": 20, "/api/booking/confirm": 30,
+            "/api/newsletter/subscribe": 30, "/api/partner-outreach/opt-out": 30,
+        }
+        request_path = urlsplit(self.path).path
+        if request_path in public_paths:
+            key = f"{request_path}:{self._client_identity()}"
+            if not self.__class__._public_write_limiter.allow(key):
+                self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many requests. Please wait a moment and try again."})
+                return
+        if request_path == "/api/webhooks/resend":
             secret = os.environ.get(EMAIL_RESEND_WEBHOOK_SECRET_ENV_VAR, "").strip()
             if not secret:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Webhook is not configured"})
@@ -14606,6 +14762,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 if cta_arm not in {"listen_only", "subscribe_alerts"}:
                     cta_arm = ""
                 campaign = _normalize_text(payload.get("campaign"))[:120] or "newsletter"
+                source_platform = _normalize_text(payload.get("platform") or payload.get("utm_source")).lower()[:40] or "email"
                 result = self.service.funnel.subscribe(
                     email=payload.get("email", ""),
                     name=payload.get("name", ""),
@@ -14615,6 +14772,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     is_bot=is_bot,
                     campaign=campaign,
                     cta_arm=cta_arm,
+                    platform=source_platform,
                 )
                 if result.get("new") and cta_arm:
                     try:
@@ -14629,8 +14787,10 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                             meta={
                                 "measured": True,
                                 "cta_arm": cta_arm,
+                                "source_platform": source_platform,
                                 "episode_id": episode_id,
                                 "campaign": campaign,
+                                "dedupe_key": f"newsletter-signup:{visitor_hash}:{campaign}:{cta_arm}:{episode_id}",
                             },
                         )
                     except Exception:
@@ -15991,13 +16151,20 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.CREATED,
                 {
                     "message": "Thank you for applying. Your submission has been received.",
-                    "guest": guest,
+                    "application": {
+                        "reference": f"MT-{int(guest.get('id') or 0):06d}",
+                        "submission_mode": _normalize_text(guest.get("submission_mode")) or "self_application",
+                    },
                 },
             )
             return
 
         if self.path == "/api/booking/confirm":
-            payload = self._read_json_payload()
+            try:
+                payload = self._read_json_payload(max_bytes=16_000)
+            except WebInterfaceError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
             try:
                 interview = self.service.create_public_booking(
                     _normalize_text(payload.get("token")),
@@ -17571,6 +17738,7 @@ def create_web_server(
     GuestWebRequestHandler._session_signer = SessionSigner(effective_secret, ttl_seconds=session_ttl)
     GuestWebRequestHandler._login_limiter = LoginRateLimiter()
     GuestWebRequestHandler._recovery_limiter = LoginRateLimiter(max_failures=6, window_seconds=5 * 60, lock_seconds=15 * 60)
+    GuestWebRequestHandler._public_write_limiter = SlidingWindowLimiter(max_events=60, window_seconds=60)
     return server
 
 

@@ -110,7 +110,7 @@ def test_booking_slot_selection_is_explicit_and_conflicts_are_contextual() -> No
     assert "safety window" not in javascript
     assert 'brand-system.css?v=20261018.1' in html
     assert 'booking.css?v=20261215.2' in html
-    assert 'booking.js?v=20261215.1' in html
+    assert 'booking.js?v=20261231.1' in html
 
 
 def test_partner_async_submit_handlers_retain_the_form_reference() -> None:
@@ -507,9 +507,9 @@ def test_availability_calendar_preserves_week_context_and_accessible_dates() -> 
     assert ".calendar-day.today" in styles
     assert "overflow-x: auto" in styles
     assert "grid-template-columns: repeat(2, 1fr)" not in styles
-    assert "availability.css?v=20261215.2" in html
+    assert "availability.css?v=20261231.1" in html
     assert "availability-window.js?v=20261119.1" in html
-    assert "availability.js?v=20261215.2" in html
+    assert "availability.js?v=20261231.1" in html
     assert 'windowPosition === "after" ? "Outside booking window"' in javascript
     assert "error.message" not in javascript
     assert "Availability could not be fully loaded" in javascript

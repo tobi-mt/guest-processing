@@ -99,8 +99,17 @@ class GrowthLoops:
         arm: str = "",
         source: str = "",
         meta: Optional[Dict[str, Any]] = None,
-    ) -> None:
+    ) -> bool:
+        payload = dict(meta or {})
+        dedupe_key = str(payload.get("dedupe_key") or "").strip()[:240]
         with connect_database(self.db_path) as conn:
+            if dedupe_key and conn.execute(
+                "SELECT 1 FROM growth_signals WHERE json_extract(meta_json, '$.dedupe_key') = ? LIMIT 1",
+                (dedupe_key,),
+            ).fetchone():
+                return False
+            if dedupe_key:
+                payload["dedupe_key"] = dedupe_key
             conn.execute(
                 """INSERT INTO growth_signals
                    (domain, entity_type, entity_id, metric, value, arm, source, meta_json)
@@ -113,10 +122,11 @@ class GrowthLoops:
                     max(0.0, float(value)),
                     str(arm)[:120],
                     str(source)[:80],
-                    json.dumps(meta or {}, ensure_ascii=False),
+                    json.dumps(payload, ensure_ascii=False),
                 ),
             )
             conn.commit()
+        return True
 
     # ---------------------------------------------------------------- control
     def set_status(self, name: str, status: str, *, actor: str = "dashboard") -> Dict[str, Any]:
@@ -608,7 +618,7 @@ class GrowthLoops:
         count = 0
         for item in items:
             try:
-                self.record_signal(
+                inserted = self.record_signal(
                     domain=loop["domain"],
                     entity_type=item.get("entity_type", "summary"),
                     entity_id=item.get("entity_id"),
@@ -618,7 +628,8 @@ class GrowthLoops:
                     source=str(item.get("source", "")),
                     meta=item.get("meta"),
                 )
-                count += 1
+                if inserted:
+                    count += 1
             except Exception:
                 continue
         return count
@@ -681,19 +692,67 @@ class GrowthLoops:
         items: list[Dict[str, Any]] = []
         with connect_database(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
+            non_additive = {
+                "unique_listeners", "new_listeners", "returning_listeners",
+                "unique_viewers", "listeners", "followers", "subscribers",
+                "rating_average", "rating_count", "consumption_depth_pct",
+                "average_view_percentage", "average_view_duration_seconds",
+            }
             try:
-                for row in conn.execute(
-                    """SELECT provider, metric_name, SUM(metric_value) AS total
-                       FROM growth_metric_observations
-                       WHERE COALESCE(period_end, period_start, imported_at) >= ?
-                       GROUP BY provider, metric_name LIMIT 60""",
-                    (since,),
-                ).fetchall():
+                # Learning consumes one canonical show-level fact per provider/metric:
+                # latest current revision, no dimensions, no overlap copies and no
+                # non-additive percentages/audience counters. Never sum a revision
+                # history or overlapping reporting windows.
+                ranked = conn.execute(
+                    """WITH canonical AS (
+                           SELECT provider, metric_name, metric_value, period_end, id,
+                                  ROW_NUMBER() OVER (
+                                    PARTITION BY provider, metric_name, overlap_group
+                                    ORDER BY period_end DESC, id DESC
+                                  ) AS grain_rank
+                           FROM current_growth_metric_observations
+                           WHERE episode_id IS NULL
+                             AND COALESCE(country_code, '') = ''
+                             AND COALESCE(city, '') = ''
+                             AND COALESCE(device_type, '') = ''
+                             AND COALESCE(app_name, '') = ''
+                             AND COALESCE(age_group, '') = ''
+                             AND COALESCE(gender, '') = ''
+                             AND COALESCE(traffic_source, '') = ''
+                             AND COALESCE(platform_content_id, '') = ''
+                             AND COALESCE(period_end, period_start, imported_at) >= ?
+                             AND metric_name NOT LIKE '%\\_pct' ESCAPE '\\'
+                             AND metric_name NOT LIKE 'rating\\_%' ESCAPE '\\'
+                             AND metric_name NOT IN ({placeholders})
+                       ), latest AS (
+                           SELECT *, ROW_NUMBER() OVER (
+                               PARTITION BY provider, metric_name
+                               ORDER BY period_end DESC, id DESC
+                           ) AS rn
+                           FROM canonical WHERE grain_rank = 1
+                       )
+                       SELECT provider, metric_name, metric_value, period_end
+                       FROM latest WHERE rn = 1
+                       ORDER BY provider, metric_name LIMIT 60""".format(
+                        placeholders=", ".join("?" for _ in non_additive)
+                    ),
+                    (since, *sorted(non_additive)),
+                ).fetchall()
+                for row in ranked:
+                    metric = f"{row['provider']}:{row['metric_name']}"
+                    period_end = str(row["period_end"] or "")
+                    value = float(row["metric_value"] or 0)
                     items.append({
                         "entity_type": "provider_metric",
-                        "metric": f"{row['provider']}:{row['metric_name']}",
-                        "value": float(row["total"] or 0),
-                        "source": "growth_metric_observations",
+                        "metric": metric,
+                        "value": value,
+                        "source": "current_growth_metric_observations",
+                        "meta": {
+                            "measured": True,
+                            "period_end": period_end,
+                            "grain": "show",
+                            "dedupe_key": f"reach:{metric}:{period_end}:{value:.6f}",
+                        },
                     })
             except sqlite3.Error:
                 pass

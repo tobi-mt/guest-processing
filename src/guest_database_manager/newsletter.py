@@ -41,6 +41,7 @@ from guest_database_manager.resend_broadcasts import (
 from guest_database_manager.newsletter_seasons import seasonal_calendar
 
 logger = logging.getLogger(__name__)
+_DEV_TRACKING_SECRET = secrets.token_urlsafe(32)
 
 MAX_IMPORT_ROWS = 50_000
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
@@ -2620,7 +2621,9 @@ class NewsletterService:
             value = str(os.environ.get(name, "")).strip()
             if value:
                 return value
-        return "mirror-talk-newsletter-tracking-v1"
+        if os.environ.get("MIRROR_TALK_ENV", "").strip().casefold() == "production":
+            raise RuntimeError(f"{TRACKING_SECRET_ENV} must be configured in production.")
+        return _DEV_TRACKING_SECRET
 
     def tracking_signature(
         self, kind: str, campaign_id: int, recipient_id: int, target: str = "",

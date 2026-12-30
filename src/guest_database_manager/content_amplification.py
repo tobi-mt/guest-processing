@@ -24,6 +24,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from PIL import ImageDraw
 
+from guest_database_manager.algorithm_playbook import preflight_package
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.episode_planner import build_episode_copy_assist
 from guest_database_manager.podcast_insights import PodcastInsights
@@ -46,6 +47,7 @@ from guest_database_manager.publish_reliability import (
     max_attempts_for_failure,
     next_retry_at,
 )
+from guest_database_manager.scheduling_intelligence import audience_timezone
 from guest_database_manager.social_funnel import canonical_spotify_episode_url
 from guest_database_manager.social_artwork import (
     PLATFORM_SIZES,
@@ -1689,11 +1691,14 @@ class ContentAmplification:
                     continue
                 scheduled_for: Optional[str] = None
                 if timing_enabled:
-                    moment = now + timedelta(minutes=5)
-                    if arms.get("timing_arm") == "morning":
-                        morning = now.replace(hour=13, minute=0, second=0, microsecond=0)
-                        if morning > now:
-                            moment = morning
+                    # Arms are real audience-local windows, not server-UTC clock hours.
+                    zone = audience_timezone(conn)
+                    local_now = now.astimezone(zone)
+                    arm_hour = 9 if arms.get("timing_arm") == "morning" else 18
+                    local_candidate = local_now.replace(hour=arm_hour, minute=0, second=0, microsecond=0)
+                    if local_candidate <= local_now:
+                        local_candidate += timedelta(days=1)
+                    moment = local_candidate.astimezone(timezone.utc)
                     scheduled_for = moment.strftime("%Y-%m-%d %H:%M:%S")
                 created_here = 0
                 for platform, text, tracked_link, idempotency_key in pending:
@@ -3111,6 +3116,23 @@ class ContentAmplification:
                 "category": category,
                 "transcript_text": _text(record.get("transcript_text")),
             })
+            attention_source = " ".join(
+                part for part in (copy_assist.get("summary"), copy_assist.get("quote_pull")) if part
+            )
+            attention_points = [
+                sentence.strip() for sentence in re.split(r"(?<=[.!?])\s+", attention_source)
+                if len(sentence.split()) >= 6
+            ][:3]
+            while len(attention_points) < 3:
+                attention_points.append(attention_points[-1] if attention_points else f"A grounded conversation about {category or 'life and purpose'}.")
+            attention = preflight_package(
+                hook=title,
+                subtitle=f"{category} conversation with {guest_name}" if category else f"Conversation with {guest_name}",
+                key_points=attention_points,
+                reflection_question=reflection_question(category, f"{title} {category}"),
+                archetype="reference_monograph" if len(attention_points) >= 3 else "insider_receipt",
+                platform="instagram",
+            )
             base_link = (
                 _text(record.get("public_episode_url"))
                 or _text(record.get("show_notes_url"))
@@ -3158,13 +3180,18 @@ class ContentAmplification:
                 "score": score,
                 "action": action,
                 "reason": reason,
+                "attention_preflight": attention,
                 "tracked_links": tracked_links,
                 "clicks": click_by_platform,
                 "click_total": sum(click_by_platform.values()),
                 "drafts": cta_variants["listen_only"],
                 "cta_variants": cta_variants,
             })
-        opportunities.sort(key=lambda item: (-item["score"], item["title"]))
+        opportunities.sort(key=lambda item: (
+            -item["score"],
+            -int((item.get("attention_preflight") or {}).get("score") or 0),
+            item["title"],
+        ))
         return {
             "generated_at": now.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "mode": "advisory_human_approved",

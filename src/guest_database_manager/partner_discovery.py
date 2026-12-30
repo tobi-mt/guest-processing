@@ -795,7 +795,10 @@ def classify_discovery_item(
         return None, "thin_fact"
     return {
         "candidate_name": candidate_name,
-        "partner_type": partner_type_hint if partner_type_hint in {"public_figure", "brand"} else "public_figure",
+        "partner_type": partner_type_hint if partner_type_hint in {
+            "author_publisher", "public_figure", "brand", "wellbeing",
+            "faith_community", "leadership", "education_tool", "charity",
+        } else "public_figure",
         "source_url": link,
         "source_title": title,
         "publisher": publisher,

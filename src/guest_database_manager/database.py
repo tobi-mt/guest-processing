@@ -1,7 +1,7 @@
 import hashlib
 import logging
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from json import dumps, loads
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -33,6 +33,20 @@ def _normalized_identity(value: Optional[str]) -> str:
     if not value:
         return ""
     return str(value).strip().casefold()
+
+
+def _interview_instant(value: Any) -> Optional[datetime]:
+    """Parse a stored/requested interview time as an aware UTC instant."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _normalized_episode_identity(value: Optional[str]) -> str:
@@ -150,15 +164,17 @@ class GuestDatabase:
             conn.row_factory = sqlite3.Row
             before_row = conn.execute("SELECT * FROM booking_availability WHERE id = 1").fetchone()
             before = dict(before_row) if before_row else None
-            conn.execute("""INSERT INTO booking_availability (id, timezone, weekdays_json, slot_times_json, days_ahead, min_notice_hours, blackouts_json, conflict_buffer_minutes, updated_at, updated_by)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
+            conn.execute("""INSERT INTO booking_availability (id, timezone, weekdays_json, slot_times_json, days_ahead, min_notice_hours, blackouts_json, closed_periods_json, conflict_buffer_minutes, updated_at, updated_by)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
                 ON CONFLICT(id) DO UPDATE SET timezone=excluded.timezone, weekdays_json=excluded.weekdays_json,
                 slot_times_json=excluded.slot_times_json, days_ahead=excluded.days_ahead,
                 min_notice_hours=excluded.min_notice_hours, blackouts_json=excluded.blackouts_json,
+                closed_periods_json=excluded.closed_periods_json,
                 conflict_buffer_minutes=excluded.conflict_buffer_minutes,
                 updated_at=CURRENT_TIMESTAMP, updated_by=excluded.updated_by""",
                 (values['timezone'], dumps(values['weekdays']), dumps(values['slot_times']), values['days_ahead'],
-                 values['min_notice_hours'], dumps(values.get('blackouts', [])), values['conflict_buffer_minutes'], actor))
+                 values['min_notice_hours'], dumps(values.get('blackouts', [])),
+                 dumps(values.get('closed_periods', [])), values['conflict_buffer_minutes'], actor))
             after = dict(conn.execute("SELECT * FROM booking_availability WHERE id = 1").fetchone())
             self._append_audit_event_conn(conn, entity_type="booking_availability", entity_id=1,
                 event_type="availability_updated", actor=actor, source="availability_page", before=before, after=after)
@@ -1415,20 +1431,35 @@ class GuestDatabase:
             confirmation_status = validate_state(
                 "confirmation", interview_data.get("confirmation_status", "pending")
             )
-            if str(interview_data.get("source") or "") == "public_booking" and interview_status != "cancelled":
-                conflict = conn.execute(
-                    """SELECT id FROM interviews
-                       WHERE status != 'cancelled' AND datetime(scheduled_for) = datetime(?)
-                         AND (? IS NULL OR id != ?)
-                       LIMIT 1""",
-                    (interview_data.get("scheduled_for"), interview_id, interview_id),
-                ).fetchone()
-                if conflict:
-                    raise ValueError("That slot was just booked by someone else. Please choose another time.")
             if existing_row:
                 existing_row = conn.execute(
                     "SELECT * FROM interviews WHERE id = ?", (existing_row["id"],)
                 ).fetchone()
+            if interview_data.get("enforce_conflict_check") and interview_status != "cancelled":
+                candidate_start = _interview_instant(interview_data.get("scheduled_for"))
+                if candidate_start is None:
+                    raise ValueError("The interview time is not valid.")
+                duration_minutes = max(1, int(interview_data.get("conflict_duration_minutes") or 30))
+                buffer_minutes = max(0, int(interview_data.get("conflict_buffer_minutes") or 0))
+                candidate_end = candidate_start + timedelta(minutes=duration_minutes)
+                exclude_id = int(existing_row["id"]) if existing_row else None
+                active_rows = conn.execute(
+                    """SELECT id, scheduled_for FROM interviews
+                       WHERE status != 'cancelled' AND scheduled_for IS NOT NULL
+                         AND (? IS NULL OR id != ?)""",
+                    (exclude_id, exclude_id),
+                ).fetchall()
+                for other in active_rows:
+                    other_start = _interview_instant(other["scheduled_for"])
+                    if other_start is None:
+                        continue
+                    other_end = other_start + timedelta(minutes=duration_minutes)
+                    if (
+                        candidate_start - timedelta(minutes=buffer_minutes) < other_end
+                        and candidate_end + timedelta(minutes=buffer_minutes) > other_start
+                    ):
+                        raise ValueError("That slot was just booked by someone else. Please choose another time.")
+            if existing_row:
                 interview_status = validate_transition("interview", existing_row["status"], interview_status)
                 confirmation_status = validate_transition(
                     "confirmation", existing_row["confirmation_status"], confirmation_status

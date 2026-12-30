@@ -129,6 +129,17 @@ function render() {
   document.querySelectorAll(".calendar-day[data-date]").forEach((button) => { button.onclick = () => showDay(button.dataset.date); });
   document.querySelector("#blackout-list").innerHTML = availability.blackouts.map((date) => `<button type="button" data-date="${escapeHtml(date)}">${escapeHtml(date)} ×</button>`).join("");
   document.querySelectorAll("#blackout-list button").forEach((button) => { button.onclick = () => { availability.blackouts = availability.blackouts.filter((date) => date !== button.dataset.date); render(); }; });
+  const closures = availability.closed_periods || [];
+  const closureList = document.querySelector("#closure-list");
+  if (closureList) {
+    closureList.innerHTML = closures.map((period, index) => `<button type="button" data-closure-index="${index}">${escapeHtml(period.reason || "Closure")} · ${escapeHtml(period.start_date)} → ${escapeHtml(period.end_date)} ×</button>`).join("");
+    closureList.querySelectorAll("button").forEach((button) => {
+      button.onclick = () => {
+        availability.closed_periods = closures.filter((_, index) => index !== Number(button.dataset.closureIndex));
+        render();
+      };
+    });
+  }
   renderPreview(selected, times, bookingWindow);
 }
 
@@ -178,6 +189,7 @@ function showDay(date) {
 
 async function load() {
   availability = await fetch("/api/availability", { credentials: "same-origin" }).then((response) => response.json());
+  availability.closed_periods = Array.isArray(availability.closed_periods) ? availability.closed_periods : [];
   if (!form.elements.conflict_buffer_minutes) {
     const label = document.createElement("label");
     label.textContent = "Calendar conflict buffer";
@@ -206,9 +218,27 @@ document.querySelector("#calendar-today").onclick = async () => { month = new Da
 document.querySelector("#add-time").onclick = () => { addTime(); render(); };
 form.addEventListener("input", render);
 document.querySelector("#blackout-form").onsubmit = (event) => { event.preventDefault(); const date = document.querySelector("#blackout-date").value; if (date && !availability.blackouts.includes(date)) availability.blackouts.push(date); render(); };
+const closureForm = document.querySelector("#closure-form");
+if (closureForm) {
+  closureForm.onsubmit = (event) => {
+    event.preventDefault();
+    const start = document.querySelector("#closure-start").value;
+    const end = document.querySelector("#closure-end").value;
+    const reason = (document.querySelector("#closure-reason").value || "Podcast break").trim();
+    if (!start || !end) return;
+    if (end < start) { document.querySelector("#message").textContent = "A closure cannot end before it starts."; return; }
+    const overlapping = (availability.closed_periods || []).some((period) => start <= period.end_date && end >= period.start_date);
+    if (overlapping) { document.querySelector("#message").textContent = "Closures cannot overlap. Remove or adjust the existing closure first."; return; }
+    availability.closed_periods = [...(availability.closed_periods || []), { start_date: start, end_date: end, reason, blocks_new_booking: true, blocks_reschedule: true }];
+    closureForm.reset();
+    document.querySelector("#closure-reason").value = "Podcast break";
+    document.querySelector("#message").textContent = "Closure added. Save availability to apply it.";
+    render();
+  };
+}
 form.onsubmit = async (event) => {
   event.preventDefault();
-  const payload = { timezone: form.timezone.value, weekdays: [...document.querySelectorAll("#weekdays input:checked")].map((input) => input.value), slot_times: [...document.querySelectorAll(".time-row input")].map((input) => input.value), days_ahead: form.days_ahead.value, min_notice_hours: form.min_notice_hours.value, conflict_buffer_minutes: form.conflict_buffer_minutes.value, blackouts: availability.blackouts };
+  const payload = { timezone: form.timezone.value, weekdays: [...document.querySelectorAll("#weekdays input:checked")].map((input) => input.value), slot_times: [...document.querySelectorAll(".time-row input")].map((input) => input.value), days_ahead: form.days_ahead.value, min_notice_hours: form.min_notice_hours.value, conflict_buffer_minutes: form.conflict_buffer_minutes.value, blackouts: availability.blackouts, closed_periods: availability.closed_periods || [] };
   const response = await fetch("/api/availability", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-CSRF-Token": decodeURIComponent(csrf()) }, body: JSON.stringify(payload) });
   const data = await response.json();
   document.querySelector("#message").textContent = response.ok ? "Availability saved." : data.error;

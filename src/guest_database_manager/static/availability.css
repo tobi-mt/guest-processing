@@ -35,8 +35,8 @@ fieldset { border: 0; padding: 0; }
 .calendar-day.today strong::after { content: "Today"; display: block; margin-top: 2px; color: var(--accent); font-size: .65rem; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; }
 .calendar-day small { display: block; margin-top: 6px; color: #d8cbc0; }
 .calendar-day.outside { opacity: .35; background: transparent; }
-.blackout-form { margin-top: 20px; align-items: end; }
-.blackout-form label { min-width: 240px; }
+.blackout-form { margin-top: 20px; align-items: end; flex-wrap: wrap; }
+.blackout-form label { flex: 1 1 180px; min-width: 0; }
 .calendar-controls { display: flex; gap: 8px; }
 #calendar-day-dialog { width: min(560px, calc(100vw - 2rem)); border: 1px solid var(--border); border-radius: 20px; padding: 24px; background: var(--panel-strong); color: var(--text); box-shadow: 0 24px 80px rgba(0,0,0,.52); }
 #calendar-day-dialog::backdrop { background: rgba(5,4,7,.78); backdrop-filter: blur(3px); }

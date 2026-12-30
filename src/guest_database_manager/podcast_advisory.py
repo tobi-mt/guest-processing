@@ -56,6 +56,8 @@ class PodcastAdvisory:
         guest_groups: dict[str, list[float]] = defaultdict(list)
         duration_groups: dict[str, list[float]] = defaultdict(list)
         for item in enriched:
+            if item.get("measurement_status") != "measured" or item.get("activity") is None:
+                continue
             activity = float(item.get("activity") or 0)
             if item["category"]:
                 category_groups[item["category"]].append(activity)
@@ -78,7 +80,7 @@ class PodcastAdvisory:
         promotion = []
         activity_providers = [
             (row, sum(float(value or 0) for metric, value in row.get("metrics", {}).items()
-                      if metric in ADDITIVE_ACTIVITY or metric in {"lifetime_plays"}))
+                      if metric in ADDITIVE_ACTIVITY and not metric.startswith("lifetime_")))
             for row in providers
         ]
         activity_providers = [(row, value) for row, value in activity_providers if value > 0]
@@ -92,8 +94,9 @@ class PodcastAdvisory:
                 "reason": "It has the strongest latest source-backed activity among currently measured providers.",
                 "confidence": "directional",
             })
-        if countries:
-            top = countries[0]
+        country_candidates = [row for row in countries if not row.get("is_percentage")]
+        if country_candidates:
+            top = max(country_candidates, key=lambda row: float(row.get("value") or 0))
             promotion.append({
                 "action": f"Adapt promotion timing and copy for {top.get('name')} before expanding to smaller measured markets.",
                 "reason": f"It is the largest currently measured geography ({float(top.get('value') or 0):,.0f} reported audience units).",
@@ -224,6 +227,7 @@ class PodcastAdvisory:
     @staticmethod
     def _forecasts(daily: list[dict[str, Any]], episodes: dict[int, dict[str, Any]]) -> dict[str, Any]:
         totals: dict[tuple[int, int], float] = defaultdict(float)
+        max_age: dict[int, int] = {}
         seen: set[tuple[Any, ...]] = set()
         for row in daily:
             episode_id = int(row["episode_id"])
@@ -234,6 +238,7 @@ class PodcastAdvisory:
                 continue
             if age < 0:
                 continue
+            max_age[episode_id] = max(max_age.get(episode_id, -1), age)
             overlap = str(row.get("overlap_group") or row.get("source_class") or row["provider"])
             identity = (episode_id, row["period_end"], row["metric_name"], overlap)
             if identity in seen:
@@ -244,7 +249,12 @@ class PodcastAdvisory:
                     totals[(episode_id, window)] += float(row["metric_value"] or 0)
         result: dict[str, Any] = {}
         for window in (7, 28):
-            values = [value for (episode_id, days), value in totals.items() if days == window and value > 0]
+            # Censored episodes (fewer than `window` days of history) are excluded
+            # from the matured cohort instead of dragging its median down.
+            values = [
+                value for (episode_id, days), value in totals.items()
+                if days == window and value > 0 and max_age.get(episode_id, -1) >= window - 1
+            ]
             result[f"first_{window}_days"] = {
                 "expected_activity": round(median(values), 1) if len(values) >= 3 else None,
                 "comparable_episodes": len(values),

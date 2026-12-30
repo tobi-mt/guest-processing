@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlencode, urlsplit
@@ -24,6 +25,7 @@ LISTEN_PAGE_CSP = (
     "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 )
 SPOTIFY_REDIRECT_HOSTS = {"podcasters.spotify.com", "creators.spotify.com"}
+_DEV_VISITOR_SECRET = secrets.token_urlsafe(32)
 
 BOT_UA_PATTERN = re.compile(
     r"(bot|crawler|spider|slurp|preview|fetch|monitor|uptime|pingdom|headless|"
@@ -64,7 +66,7 @@ def normalized_visitor_hash(
         salt
         or os.environ.get("MIRROR_TALK_SOCIAL_TOKEN_KEY", "").strip()
         or os.environ.get("MIRROR_TALK_DASHBOARD_SESSION_SECRET", "").strip()
-        or "mirror-talk-funnel-v1"
+        or _DEV_VISITOR_SECRET
     )
     material = (
         f"cookie:{cookie_value.strip()}" if cookie_value.strip()
@@ -172,7 +174,7 @@ class FunnelStore:
     def subscribe(
         self, *, email: Any, name: Any = "", episode_id: int = 0,
         source: str = "listen-page", visitor_hash: str = "", is_bot: bool = False,
-        campaign: str = "newsletter", cta_arm: str = "",
+        campaign: str = "newsletter", cta_arm: str = "", platform: str = "email",
     ) -> Dict[str, Any]:
         if is_bot:
             return {"status": "ignored"}
@@ -185,6 +187,7 @@ class FunnelStore:
         resolved_cta_arm = plain_line(cta_arm).lower()
         if resolved_cta_arm not in {"listen_only", "subscribe_alerts"}:
             resolved_cta_arm = ""
+        resolved_platform = plain_line(platform).lower()[:40] or "email"
         created = False
         with connect_database(self.db_path) as conn:
             existing = conn.execute(
@@ -192,14 +195,21 @@ class FunnelStore:
                 (normalized,),
             ).fetchone()
             if existing:
+                if str(existing[1] or "").strip().lower() == "unsubscribed":
+                    # An unauthenticated public form must never reverse an explicit
+                    # unsubscribe. Re-subscription requires an authenticated/verified flow.
+                    count = int(conn.execute(
+                        "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'subscribed'"
+                    ).fetchone()[0])
+                    return {"status": "unsubscribed", "new": False, "subscriber_count": count}
                 conn.execute(
                     """UPDATE newsletter_subscribers
                        SET email = ?, name = CASE WHEN ? != '' THEN ? ELSE name END,
-                           source = ?, status = 'subscribed', updated_at = CURRENT_TIMESTAMP
+                           source = ?, updated_at = CURRENT_TIMESTAMP
                        WHERE id = ?""",
                     (address[:254], subscriber_name, subscriber_name, plain_line(source)[:80], int(existing[0])),
                 )
-                created = str(existing[1]) != "subscribed"
+                created = False
             else:
                 conn.execute(
                     """INSERT INTO newsletter_subscribers
@@ -213,6 +223,7 @@ class FunnelStore:
                 created = True
             signup_meta = {
                 "source": plain_line(source)[:80],
+                "source_platform": resolved_platform,
                 "subscriber_new": created,
                 "email_domain": normalized.split("@", 1)[-1],
             }
@@ -222,9 +233,10 @@ class FunnelStore:
                 """INSERT INTO funnel_events
                    (event_type, episode_id, platform, campaign, target, visitor_hash,
                     is_bot, is_unique, metadata_json)
-                   VALUES ('email_signup', ?, 'email', ?, 'listen-page', ?, 0, ?, ?)""",
+                   VALUES ('email_signup', ?, ?, ?, 'listen-page', ?, 0, ?, ?)""",
                 (
                     int(episode_id) if episode_id else None,
+                    resolved_platform,
                     resolved_campaign,
                     plain_line(visitor_hash)[:64], 1 if created else 0,
                     json.dumps(signup_meta, ensure_ascii=False),
@@ -351,6 +363,7 @@ def canonical_spotify_episode_url(url: str, *, timeout: float = 12.0) -> str:
 def render_listen_page(
     record: Dict[str, Any], *, platform_links: Dict[str, str], subscribed: bool = False,
     cta_arm: str = "", campaign: str = "", episode_url: str = "", share_url: str = "",
+    source_platform: str = "",
 ) -> str:
     """Render the premium owned-audience listen/share page for one episode."""
     episode_id = int(record.get("id") or 0)
@@ -358,6 +371,15 @@ def render_listen_page(
     if resolved_cta_arm not in {"listen_only", "subscribe_alerts"}:
         resolved_cta_arm = ""
     resolved_campaign = plain_line(campaign)[:120]
+    # Carry the originating campaign/social source through every post-landing
+    # action so per-platform conversion is measurable. Unknown values fall back
+    # to "landing" rather than being reflected as arbitrary text.
+    candidate_source = plain_line(source_platform).lower()
+    resolved_source = (
+        candidate_source
+        if re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,39}", candidate_source or "")
+        else "landing"
+    )
     raw_title = plain_line(
         record.get("published_title") or record.get("episode_title") or "Mirror Talk"
     ) or "Mirror Talk"
@@ -395,11 +417,11 @@ def render_listen_page(
     canonical_page = plain_line(share_url) or f"https://mirrortalkpodcast.com/listen/{episode_id}"
     primary_params = {
         "event": "listen_click", "episode": episode_id,
-        "platform": "landing", "target": "primary",
+        "platform": resolved_source, "target": "primary",
     }
     if resolved_campaign:
         primary_params["campaign"] = resolved_campaign
-    def tracking_link(event_name: str, target: str, platform: str = "landing") -> str:
+    def tracking_link(event_name: str, target: str, platform: str = resolved_source) -> str:
         params = {
             "event": event_name,
             "episode": episode_id,
@@ -526,7 +548,7 @@ def render_listen_page(
     if spotify_episode:
         spotify_params = {
             "event": "listen_click", "episode": episode_id,
-            "platform": "landing", "target": "spotify",
+            "platform": resolved_source, "target": "spotify",
         }
         if resolved_campaign:
             spotify_params["campaign"] = resolved_campaign
@@ -602,7 +624,6 @@ def render_listen_page(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex,follow">
 <title>{html_escape(title)} | Mirror Talk</title>
 <meta name="description" content="{html_escape(meta_description, quote=True)}">
 <meta name="theme-color" content="#120c19">
@@ -676,9 +697,10 @@ def render_listen_page(
       <h2 id="subscribe-title">Never miss a conversation</h2>
       <p>Get new Mirror Talk episodes and thoughtful notes by email. No spam; unsubscribe any time.</p>
     </div>
-    <form class="subscribe-form" method="post" action="/api/newsletter/subscribe" data-subscribe-track="{html_escape(tracking_link('subscribe_click', 'listen_form', platform='email'), quote=True)}">
+    <form class="subscribe-form" method="post" action="/api/newsletter/subscribe" data-subscribe-track="{html_escape(tracking_link('subscribe_click', 'listen_form', platform=resolved_source), quote=True)}">
       <input type="hidden" name="episode_id" value="{episode_id}">
       <input type="hidden" name="source" value="listen-page">
+      <input type="hidden" name="platform" value="{html_escape(resolved_source, quote=True)}">
       {f'<input type="hidden" name="cta_arm" value="{html_escape(resolved_cta_arm, quote=True)}">' if resolved_cta_arm else ''}
       {f'<input type="hidden" name="campaign" value="{html_escape(resolved_campaign, quote=True)}">' if resolved_campaign else ''}
       <label class="sr-only" for="subscriber-name">First name</label>

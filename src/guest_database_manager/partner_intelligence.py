@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from html import escape as html_escape, unescape as html_unescape
@@ -43,6 +44,7 @@ from guest_database_manager.partner_sources import (
 )
 
 logger = logging.getLogger(__name__)
+_DEV_TRACKING_SECRET = secrets.token_urlsafe(32)
 
 
 class PartnerIntelligenceError(ValueError):
@@ -340,6 +342,27 @@ def _safe_url(value: Any) -> str:
     return url
 
 
+_SECOND_LEVEL_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz",
+    "co.za", "org.za", "com.ng", "co.ke", "com.gh", "co.in", "com.br", "com.mx",
+    "co.jp", "com.sg", "com.ph", "com.pk", "co.id", "com.ar", "com.co", "com.pe",
+}
+
+
+def _source_domain(url: Any) -> str:
+    """Return the registrable site domain so www/subdomains are not independent sources."""
+    host = (urlparse(_text(url)).hostname or "").strip().casefold().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    labels = [label for label in host.split(".") if label]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    suffix = ".".join(labels[-2:])
+    if suffix in _SECOND_LEVEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return suffix
+
+
 def _normalise_contact(value: Any) -> str:
     return _text(value).casefold()
 
@@ -451,22 +474,14 @@ def _fit_evidence(evidence: List[Dict[str, Any]], *, now: Optional[datetime] = N
 
 def _classify_tier(prospect: Dict[str, Any]) -> str:
     """Transparently distinguish flagship reach from growth and emerging partners."""
-    partner_type = _text(prospect.get("partner_type")).lower()
     evidence = prospect.get("evidence") or []
     fit_evidence = _fit_evidence(evidence)
     primary_facts = [_text(item.get("fact_text")) for item in fit_evidence][:12]
-    text = " ".join([
-        _text(prospect.get("organisation_name")),
-        _text(prospect.get("research_summary")),
-        _text((prospect.get("strategy") or {}).get("rationale") if isinstance(prospect.get("strategy"), dict) else ""),
-        *primary_facts,
-    ]).casefold()
+    # Reach tier must be earned by verified evidence, never by partner type or
+    # an operator-written summary.
+    text = " ".join([_text(prospect.get("organisation_name")), *primary_facts]).casefold()
     flagship_hits = [term for term in FLAGSHIP_TERMS if term in text]
     core_hit = any(term in text for term in FLAGSHIP_CORE_TERMS)
-    if partner_type == "public_figure":
-        return "flagship"
-    if partner_type == "brand" and flagship_hits:
-        return "flagship"
     if core_hit or len(flagship_hits) >= 2:
         return "flagship"
     if len(evidence) >= 2 or _text(prospect.get("website")):
@@ -758,10 +773,8 @@ class PartnerIntelligence:
             timely = 12 if current_hit else 4
 
         primary_evidence_text = " ".join(_text(item.get("fact_text")) for item in fit_evidence[:12])
-        reach_text = " ".join([_text(research_summary), primary_evidence_text]).casefold()
+        reach_text = primary_evidence_text.casefold()
         flagship_signal = any(term in reach_text for term in FLAGSHIP_TERMS)
-        if partner_type in STRETCH_PARTNER_TYPES:
-            flagship_signal = True
         mutual = 4 if len(fit_evidence) >= 1 else 2
         if len(fit_evidence) >= 2:
             mutual += 2
@@ -781,7 +794,7 @@ class PartnerIntelligence:
             reachability = 0
 
         domains = {
-            urlparse(_text(item.get("source_url"))).netloc.casefold()
+            _source_domain(item.get("source_url"))
             for item in fit_evidence
             if _text(item.get("source_url"))
         }
@@ -1155,7 +1168,7 @@ class PartnerIntelligence:
                 evidence_item["quality"] = _evidence_quality(evidence_item)
             fit_evidence = _fit_evidence(prospect["evidence"])
             domains = {
-                urlparse(item["source_url"]).netloc.casefold()
+                _source_domain(item["source_url"])
                 for item in fit_evidence
             }
             domains.discard("")
@@ -3206,7 +3219,7 @@ class PartnerIntelligence:
         if not prospect:
             raise PartnerIntelligenceError("Prospect not found.")
         fit_evidence = _fit_evidence(prospect["evidence"])
-        evidence_domains = {urlparse(item["source_url"]).netloc.casefold() for item in fit_evidence}
+        evidence_domains = {_source_domain(item["source_url"]) for item in fit_evidence}
         if len(evidence_domains) < 2:
             raise PartnerIntelligenceError("At least two independent public sources with fresh verification are required before drafting a pitch.")
         if prospect["fit_score"] < 50:
@@ -3876,6 +3889,14 @@ class PartnerIntelligence:
                      AND lower(trim(COALESCE(NULLIF(TRIM(recipient_email), ''), ?))) = ?""",
                 (int(prospect["id"]), _text(prospect["contact_email"]), address),
             )
+            if address:
+                conn.execute(
+                    """UPDATE email_outbox SET status = 'cancelled',
+                           last_error = 'Recipient suppressed after delivery failure.', updated_at = CURRENT_TIMESTAMP
+                       WHERE email_type = 'partner_outreach' AND status IN ('pending', 'retrying')
+                         AND lower(trim(sent_to)) = ?""",
+                    (address,),
+                )
             self.database._append_audit_event_conn(
                 conn, entity_type="partner_prospect", entity_id=int(prospect["id"]),
                 event_type=f"outcome_{outcome}", actor=actor, source="resend-webhook",
@@ -3886,6 +3907,41 @@ class PartnerIntelligence:
             "partner_matched": True, "partner_outcome": outcome,
             "partner_suppressed": True, "prospect_id": int(prospect["id"]),
         }
+
+    def outreach_send_block_reason(self, outbox_id: int) -> str:
+        """Final send-time suppression check for a partner outreach outbox entry."""
+        with self.database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            entry = conn.execute(
+                "SELECT sent_to, email_type FROM email_outbox WHERE id = ?", (int(outbox_id),)
+            ).fetchone()
+            if not entry or _text(entry["email_type"]) != "partner_outreach":
+                return ""
+            recipient = _normalise_contact(entry["sent_to"])
+            draft = conn.execute(
+                """SELECT d.id, d.recipient_email, p.contact_email, p.status AS prospect_status
+                   FROM partner_pitch_drafts d
+                   JOIN partner_prospects p ON p.id = d.prospect_id
+                   WHERE d.outbox_id = ? ORDER BY d.id DESC LIMIT 1""",
+                (int(outbox_id),),
+            ).fetchone()
+            emails = {recipient}
+            if draft:
+                if _text(draft["prospect_status"]).lower() == "suppressed":
+                    return "Prospect is suppressed."
+                emails.add(_normalise_contact(draft["recipient_email"]))
+                emails.add(_normalise_contact(draft["contact_email"]))
+            emails.discard("")
+            if not emails:
+                return ""
+            placeholders = ",".join("?" for _ in emails)
+            suppressed = conn.execute(
+                f"SELECT 1 FROM partner_suppressions WHERE normalized_contact IN ({placeholders}) LIMIT 1",
+                tuple(sorted(emails)),
+            ).fetchone()
+            if suppressed:
+                return "Recipient is suppressed and cannot receive partner outreach."
+        return ""
 
     def record_opt_out(
         self, draft_id: int, outbox_id: int, *, actor: str = "partner-email-optout"
@@ -3934,6 +3990,14 @@ class PartnerIntelligence:
                      AND lower(trim(COALESCE(NULLIF(TRIM(recipient_email), ''), ?))) = ?""",
                 (int(prospect["id"]), _text(prospect["contact_email"]), address),
             )
+            if address:
+                conn.execute(
+                    """UPDATE email_outbox SET status = 'cancelled',
+                           last_error = 'Recipient opted out before delivery.', updated_at = CURRENT_TIMESTAMP
+                       WHERE email_type = 'partner_outreach' AND status IN ('pending', 'retrying')
+                         AND lower(trim(sent_to)) = ?""",
+                    (address,),
+                )
             self.database._append_audit_event_conn(
                 conn, entity_type="partner_prospect", entity_id=int(prospect["id"]),
                 event_type="outcome_opted_out", actor=actor, source="partner-email-optout",
@@ -4965,7 +5029,9 @@ class PartnerIntelligence:
             value = os.environ.get(name, "").strip()
             if value:
                 return value
-        return "mirror-talk-partner-tracking-v1"
+        if os.environ.get("MIRROR_TALK_ENV", "").strip().casefold() == "production":
+            raise RuntimeError("MIRROR_TALK_PARTNER_TRACKING_SECRET must be configured in production.")
+        return _DEV_TRACKING_SECRET
 
     def tracking_signature(self, kind: str, draft_id: int, outbox_id: int, target: str = "") -> str:
         message = f"partner|{kind}|{int(draft_id)}|{int(outbox_id)}|{str(target or '')}"

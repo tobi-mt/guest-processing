@@ -3134,6 +3134,13 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_084_booking_closed_periods(conn: sqlite3.Connection) -> None:
+        """Store first-class booking closure/break periods separately from daily blackouts."""
+        SchemaManager._add_column_if_missing(
+            conn, "booking_availability", "closed_periods_json", "TEXT NOT NULL DEFAULT '[]'"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3222,6 +3229,7 @@ class SchemaManager:
             (81, "social_metrics_retry_state", SchemaManager._migration_081_social_metrics_retry_state),
             (82, "partner_region_discovery", SchemaManager._migration_082_partner_region_discovery),
             (83, "partner_multi_recipient_drafts", SchemaManager._migration_083_partner_multi_recipient_drafts),
+            (84, "booking_closed_periods", SchemaManager._migration_084_booking_closed_periods),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

@@ -1791,8 +1791,8 @@ def test_planning_can_attach_openai_scheduling_copilot(monkeypatch, temp_db):
     assert recommendation["ai_copilot"]["alignment_score"] == 82
 
 
-def test_planning_ai_copilot_auto_researches_top_candidates(monkeypatch, temp_db):
-    """AI planning should auto-research matched guests when stored research is still missing."""
+def test_planning_ai_copilot_never_researches_or_writes_during_get(monkeypatch, temp_db):
+    """Planning AI planning is a read-only projection; missing research is not fetched or persisted."""
     service = GuestWebService(temp_db.db_path)
     service.create_guest(
         {
@@ -1828,7 +1828,7 @@ def test_planning_ai_copilot_auto_researches_top_candidates(monkeypatch, temp_db
 
     class StubCopilot:
         def enrich_recommendations(self, recommendations, *, reference, released_history):
-            assert recommendations[0]["guest_research"]["likely_topics"] == ["Healing", "Leadership"]
+            assert not recommendations[0].get("guest_research")
             return {
                 "status": "active",
                 "message": "AI copilot enriched the recommendations.",
@@ -1838,17 +1838,14 @@ def test_planning_ai_copilot_auto_researches_top_candidates(monkeypatch, temp_db
             }
 
     monkeypatch.setattr(service, "_build_openai_scheduling_copilot", lambda: StubCopilot())
-
+    original_guest = service.database.find_existing_guest({"full_name": "", "email": "jordan@example.com"})
     ai_planning = service.list_planning_ai_copilot()
-    researched_guest = next(
-        guest for guest in service.database.get_all_guests()
-        if guest.get("email") == "jordan@example.com"
-    )
+    researched_guest = service.database.get_guest_by_id(original_guest["id"])
 
     assert ai_planning["ai_copilot_status"]["status"] == "active"
-    assert "auto-researched 1 guest profile" in ai_planning["ai_copilot_status"]["message"].lower()
-    assert researched_guest["guest_research"]
-    assert json.loads(researched_guest["guest_research"])["research_mode"] == "auto"
+    assert "auto-researched" not in ai_planning["ai_copilot_status"]["message"].lower()
+    assert not researched_guest["guest_research"]
+    assert researched_guest["row_version"] == original_guest["row_version"]
 
 
 def test_planning_ai_copilot_does_not_rerun_existing_auto_research(monkeypatch, temp_db):
@@ -1975,7 +1972,7 @@ def test_planning_ai_copilot_can_research_episode_directly_without_guest_match(m
 
     class StubCopilot:
         def enrich_recommendations(self, recommendations, *, reference, released_history):
-            assert recommendations[0]["guest_research"]["research_mode"] == "auto_episode"
+            assert not recommendations[0].get("guest_research")
             return {
                 "status": "active",
                 "message": "AI copilot enriched the recommendations.",
@@ -1989,7 +1986,9 @@ def test_planning_ai_copilot_can_research_episode_directly_without_guest_match(m
     ai_planning = service.list_planning_ai_copilot()
 
     assert ai_planning["ai_copilot_status"]["status"] == "active"
-    assert ai_planning["recommendations"][0]["guest_research"]["likely_topics"] == ["Healing", "Leadership"]
+    assert not ai_planning["recommendations"][0].get("guest_research")
+    saved_episode = service.database.get_episode_by_id(ai_planning["recommendations"][0]["id"])
+    assert not service._research_payload(saved_episode.get("guest_research"))
 
 
 def test_openai_scheduling_copilot_builds_grounded_fallback_when_model_returns_no_analyses():
@@ -2464,11 +2463,14 @@ def test_public_intake_submission_does_not_inherit_previous_acceptance(temp_db):
     )
 
     assert created_guest["id"] == original["id"]
-    assert created_guest["email_status"] is None
+    # Re-applying must preserve an existing acceptance/booking eligibility and
+    # append a new application instead of clearing the decision projection.
+    assert created_guest["email_status"] == "accepted"
     assert created_guest["is_processed"] is False
+    assert len(service.database.list_guest_applications(original["id"])) == 2
 
     original_after = service.database.get_guest_by_id(original["id"])
-    assert original_after["email_status"] is None
+    assert original_after["email_status"] == "accepted"
     assert original_after["is_processed"] == 0
 
 
@@ -2640,8 +2642,14 @@ def test_agency_referral_sends_personal_application_link(monkeypatch, temp_db):
     assert queued[0] == "amar@example.com"
     assert "personal Mirror Talk guest application" in queued[1]
     assert "Bright Talent Agency" in queued[2]
-    assert "full_name=Amar+Dhall" in queued[2]
-    assert "email=amar%40example.com" in queued[2]
+    assert "full_name=" not in queued[2]
+    assert "email=amar" not in queued[2]
+    with temp_db._connect() as conn:
+        contacts = conn.execute(
+            "SELECT COUNT(*) FROM guest_communication_contacts WHERE email = ?",
+            ("hello@brighttalent.example",),
+        ).fetchone()[0]
+    assert contacts == 0
 
 
 def test_agency_referral_rejects_malformed_optional_agency_email(temp_db):
@@ -2667,9 +2675,9 @@ def test_public_intake_link_reuses_booking_domain_when_public_url_missing(monkey
 
     url = GuestWebService._public_intake_link("Dhruva Gulur", "dhruva@dhruvamd.com")
 
-    assert url.startswith("https://mirror.example.com/intake?")
-    assert "full_name=Dhruva+Gulur" in url
-    assert "email=dhruva%40dhruvamd.com" in url
+    assert url == "https://mirror.example.com/intake"
+    assert "Dhruva" not in url
+    assert "dhruva" not in url.lower()
 
 
 def test_list_guests_exposes_agency_submission_meta(monkeypatch, temp_db):
@@ -2768,7 +2776,9 @@ def test_resend_guest_personal_application_email(monkeypatch, temp_db):
         ).fetchone()
     assert queued[0] == "dhruva@dhruvamd.com"
     assert "Kay Villanueva" in queued[1]
-    assert "https://guest-processing-production.up.railway.app/intake?" in queued[1]
+    assert "https://guest-processing-production.up.railway.app/intake" in queued[1]
+    assert "dhruva@dhruvamd.com&" not in queued[1]
+    assert "full_name=" not in queued[1]
 
 
 def test_resend_guest_personal_application_email_requires_agency_referral(monkeypatch, temp_db):
@@ -6892,6 +6902,9 @@ def test_representative_cc_policy_covers_every_guest_facing_email(monkeypatch, t
         }
     )
     service.database.upsert_guest_communication_contact(
+        guest["id"], email="agent@brighttalent.example", name="Bright Talent Agency"
+    )
+    service.database.upsert_guest_communication_contact(
         guest["id"], email="manager@brighttalent.example", name="Account Manager"
     )
     interview = service.create_interview(
@@ -6932,6 +6945,9 @@ def test_intake_confirmation_snapshots_all_representatives_in_cc(monkeypatch, te
             "represented_guest_name": "Amar Dhall",
             "represented_guest_email": "amar@example.com",
         }
+    )
+    service.database.upsert_guest_communication_contact(
+        guest["id"], email="agent@brighttalent.example", name="Bright Talent Agency"
     )
     service.database.upsert_guest_communication_contact(
         guest["id"], email="manager@brighttalent.example", name="Account Manager"
@@ -6975,6 +6991,12 @@ def test_representative_contact_survives_guest_personal_intake(monkeypatch, temp
         }
     )
 
+    # Public referrals do not attach representatives. An operator may attach an
+    # explicit representative contact afterwards.
+    service.database.upsert_guest_communication_contact(
+        referred["id"], email="agent@brighttalent.example", name="Bright Talent Agency"
+    )
+
     completed = service.create_intake_submission(
         {
             **SELF_INTAKE_DEFAULTS,
@@ -6988,7 +7010,7 @@ def test_representative_contact_survives_guest_personal_intake(monkeypatch, temp
     )
 
     assert completed["id"] == referred["id"]
-    assert completed["original_file_name"] == INTAKE_SOURCE_NAME
+    assert completed["original_file_name"] == AGENCY_REFERRAL_SOURCE_NAME
     assert service._representative_cc_recipients(completed, email_type="booking_confirmation") == [
         "agent@brighttalent.example"
     ]
@@ -10032,3 +10054,96 @@ def test_action_queue_does_not_call_shared_agency_inbox_a_duplicate_guest(temp_d
     )
     # The review modal still exposes the shared inbox group for manual review.
     assert any(group["match_type"] == "exact_email" for group in temp_db.list_identity_merge_candidates())
+
+
+def test_booking_closed_period_blocks_regular_and_operator_offered_slots(monkeypatch, temp_db):
+    service = GuestWebService(temp_db.db_path)
+    guest = service.create_guest({"full_name": "Break Guest", "email": "break@example.com"})
+    service.update_guest_status(guest["id"], "accepted")
+    token = service._ensure_guest_booking_token(guest["id"])
+    tz_name = service._booking_timezone_name()
+    tz_obj = ZoneInfo(tz_name)
+    today = datetime.now(tz_obj).date()
+    service.save_booking_availability({
+        "timezone": tz_name,
+        "weekdays": ["MO", "TU", "WE", "TH", "FR", "SA", "SU"],
+        "slot_times": ["10:00", "14:00"],
+        "days_ahead": 45,
+        "min_notice_hours": 2,
+        "conflict_buffer_minutes": 30,
+        "blackouts": [],
+        "closed_periods": [{
+            "start_date": (today - timedelta(days=1)).isoformat(),
+            "end_date": (today + timedelta(days=45)).isoformat(),
+            "reason": "Podcast break",
+        }],
+    }, actor="operator")
+    monkeypatch.setattr(GuestWebService, "_build_google_calendar_client", lambda self: None)
+
+    closing_context = service.get_public_booking_context(token)
+    assert closing_context["booking_closed"]["reason"] == "Podcast break"
+    assert service.list_public_booking_slots(token)["slots"] == []
+
+    proposed_day = today + timedelta(days=3)
+    proposed_start = datetime(proposed_day.year, proposed_day.month, proposed_day.day, 11, 0, tzinfo=tz_obj)
+    interview = service.create_interview({
+        "guest_id": guest["id"], "guest_name": "Break Guest", "guest_email": "break@example.com",
+        "scheduled_for": datetime(proposed_day.year, proposed_day.month, proposed_day.day, 9, 0, tzinfo=tz_obj).isoformat(),
+        "timezone": tz_name, "status": "scheduled", "confirmation_status": "reschedule_requested",
+    })
+    reschedule_token = service._ensure_interview_reschedule_token(interview["id"])
+    temp_db.create_interview_reschedule_proposal(
+        interview_id=interview["id"], mode="specific", timezone_name=tz_name,
+        options=[proposed_start.isoformat()], subject="Proposed time", body="Please confirm", created_by="operator",
+    )
+
+    availability = service.list_public_booking_slots(reschedule_token)
+
+    assert availability["reschedule_proposal"]["options"] == [{"start": proposed_start.isoformat(), "available": False}]
+    assert not any(item.get("proposed") for item in availability["slots"])
+    with pytest.raises(WebInterfaceError, match="no longer available"):
+        service.create_public_booking(reschedule_token, {"scheduled_for": proposed_start.isoformat(), "timezone": tz_name})
+
+
+def test_booking_conflict_guard_rejects_overlap_within_buffer(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    first = service.create_guest({"full_name": "First Guest", "email": "first@example.com"})
+    second = service.create_guest({"full_name": "Second Guest", "email": "second@example.com"})
+    start = datetime.now(timezone.utc) + timedelta(days=3)
+    start = start.replace(minute=0, second=0, microsecond=0)
+    base = {
+        "timezone": "UTC", "status": "scheduled", "confirmation_status": "confirmed",
+        "enforce_conflict_check": True, "conflict_duration_minutes": 60, "conflict_buffer_minutes": 30,
+    }
+    service.create_interview({
+        **base, "guest_id": first["id"], "guest_name": "First Guest", "guest_email": "first@example.com",
+        "scheduled_for": start.isoformat(),
+    })
+    with pytest.raises(WebInterfaceError, match="slot was just booked"):
+        service.create_interview({
+            **base, "guest_id": second["id"], "guest_name": "Second Guest", "guest_email": "second@example.com",
+            "scheduled_for": (start + timedelta(minutes=80)).isoformat(),
+        })
+    far_enough = service.create_interview({
+        **base, "guest_id": second["id"], "guest_name": "Second Guest", "guest_email": "second@example.com",
+        "scheduled_for": (start + timedelta(minutes=95)).isoformat(),
+    })
+    assert far_enough["id"]
+
+
+def test_booking_availability_rejects_impossible_dates_and_overlapping_closures(temp_db):
+    service = GuestWebService(temp_db.db_path)
+    base = {
+        "timezone": service._booking_timezone_name(),
+        "weekdays": ["MO"], "slot_times": ["10:00"], "days_ahead": 30, "min_notice_hours": 2,
+    }
+    with pytest.raises(WebInterfaceError, match="real calendar dates"):
+        service.save_booking_availability({**base, "blackouts": ["2026-13-45"]}, actor="operator")
+    with pytest.raises(WebInterfaceError, match="cannot overlap"):
+        service.save_booking_availability({
+            **base,
+            "closed_periods": [
+                {"start_date": "2027-01-01", "end_date": "2027-01-10"},
+                {"start_date": "2027-01-10", "end_date": "2027-01-12"},
+            ],
+        }, actor="operator")

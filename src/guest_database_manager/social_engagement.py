@@ -20,6 +20,7 @@ from guest_database_manager.db_connection import connect_database
 from guest_database_manager.social_providers import (
     FacebookPublisher,
     InstagramPublisher,
+    LinkedInPublisher,
     PublisherError,
     ThreadsPublisher,
 )
@@ -78,6 +79,8 @@ class SocialEngagementCollector:
         bundle_client_factory: Optional[Callable[[], Optional[BundleSocialClient]]] = None,
         meta_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
         threads_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        linkedin_credentials: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        buffer_client_factory: Optional[Callable[[], Any]] = None,
     ):
         self.db_path = str(db_path)
         self._http_get = http_get
@@ -85,6 +88,8 @@ class SocialEngagementCollector:
         self._bundle_client_factory = bundle_client_factory
         self._meta_credentials = meta_credentials
         self._threads_credentials = threads_credentials
+        self._linkedin_credentials = linkedin_credentials
+        self._buffer_client_factory = buffer_client_factory
 
     # ------------------------------------------------------------------ status
     def due(self) -> bool:
@@ -118,7 +123,8 @@ class SocialEngagementCollector:
             ]
             eligible = conn.execute(
                 """SELECT COUNT(*) FROM amplification_posts
-                   WHERE status = 'sent' AND provider_permalink != ''
+                   WHERE status = 'sent'
+                     AND (provider_permalink != '' OR provider_post_id != '')
                      AND created_at >= date('now', ?)""",
                 (f"-{MAX_WINDOW_DAYS} day",),
             ).fetchone()[0]
@@ -186,9 +192,23 @@ class SocialEngagementCollector:
         direct_attempted: set[int] = set()
         meta_creds: Dict[str, Optional[Dict[str, Any]]] = {}
         threads_creds: Optional[Dict[str, Any]] = None
+        buffer_client = self._buffer_client_factory() if self._buffer_client_factory else None
+        if buffer_client:
+            buffer_posts = [
+                post for post in posts
+                if str(post.get("provider") or "").lower() == "buffer"
+                and str(post.get("provider_post_id") or "").strip()
+            ]
+            if buffer_posts:
+                outcome = self._collect_buffer(buffer_posts, buffer_client)
+                results["collected"] += int(outcome.get("collected") or 0)
+                results["failed"] += int(outcome.get("failed") or 0)
+                direct_attempted.update(int(post["amplification_post_id"]) for post in buffer_posts)
+                direct_failed_ids.update(outcome.get("failed_ids") or [])
         for platform, collector in (
             ("bluesky", self._collect_bluesky),
             ("youtube", self._collect_youtube),
+            ("linkedin", self._collect_linkedin),
             ("facebook", self._collect_meta),
             ("instagram", self._collect_meta),
             ("threads", self._collect_threads),
@@ -208,6 +228,12 @@ class SocialEngagementCollector:
                 if not credentials:
                     continue
                 threads_creds = credentials
+                direct_attempted.update(int(post["amplification_post_id"]) for post in platform_posts)
+                outcome = collector(platform_posts, credentials=credentials)
+            elif platform == "linkedin":
+                credentials = self._linkedin_credentials("linkedin") if self._linkedin_credentials else None
+                if not credentials:
+                    continue
                 direct_attempted.update(int(post["amplification_post_id"]) for post in platform_posts)
                 outcome = collector(platform_posts, credentials=credentials)
             else:
@@ -246,10 +272,11 @@ class SocialEngagementCollector:
             return [
                 dict(row)
                 for row in conn.execute(
-                    """SELECT id AS amplification_post_id, episode_id, platform, provider_permalink,
-                              provider_post_id
+                    """SELECT id AS amplification_post_id, episode_id, platform, provider,
+                              provider_permalink, provider_post_id
                        FROM amplification_posts
-                       WHERE status = 'sent' AND provider_permalink != ''
+                       WHERE status = 'sent'
+                         AND (provider_permalink != '' OR provider_post_id != '')
                          AND created_at >= date('now', ?)
                        ORDER BY id DESC""",
                     (f"-{MAX_WINDOW_DAYS} day",),
@@ -546,12 +573,20 @@ class SocialEngagementCollector:
                 except ValueError:
                     sent = datetime.now(timezone.utc)
                 local = sent.astimezone(tz)
+                age_hours = max(0.0, (datetime.now(timezone.utc) - sent.astimezone(timezone.utc)).total_seconds() / 3600.0)
+                window = (
+                    "d1" if age_hours <= 48 else
+                    "d7" if age_hours <= 10 * 24 else
+                    "d28" if age_hours <= 35 * 24 else "later"
+                )
                 arm = f"{row['platform']}|{local.weekday()}|{local.hour}"
                 meta = {
                     "measured": True,
                     "metrics": metrics,
                     "source": row["source"],
                     "platform": row["platform"],
+                    "post_age_hours": round(age_hours, 2),
+                    "maturity_window": window,
                     "copy_arm": row["copy_arm"] or "",
                     "art_arm": row["art_arm"] or "",
                     "timing_arm": row["timing_arm"] or "",
@@ -574,6 +609,67 @@ class SocialEngagementCollector:
                 inserted += 1
             conn.commit()
         return inserted
+
+    def _collect_linkedin(self, posts: list[Dict[str, Any]], *, credentials: Dict[str, Any]) -> Dict[str, Any]:
+        collected = 0
+        failed = 0
+        failed_ids: list[int] = []
+        try:
+            publisher = LinkedInPublisher(credentials)
+        except PublisherError:
+            for post in posts:
+                self._record(post, platform_post_id=str(post.get("provider_post_id") or ""), metrics={},
+                             source="linkedin_api", error_code="credentials_invalid")
+            return {"collected": 0, "failed": len(posts), "failed_ids": [int(p["amplification_post_id"]) for p in posts]}
+        for post in posts:
+            post_id = str(post.get("provider_post_id") or "").strip()
+            if not post_id:
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            try:
+                metrics = publisher.metrics(post_id)
+            except PublisherError:
+                self._record(post, platform_post_id=post_id, metrics={}, source="linkedin_api",
+                             error_code="request_failed")
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            if not any(value is not None for value in metrics.values()):
+                self._record(post, platform_post_id=post_id, metrics={}, source="linkedin_api",
+                             error_code="no_metrics")
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            self._record(post, platform_post_id=post_id, metrics=metrics, source="linkedin_api", error_code="")
+            collected += 1
+        return {"collected": collected, "failed": failed, "failed_ids": failed_ids}
+
+    def _collect_buffer(self, posts: list[Dict[str, Any]], buffer_client: Any) -> Dict[str, Any]:
+        collected = 0
+        failed = 0
+        failed_ids: list[int] = []
+        for post in posts:
+            post_id = str(post.get("provider_post_id") or "").strip()
+            try:
+                metrics = buffer_client.get_post_metrics(post_id)
+            except PublisherError:
+                self._record(post, platform_post_id=post_id, metrics={}, source="buffer_social",
+                             error_code="request_failed")
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            allowed = ("impressions", "views", "likes", "comments", "shares", "saves")
+            normalized = {key: metrics.get(key) for key in allowed if metrics.get(key) is not None}
+            if not normalized:
+                self._record(post, platform_post_id=post_id, metrics={}, source="buffer_social",
+                             error_code="no_metrics")
+                failed += 1
+                failed_ids.append(int(post["amplification_post_id"]))
+                continue
+            self._record(post, platform_post_id=post_id, metrics=normalized, source="buffer_social", error_code="")
+            collected += 1
+        return {"collected": collected, "failed": failed, "failed_ids": failed_ids}
 
     def _collect_bundle(self, posts: list[Dict[str, Any]]) -> Dict[str, Any]:
         """Fallback to Bundle analytics only when direct platform access is missing."""

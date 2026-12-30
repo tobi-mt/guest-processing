@@ -448,7 +448,8 @@ def test_reach_keeps_expanded_chart_and_episode_table_inside_a_narrow_viewport(v
         assert "OpenPodcast: sync failed" in page.locator("#insights-quality").inner_text()
         assert page.locator("#provider-strength").get_by_text("Sync failed").is_visible()
         assert page.locator("#public-ratings").get_by_text("Awaiting first ratings check").is_visible()
-        badge = page.get_by_text("Refresh needed", exact=True)
+        page.locator("#reach-explore summary").click()
+        badge = page.locator("#reach-explore").get_by_text("Refresh needed", exact=True)
         assert badge.is_visible()
         assert page.evaluate("document.documentElement.scrollWidth - innerWidth") == 0
         assert badge.evaluate("el => el.getClientRects().length") == 1

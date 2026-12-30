@@ -568,3 +568,42 @@ def test_growth_experiment_creation_requires_two_week_window_and_supports_status
         intelligence.create_experiment({"id": 99999, "status": "running"}, actor="qa")
     with pytest.raises(GrowthIntelligenceError, match="status is invalid"):
         intelligence.create_experiment({"id": created["id"], "status": "bogus"}, actor="qa")
+
+
+def test_dashboard_ignores_public_rating_snapshots_when_selecting_kpi_periods(temp_db):
+    episode_id, _ = temp_db.upsert_episode({"guest_name": "Reach Guest", "episode_title": "Reach"})
+    intelligence = GrowthIntelligence(temp_db.db_path)
+    intelligence.record_observations([
+        _observation(episode_id, "organic_reach", 1200),
+        _observation(
+            None,
+            "rating_average",
+            4.8,
+            provider="apple_podcasts_public",
+            source_class="public_listing",
+            period_start="2026-12-30",
+            period_end="2026-12-30",
+            source_reference="https://podcasts.apple.com/us/podcast/id1",
+            country_code="US",
+            overlap_group="apple_public_rating",
+        ),
+        _observation(
+            None,
+            "rating_count",
+            42,
+            provider="apple_podcasts_public",
+            source_class="public_listing",
+            period_start="2026-12-30",
+            period_end="2026-12-30",
+            source_reference="https://podcasts.apple.com/us/podcast/id1",
+            country_code="US",
+            overlap_group="apple_public_rating",
+        ),
+    ], actor="collector")
+
+    dashboard = intelligence.dashboard()
+
+    assert dashboard["reach"] == {"organic": 1200.0, "paid": 0.0, "paid_share_pct": 0.0}
+    assert dashboard["latest_period_end"] == "2026-09-07"
+    assert dashboard["freshness"] == "stale"
+    assert dashboard["family_freshness"]["reach"] == "stale"

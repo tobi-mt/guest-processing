@@ -52,7 +52,14 @@ SYSTEM_COPY_PROMPT = (
     "Ojekunle) or an auto-generated episode title made only of names. Never use filler such as 'joins us to "
     "explore', 'in this conversation', 'a slower, more honest conversation' or 'things that shape us'. Every field "
     "must add new information. Stay strictly grounded in the supplied episode details: never invent facts, "
-    "statistics, names, quotes or promises. Prefer British spelling when natural."
+    "statistics, names, quotes or promises. Prefer British spelling when natural. "
+    "Attention principles for interest-graph feeds: earn the stop in the first two seconds with a concrete, "
+    "specific hook that opens a clear curiosity gap; never use clickbait, rage-bait, insults or hype because "
+    "negative feedback (mute/hide/report) is heavily penalised. Make the three key points useful enough to save "
+    "or send to a friend, one meaningful idea per slide, readable outside the niche. Write the subtitle so it "
+    "adds a specific clarifying detail rather than repeating the hook. Prefer a clear question or useful reframe "
+    "that invites replies over a generic summary. Adapt the surface format early; do not recycle yesterday's "
+    "template or hook."
 )
 
 ART_MOTIFS: tuple[tuple[tuple[str, ...], str], ...] = (

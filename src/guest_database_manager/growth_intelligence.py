@@ -925,16 +925,32 @@ class GrowthIntelligence:
             }
             for name in EDITORIAL_PILLARS
         ]
-        latest_period = max((row["period_end"] for row in rows), default=None)
-        current_rows = [row for row in rows if row["period_end"] == latest_period]
-        current_total = lambda metric: sum(row["metric_value"] for row in current_rows if row["metric_name"] == metric)
-        paid = sum(row["metric_value"] for row in current_rows if row["metric_name"] == "paid_reach")
-        organic = sum(row["metric_value"] for row in current_rows if row["metric_name"] == "organic_reach")
+        # Growth KPIs have different reporting cadences. A daily Apple ratings
+        # snapshot must never become the "latest period" for reach, discovery or
+        # newsletter metrics. Resolve the newest period per metric family, and
+        # exclude observational/public-listing rows from KPI recency entirely.
+        kpi_rows = [
+            row for row in rows
+            if _text(row.get("source_class")).lower() != "public_listing"
+            and not _text(row.get("metric_name")).startswith("rating_")
+        ]
+        latest_by_metric: dict[str, float] = {}
+        latest_period_by_metric: dict[str, str] = {}
+        for row in sorted(kpi_rows, key=lambda item: (str(item.get("period_end") or ""), int(item.get("id") or 0))):
+            metric = _text(row.get("metric_name"))
+            if not metric:
+                continue
+            latest_by_metric[metric] = float(row.get("metric_value") or 0.0)
+            latest_period_by_metric[metric] = str(row.get("period_end") or "")
+
+        def latest_metric(metric: str) -> float:
+            return latest_by_metric.get(metric, 0.0)
+
+        latest_period = max(latest_period_by_metric.values(), default=None)
+        paid = latest_metric("paid_reach")
+        organic = latest_metric("organic_reach")
         newsletter_metrics = {
-            metric: max(
-                (row["metric_value"] for row in current_rows if row["metric_name"] == metric),
-                default=None,
-            )
+            metric: latest_by_metric.get(metric)
             for metric in (
                 "newsletter_emails_sent", "newsletter_delivered",
                 "newsletter_open_rate_pct", "newsletter_click_rate_pct",
@@ -942,17 +958,36 @@ class GrowthIntelligence:
                 "newsletter_complaint_rate_pct", "newsletter_unsubscribed_30d",
             )
         }
+        business_freshness: dict[str, str] = {}
+        today = datetime.now(timezone.utc).date()
+        for family, metrics in (
+            ("reach", ("organic_reach", "paid_reach")),
+            ("discovery", ("downloads_7d", "spotify_home_impressions", "spotify_search_impressions")),
+            ("distribution", ("guest_shares", "guest_newsletter_inclusions")),
+            ("owned_audience", ("email_subscribers_gained", "site_to_podcast_conversion_pct", *newsletter_metrics)),
+        ):
+            family_periods = [latest_period_by_metric[metric] for metric in metrics if latest_period_by_metric.get(metric)]
+            if not family_periods:
+                business_freshness[family] = "no_data"
+            else:
+                newest = max(family_periods)
+                try:
+                    age_days = (today - datetime.fromisoformat(newest[:10]).date()).days
+                except ValueError:
+                    age_days = 999
+                business_freshness[family] = "current" if age_days <= 14 else "stale"
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "freshness": "no_data" if not latest_period else "current" if (datetime.now(timezone.utc).date() - datetime.fromisoformat(latest_period).date()).days <= 14 else "stale",
             "latest_period_end": latest_period,
+            "family_freshness": business_freshness,
             "quality": {"observation_count": len(rows), "episodes_with_evidence": len(by_episode), "mfs_ready": sum(item["mfs"]["status"] == "ready" for item in episode_scores), "unclassified_released_episodes": unclassified, "editorial_window_count": len(released)},
             "reach": {"organic": organic, "paid": paid, "paid_share_pct": round(paid * 100 / (paid + organic), 1) if paid + organic else None},
-            "discovery": {"downloads_7d": current_total("downloads_7d"), "spotify_home_impressions": current_total("spotify_home_impressions"), "spotify_search_impressions": current_total("spotify_search_impressions")},
-            "distribution": {"guest_shares": current_total("guest_shares"), "guest_newsletter_inclusions": current_total("guest_newsletter_inclusions")},
+            "discovery": {"downloads_7d": latest_metric("downloads_7d"), "spotify_home_impressions": latest_metric("spotify_home_impressions"), "spotify_search_impressions": latest_metric("spotify_search_impressions")},
+            "distribution": {"guest_shares": latest_metric("guest_shares"), "guest_newsletter_inclusions": latest_metric("guest_newsletter_inclusions")},
             "owned_audience": {
-                "email_subscribers_gained": current_total("email_subscribers_gained"),
-                "site_to_podcast_conversion_pct": max((row["metric_value"] for row in current_rows if row["metric_name"] == "site_to_podcast_conversion_pct"), default=None),
+                "email_subscribers_gained": latest_metric("email_subscribers_gained"),
+                "site_to_podcast_conversion_pct": latest_by_metric.get("site_to_podcast_conversion_pct"),
                 "newsletter": newsletter_metrics,
             },
             "episode_scores": sorted(episode_scores, key=lambda item: (item["mfs"]["score"] is None, -(item["mfs"]["score"] or 0))),

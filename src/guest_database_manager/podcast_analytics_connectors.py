@@ -949,7 +949,17 @@ class PodcastAnalyticsConnectors:
                 ).fetchall()
         if not rows:
             return {"status": "not_connected", "inserted": 0}
-        results = [self._sync_google_connection(row, actor=actor, force=force) for row in rows]
+        results = []
+        for row in rows:
+            try:
+                results.append(self._sync_google_connection(row, actor=actor, force=force))
+            except AnalyticsConnectorError as exc:
+                results.append({
+                    "status": "failed",
+                    "connection_id": int(row["id"]),
+                    "inserted": 0,
+                    "error": str(exc)[:200],
+                })
         return {
             "status": "completed" if all(item["status"] in {"completed", "fresh", "retry_scheduled"} for item in results) else "partial",
             "connections": results,
@@ -1441,16 +1451,15 @@ class PodcastAnalyticsConnectors:
         return re.sub(r"[^a-z0-9]+", "_", str(value).casefold()).strip("_")[:64] or "other"
 
     def _refresh_access_token(self, refresh_token: str) -> str:
-        try:
-            payload = self._post_form("https://oauth2.googleapis.com/token", {
-                "client_id": self._config()["client_id"], "client_secret": self._config()["client_secret"],
-                "refresh_token": refresh_token, "grant_type": "refresh_token",
-            })
-        except AnalyticsConnectorError as exc:
-            raise AnalyticsConnectorError("Google authorization was revoked or expired; reconnect the account.") from exc
+        # Only an explicit invalid_grant from Google is treated as revoked. Network
+        # errors, timeouts, 5xx and configuration errors are retryable sync failures.
+        payload = self._post_form("https://oauth2.googleapis.com/token", {
+            "client_id": self._config()["client_id"], "client_secret": self._config()["client_secret"],
+            "refresh_token": refresh_token, "grant_type": "refresh_token",
+        })
         token = str(payload.get("access_token") or "")
         if not token:
-            raise AnalyticsConnectorError("Google authorization did not return an access token.")
+            raise AnalyticsConnectorError("Google token endpoint returned no access token.")
         return token
 
     def _record_failure(self, connection_id: int, code: str, *, revoked: bool) -> None:
@@ -1486,8 +1495,23 @@ class PodcastAnalyticsConnectors:
         try:
             with urlopen(request, timeout=20) as response:  # noqa: S310 - fixed Google endpoints
                 body = response.read(256_000)
-        except (HTTPError, URLError, TimeoutError) as exc:
-            raise AnalyticsConnectorError("The Google authorization service rejected or could not complete the request.") from exc
+        except HTTPError as exc:
+            error_code = ""
+            try:
+                payload = json.loads(exc.read(16_000).decode("utf-8", errors="replace") or "{}")
+                if isinstance(payload, dict):
+                    error_code = str(payload.get("error") or "").strip().lower()
+            except (ValueError, OSError, AttributeError):
+                error_code = ""
+            if error_code == "invalid_grant":
+                raise AnalyticsConnectorError(
+                    "Google authorization was revoked or expired; reconnect the account."
+                ) from exc
+            raise AnalyticsConnectorError(
+                f"The Google authorization service failed with HTTP {getattr(exc, 'code', 'unknown')}."
+            ) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise AnalyticsConnectorError("The Google authorization service could not be reached.") from exc
         return json.loads(body) if expect_json and body else {}
 
     @staticmethod

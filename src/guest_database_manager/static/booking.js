@@ -469,7 +469,10 @@ async function loadBookingPage() {
     if (Intl.DateTimeFormat().resolvedOptions().timeZone) {
       bookingForm.elements.timezone.value = Intl.DateTimeFormat().resolvedOptions().timeZone;
     }
-    if (context.existing_booking && !rescheduleMode) {
+    const closure = availability.booking_closed || context.booking_closed;
+    if (closure) {
+      setMessage(`${closure.reason || "Booking is paused"} through ${closure.end_date}. Dates inside a closure cannot be booked; choose a date after the closure or reply to your Mirror Talk email.`, "success");
+    } else if (context.existing_booking && !rescheduleMode) {
       setMessage("Your interview is already booked. If you need any change, just reply to the Mirror Talk email and we’ll help you personally.", "success");
     } else if (rescheduleMode) {
       setMessage(context.reschedule_proposal?.mode && context.reschedule_proposal.mode !== "open_calendar"

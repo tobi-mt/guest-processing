@@ -58,9 +58,12 @@ def test_public_intake_http_workflow_serves_page_submits_and_persists(temp_db, m
     assert submission.status_code == 201
     body = submission.json()
     assert body["message"] == "Thank you for applying. Your submission has been received."
-    assert body["guest"]["full_name"] == VALID_SELF_APPLICATION["full_name"]
-    assert body["guest"]["website"] == "https://www.http-intake.example"
-    assert temp_db.get_guest_by_id(body["guest"]["id"])["email"] == VALID_SELF_APPLICATION["email"]
+    assert "guest" not in body
+    assert body["application"]["reference"].startswith("MT-")
+    assert body["application"]["submission_mode"] == "self_application"
+    saved = temp_db.find_existing_guest({"full_name": "", "email": VALID_SELF_APPLICATION["email"]})
+    assert saved["website"] == "https://www.http-intake.example"
+    assert saved["email"] == VALID_SELF_APPLICATION["email"]
 
 
 def test_public_intake_http_workflow_rejects_incomplete_payload_without_persisting(temp_db, monkeypatch):
@@ -88,7 +91,8 @@ def test_public_intake_accepts_application_without_public_profiles(temp_db, monk
         response = requests.post(f"{base_url}/api/intake", json=application, timeout=5)
 
     assert response.status_code == 201
-    assert response.json()["guest"]["website"] == ""
+    assert "guest" not in response.json()
+    assert response.json()["application"]["reference"].startswith("MT-")
 
 
 def test_public_intake_accepts_concise_optional_boundaries_and_experience(temp_db, monkeypatch):
@@ -105,7 +109,9 @@ def test_public_intake_accepts_concise_optional_boundaries_and_experience(temp_d
         response = requests.post(f"{base_url}/api/intake", json=application, timeout=5)
 
     assert response.status_code == 201
-    assert response.json()["guest"]["additional_info"] == "No politics"
+    assert "guest" not in response.json()
+    saved = temp_db.find_existing_guest({"full_name": "", "email": "concise-optional@example.test"})
+    assert saved["additional_info"] == "No politics"
 
 
 def test_public_intake_rejects_malformed_and_non_object_json_cleanly(temp_db, monkeypatch):
@@ -154,3 +160,61 @@ def test_public_intake_http_workflow_requires_token_when_configured(temp_db, mon
     assert rejected.status_code == 401
     assert rejected.json() == {"error": "Unauthorized intake request"}
     assert accepted.status_code == 201
+
+
+def test_public_intake_cannot_overwrite_or_leak_an_existing_guest(temp_db, monkeypatch):
+    monkeypatch.delenv(API_TOKEN_ENV_VAR, raising=False)
+    existing_id = temp_db.insert_guest({
+        "full_name": "Existing Private Guest",
+        "email": "private-guest@example.test",
+        "website": "https://private.example",
+        "booking_token": "private-booking-token",
+        "original_file_name": "Website Intake Questionnaire",
+        "original_data": "{}",
+        "is_processed": False,
+    })
+    attacker = {
+        **VALID_SELF_APPLICATION,
+        "full_name": "Existing Private Guest",
+        "email": "attacker-fresh@example.test",
+    }
+    with running_public_intake_server(temp_db.db_path) as base_url:
+        response = requests.post(f"{base_url}/api/intake", json=attacker, timeout=5)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert "guest" not in body
+    assert "private-booking-token" not in response.text
+    original = temp_db.get_guest_by_id(existing_id)
+    assert original["email"] == "private-guest@example.test"
+    assert original["booking_token"] == "private-booking-token"
+    assert original["website"] == "https://private.example"
+
+
+def test_public_agency_referral_cannot_attach_a_representative_or_overwrite_guest(temp_db, monkeypatch):
+    monkeypatch.delenv(API_TOKEN_ENV_VAR, raising=False)
+    existing_id = temp_db.insert_guest({
+        "full_name": "Known Guest",
+        "email": "known-guest@example.test",
+        "website": "https://known.example",
+        "booking_token": "known-booking-token",
+        "original_file_name": "Website Intake Questionnaire",
+        "original_data": "{}",
+        "is_processed": False,
+    })
+    referral = {
+        "application_role": "on_behalf",
+        "agency_name": "Attacker Agency",
+        "agency_email": "attacker@example.test",
+        "represented_guest_name": "Known Guest",
+        "represented_guest_email": "known-guest@example.test",
+    }
+    with running_public_intake_server(temp_db.db_path) as base_url:
+        response = requests.post(f"{base_url}/api/intake", json=referral, timeout=5)
+
+    assert response.status_code == 201
+    assert "guest" not in response.json()
+    assert temp_db.list_guest_communication_contacts(existing_id) == []
+    original = temp_db.get_guest_by_id(existing_id)
+    assert original["website"] == "https://known.example"
+    assert original["booking_token"] == "known-booking-token"
