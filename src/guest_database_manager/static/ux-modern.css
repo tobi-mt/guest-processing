@@ -1,0 +1,109 @@
+/* Mirror Talk shared UX modernization layer.
+   Additive, token-driven rules that improve every direct-web page without
+   changing page structure or business logic. */
+
+:root {
+  --ux-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ux-ring: 0 0 0 3px rgba(255, 122, 66, 0.55);
+  --ux-radius-sm: 12px;
+  --ux-radius-md: 18px;
+  --ux-radius-lg: 26px;
+}
+
+html { scroll-behavior: smooth; }
+body { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+
+/* Keyboard first: every interactive control has a clear, consistent focus state. */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-brand, #ff6422);
+  outline-offset: 3px;
+  box-shadow: var(--ux-ring);
+}
+
+/* Comfortable touch targets on navigation, tabs and compact icon buttons. */
+:where(.workspace-utility-bar, .mobile-workspace-nav, .insights-nav, .partner-quick-links,
+       .social-nav, .newsletter-nav, .auth-page-nav, .hero-actions, .workspace-card-grid) :where(a, button) {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Cards and panels: calmer elevation and a subtle interactive lift. */
+:where(.panel, .card, .provider-row, .performance-platform-card, .brief-action, .decision-card,
+       .advisory-card, .highlight-card) {
+  border-radius: var(--ux-radius-md);
+}
+:where(.provider-row, .performance-platform-card, .brief-action, .decision-card, .growth-loop-row) {
+  transition: transform 180ms var(--ux-ease), border-color 180ms var(--ux-ease), background 180ms var(--ux-ease);
+}
+@media (hover: hover) {
+  :where(.provider-row, .performance-platform-card, .brief-action, .decision-card):hover {
+    transform: translateY(-1px);
+    border-color: var(--color-border-strong, rgba(255, 244, 232, 0.24));
+  }
+}
+
+/* Inputs: consistent height, radius and clear invalid/disabled affordances. */
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea) {
+  border-radius: var(--ux-radius-sm);
+  border: 1px solid var(--color-border, rgba(255, 244, 232, 0.13));
+  background: var(--color-surface, #18141b);
+  color: var(--color-text, #fff8ef);
+  min-height: 44px;
+  padding: 0.65rem 0.8rem;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+:where(input, select, textarea):focus {
+  border-color: var(--color-brand, #ff6422);
+  box-shadow: var(--ux-ring);
+}
+:where(input, select, textarea):disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+:where(input, textarea)[aria-invalid="true"] {
+  border-color: var(--color-danger, #ffaaa0);
+}
+
+/* Empty, loading and partial states look intentional rather than broken. */
+:where(.insights-empty, .empty-state, .command-empty, .growth-experiment-empty) {
+  border: 1px dashed var(--color-border, rgba(255, 244, 232, 0.18));
+  border-radius: var(--ux-radius-md);
+  padding: 1.1rem 1.2rem;
+  background: color-mix(in srgb, var(--color-surface, #18141b) 88%, transparent);
+  color: var(--color-text-muted, #c9bbb0);
+}
+
+/* Tables and long content never force horizontal page overflow. */
+:where(.table-wrap, .trend-table-wrap, .episode-table-scroll, .calendar-scroll) {
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+}
+:where(table) { font-variant-numeric: tabular-nums; }
+:where(td, th) { overflow-wrap: anywhere; }
+
+/* Dialogs: consistent radius, shadow and backdrop. */
+dialog {
+  border-radius: var(--ux-radius-lg);
+  border: 1px solid var(--color-border, rgba(255, 244, 232, 0.16));
+  box-shadow: 0 32px 90px rgba(0, 0, 0, 0.55);
+}
+dialog::backdrop { background: rgba(5, 4, 7, 0.72); backdrop-filter: blur(4px); }
+
+/* Gentle page entrance for primary content only; respects reduced motion. */
+@media (prefers-reduced-motion: no-preference) {
+  .page-shell > main, .page-shell > .insights-summary { animation: ux-rise 260ms var(--ux-ease) both; }
+  @keyframes ux-rise {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
+}
+
+/* High contrast and forced-colors users keep operable boundaries. */
+@media (forced-colors: active) {
+  :where(.panel, .card, button, a, input, select, textarea) { border: 1px solid ButtonText; }
+}
