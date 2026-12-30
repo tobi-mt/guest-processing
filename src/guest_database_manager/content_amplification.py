@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from PIL import ImageDraw
 
 from guest_database_manager.algorithm_playbook import preflight_package
+from guest_database_manager.autonomous_publisher import preflight_post
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.episode_planner import build_episode_copy_assist
 from guest_database_manager.podcast_insights import PodcastInsights
@@ -1600,6 +1601,12 @@ class ContentAmplification:
                 ).fetchall()
             }
             remaining_packs = max(0, int(daily_limit) - len(started_today))
+            recent_texts_by_platform: Dict[str, list[str]] = {}
+            for recent_row in conn.execute(
+                """SELECT platform, text FROM amplification_posts
+                   WHERE created_at >= datetime('now', '-30 days') AND status != 'cancelled'"""
+            ).fetchall():
+                recent_texts_by_platform.setdefault(str(recent_row[0] or "").lower(), []).append(str(recent_row[1] or ""))
             candidates = [
                 item for item in opportunities
                 if int(item.get("score") or 0) >= int(min_score)
@@ -1682,6 +1689,15 @@ class ContentAmplification:
                     else:
                         continue
                     tracked_link = _with_cta_arm(_text(links.get(platform)), cta_arm)
+                    preflight = preflight_post(
+                        text=text,
+                        link=tracked_link,
+                        platform=platform,
+                        recent_texts=recent_texts_by_platform.get(platform, []),
+                    )
+                    if not preflight["passed"]:
+                        skipped += 1
+                        continue
                     pending.append((platform, text, tracked_link, key))
                 if not pending:
                     continue
