@@ -41,14 +41,30 @@
     document.documentElement.dataset.density = density;
     document.body.classList.add("has-workspace-shell");
     document.body.insertAdjacentHTML("beforeend", `
-      <div class="workspace-utility-bar" aria-label="Workspace tools">
-        <button type="button" data-open-command>Search <kbd>⌘K</kbd></button>
-        <button type="button" data-open-briefing>My work</button>
-        <a href="/account-settings">Account</a>
-        <a href="/accounts" data-account-admin hidden>Accounts</a>
-        <button type="button" data-toggle-density>${density === "compact" ? "Comfortable" : "Compact"}</button>
-      </div>
-      <nav class="mobile-workspace-nav" aria-label="Workspace navigation"><a href="/dashboard">Guests</a><a href="/operations">Interviews</a><a href="/planning">Episodes</a><button type="button" data-open-command>Search</button><a href="/account-settings">Account</a></nav>
+      <header class="workspace-utility-bar workspace-topbar" aria-label="Workspace tools">
+        <a class="workspace-brand" href="/dashboard" aria-label="Mirror Talk workspace home">
+          <img src="/static/mirror-talk-logo.png" alt="" width="30" height="30">
+          <span><strong>Mirror Talk</strong><small>Content OS</small></span>
+        </a>
+        <nav class="workspace-primary-nav" aria-label="Workspace navigation">
+          <a href="/dashboard">Guests</a>
+          <a href="/operations">Interviews</a>
+          <a href="/planning">Planning</a>
+          <a href="/insights">Reach</a>
+          <a href="/social">Social</a>
+          <a href="/partners">Partners</a>
+          <a href="/newsletter">Newsletter</a>
+          <a href="/availability">Availability</a>
+        </nav>
+        <div class="workspace-topbar-actions">
+          <button type="button" data-open-command class="workspace-search-trigger" aria-label="Search workspace">Search <kbd>⌘K</kbd></button>
+          <button type="button" data-open-briefing>My work</button>
+          <a href="/account-settings">Account</a>
+          <a href="/accounts" data-account-admin hidden>Accounts</a>
+          <button type="button" data-toggle-density aria-label="Toggle workspace density">${density === "compact" ? "Comfortable" : "Compact"}</button>
+        </div>
+      </header>
+      <nav class="mobile-workspace-nav" aria-label="Workspace navigation"><a href="/dashboard">Guests</a><a href="/operations">Interviews</a><a href="/planning">Planning</a><a href="/insights">Reach</a><button type="button" data-open-command>Search</button></nav>
       <button type="button" class="back-to-top-button" data-back-to-top hidden aria-label="Back to top">↑ Top</button>
       <dialog id="workspace-command-dialog" class="workspace-dialog"><form method="dialog"><button class="dialog-close" aria-label="Close">×</button></form><p class="eyebrow">Global command menu</p><h2>Find anything</h2><label class="command-search-label">Search guests, interviews, episodes, transcripts, and actions<input id="workspace-command-input" type="search" autocomplete="off" placeholder="Search or type a command…" /></label><div id="workspace-command-results" class="command-results" aria-live="polite"></div><div id="workspace-recent-results" class="recent-results"></div></dialog>
       <dialog id="workspace-briefing-dialog" class="workspace-dialog"><form method="dialog"><button class="dialog-close" aria-label="Close">×</button></form><p class="eyebrow">Personal operating view</p><h2>My work</h2><div class="briefing-switch"><button type="button" data-briefing-window="daily">Today</button><button type="button" data-briefing-window="weekly">This week</button></div><div id="workspace-briefing-results" aria-live="polite"><p>Loading…</p></div></dialog>
