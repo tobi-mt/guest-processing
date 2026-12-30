@@ -162,3 +162,14 @@ dialog::backdrop { background: rgba(5, 4, 7, 0.72); backdrop-filter: blur(4px); 
   .has-workspace-shell .page-shell { padding-top: 32px; }
 }
 .guest-local-time { display: block; margin-top: 2px; font-size: .76rem; font-weight: 600; opacity: .82; }
+
+/* De-duplicate cross-workspace links already available in the global top bar. */
+.has-workspace-shell :is(.hero-actions, .partner-quick-links, .social-nav, .newsletter-nav, .insights-nav) a.dashboard-link:not([href^="#"]):not([download]) { display: none !important; }
+.has-workspace-shell .hero-actions:not(:has(> :not(.dashboard-link):not([hidden]))) { display: none; }
+/* Consistent action rhythm and grouping inside panels. */
+:where(.section-heading, .hero-actions, .form-actions, .partner-actions, .decision-shortcuts) { gap: .6rem; flex-wrap: wrap; }
+:where(.panel, .card) > .form-actions, :where(.panel, .card) .panel-actions { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin-top: 1rem; }
+:where(.primary-button, .secondary-button, .ghost-button, button, .dashboard-link) { transition: transform 140ms var(--ux-ease), background 140ms ease, border-color 140ms ease, color 140ms ease; }
+@media (hover: hover) {
+  :where(.primary-button, .secondary-button, .ghost-button):hover { transform: translateY(-1px); }
+}
