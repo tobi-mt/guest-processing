@@ -12935,6 +12935,23 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Invalid amplification link"})
             return
 
+        if request_path == "/newsletter/confirm":
+            token = (self._query_params(self.path).get("token") or "").strip()
+            html_body = (
+                '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Confirm subscription</title>'
+                '<style>body{margin:0;background:#f4efe9;color:#241b18;font-family:Arial,sans-serif}'
+                'main{max-width:560px;margin:48px auto;padding:32px;background:#fffaf3;border-radius:18px}'
+                'button{background:#b53b0b;color:#fff;border:0;border-radius:999px;padding:12px 22px;font-weight:700}</style>'
+                '</head><body><main><h1>Confirm your Mirror Talk newsletter subscription</h1>'
+                '<p>Click below to confirm that you want to receive Mirror Talk updates by email.</p>'
+                '<form method="post" action="/newsletter/confirm">'
+                f'<input type="hidden" name="token" value="{html_escape(token)}">'
+                '<button type="submit">Confirm subscription</button></form></main></body></html>'
+            )
+            self._send_html(HTTPStatus.OK, html_body)
+            return
+
         if request_path == "/newsletter/unsubscribe":
             token = (self._query_params(self.path).get("token") or "").strip()
             try:
@@ -14841,27 +14858,25 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     cta_arm=cta_arm,
                     platform=source_platform,
                 )
-                if result.get("new") and cta_arm:
+                confirmation_token = _normalize_text(result.pop("confirmation_token", ""))
+                if result.get("status") == "pending_confirmation" and confirmation_token:
+                    confirm_url = (
+                        f"{self.service._public_base_url()}/newsletter/confirm?"
+                        + urlencode({"token": confirmation_token})
+                    )
                     try:
-                        self.service.growth_loops.record_signal(
-                            domain="social",
-                            entity_type="newsletter_signup",
-                            entity_id=episode_id or None,
-                            metric="email_subscribers_gained",
-                            value=1,
-                            arm=cta_arm,
-                            source="newsletter",
-                            meta={
-                                "measured": True,
-                                "cta_arm": cta_arm,
-                                "source_platform": source_platform,
-                                "episode_id": episode_id,
-                                "campaign": campaign,
-                                "dedupe_key": f"newsletter-signup:{visitor_hash}:{campaign}:{cta_arm}:{episode_id}",
-                            },
-                        )
+                        email_manager = self.service._build_email_manager()
+                        if email_manager.is_configured():
+                            email_manager.send_email(
+                                _normalize_text(payload.get("email")),
+                                "Confirm your Mirror Talk newsletter subscription",
+                                "Please confirm that you want to receive Mirror Talk updates by email.\n\n"
+                                f"Confirm your subscription: {confirm_url}\n\n"
+                                "If you did not request this, you can ignore this email and you will not be subscribed.",
+                                idempotency_key=f"newsletter-double-opt-in:{hashlib.sha256(confirmation_token.encode()).hexdigest()[:24]}",
+                            )
                     except Exception:
-                        logger.exception("Newsletter signup experiment signal could not be recorded")
+                        logger.exception("Newsletter confirmation email could not be sent")
             except (ValueError, WebInterfaceError, UnicodeDecodeError):
                 if is_form and episode_id > 0:
                     self._redirect(
@@ -14872,10 +14887,58 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 return
             if is_form and episode_id > 0:
                 self._redirect(
-                    f"/listen/{episode_id}?subscribed=1", visitor_cookie=new_cookie
+                    f"/listen/{episode_id}?subscribed=pending", visitor_cookie=new_cookie
                 )
             else:
                 self._send_json(HTTPStatus.CREATED, result)
+            return
+
+        if urlsplit(self.path).path == "/newsletter/confirm":
+            content_type = str(self.headers.get("Content-Type") or "").lower()
+            payload = {}
+            try:
+                if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                    except (TypeError, ValueError):
+                        length = 0
+                    if length <= 0 or length > 10_000:
+                        raise WebInterfaceError("Invalid confirmation request.")
+                    if "multipart/form-data" in content_type:
+                        payload, _files = self._read_multipart_form_data()
+                    else:
+                        parsed = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+                        payload = {key: values[0] if values else "" for key, values in parsed.items()}
+                else:
+                    payload = self._read_json_payload(max_bytes=10_000)
+                token = str(payload.get("token") or self._query_params(self.path).get("token") or "").strip()
+                result = self.service.funnel.confirm_subscription(token)
+                if result.get("new") and result.get("cta_arm"):
+                    try:
+                        self.service.growth_loops.record_signal(
+                            domain="social", entity_type="newsletter_signup",
+                            entity_id=int(result.get("episode_id") or 0) or None,
+                            metric="email_subscribers_gained", value=1, arm=str(result["cta_arm"]),
+                            source="newsletter",
+                            meta={
+                                "measured": True, "cta_arm": result["cta_arm"],
+                                "source_platform": result.get("source_platform") or "email",
+                                "episode_id": result.get("episode_id") or 0,
+                                "campaign": result.get("campaign") or "newsletter",
+                                "double_opt_in": True,
+                                "dedupe_key": f"newsletter-confirmed-signup:{result.get('email')}:{result.get('campaign')}:{result.get('cta_arm')}",
+                            },
+                        )
+                    except Exception:
+                        logger.exception("Confirmed newsletter signup signal could not be recorded")
+            except (ValueError, WebInterfaceError, UnicodeDecodeError) as exc:
+                self._send_html(HTTPStatus.BAD_REQUEST, self._newsletter_unsubscribe_html(error=str(exc) or "This confirmation link is invalid or has expired."))
+                return
+            episode_id = int(result.get("episode_id") or 0)
+            if episode_id > 0:
+                self._redirect(f"/listen/{episode_id}?subscribed=1")
+            else:
+                self._send_html(HTTPStatus.OK, self._newsletter_unsubscribe_html(message="Your subscription is confirmed."))
             return
 
         if urlsplit(self.path).path == "/newsletter/unsubscribe":

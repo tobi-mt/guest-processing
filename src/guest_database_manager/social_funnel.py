@@ -188,65 +188,118 @@ class FunnelStore:
         if resolved_cta_arm not in {"listen_only", "subscribe_alerts"}:
             resolved_cta_arm = ""
         resolved_platform = plain_line(platform).lower()[:40] or "email"
-        created = False
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
             existing = conn.execute(
                 "SELECT id, status FROM newsletter_subscribers WHERE normalized_email = ?",
                 (normalized,),
             ).fetchone()
             if existing:
-                if str(existing[1] or "").strip().lower() == "unsubscribed":
-                    # An unauthenticated public form must never reverse an explicit
-                    # unsubscribe. Re-subscription requires an authenticated/verified flow.
-                    count = int(conn.execute(
-                        "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'subscribed'"
-                    ).fetchone()[0])
-                    return {"status": "unsubscribed", "new": False, "subscriber_count": count}
+                if str(existing["status"] or "").strip().lower() == "unsubscribed":
+                    return {"status": "unsubscribed", "new": False}
+                if str(existing["status"] or "").strip().lower() == "subscribed":
+                    return {"status": "already_subscribed", "new": False}
+            conn.execute(
+                "UPDATE newsletter_confirmations SET status = 'expired' WHERE normalized_email = ? AND status = 'pending'",
+                (normalized,),
+            )
+            conn.execute(
+                """INSERT INTO newsletter_confirmations
+                   (token_hash, email, normalized_email, name, source, visitor_hash, episode_id,
+                    campaign, cta_arm, platform, status, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', datetime('now', '+24 hours'))""",
+                (
+                    token_hash, address[:254], normalized, subscriber_name,
+                    plain_line(source)[:80] or "listen-page", plain_line(visitor_hash)[:64],
+                    int(episode_id) if episode_id else None, resolved_campaign,
+                    resolved_cta_arm, resolved_platform,
+                ),
+            )
+            conn.commit()
+        return {"status": "pending_confirmation", "new": False, "confirmation_token": token}
+
+    def confirm_subscription(self, token: str) -> Dict[str, Any]:
+        """Consume one-time confirmation token and only then create/activate the subscriber."""
+        normalized_token = plain_line(token)
+        if len(normalized_token) < 20:
+            raise ValueError("This confirmation link is invalid or incomplete.")
+        token_hash = hashlib.sha256(normalized_token.encode("utf-8")).hexdigest()
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            confirmation = conn.execute(
+                "SELECT * FROM newsletter_confirmations WHERE token_hash = ?", (token_hash,)
+            ).fetchone()
+            if not confirmation:
+                raise ValueError("This confirmation link is invalid or has expired.")
+            if confirmation["status"] == "confirmed":
+                return {"status": "already_confirmed", "new": False}
+            if confirmation["status"] != "pending" or str(confirmation["expires_at"] or "") <= datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"):
+                conn.execute("UPDATE newsletter_confirmations SET status = 'expired' WHERE id = ?", (int(confirmation["id"]),))
+                conn.commit()
+                raise ValueError("This confirmation link has expired. Please request a fresh one.")
+            existing = conn.execute(
+                "SELECT id, status FROM newsletter_subscribers WHERE normalized_email = ?",
+                (confirmation["normalized_email"],),
+            ).fetchone()
+            created = False
+            if existing:
+                if str(existing["status"] or "").lower() == "unsubscribed":
+                    conn.execute("UPDATE newsletter_confirmations SET status = 'expired' WHERE id = ?", (int(confirmation["id"]),))
+                    conn.commit()
+                    raise ValueError("This address is unsubscribed and cannot be re-subscribed from a public form.")
+                subscriber_id = int(existing["id"])
                 conn.execute(
                     """UPDATE newsletter_subscribers
                        SET email = ?, name = CASE WHEN ? != '' THEN ? ELSE name END,
-                           source = ?, updated_at = CURRENT_TIMESTAMP
-                       WHERE id = ?""",
-                    (address[:254], subscriber_name, subscriber_name, plain_line(source)[:80], int(existing[0])),
+                           source = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?""",
+                    (confirmation["email"], confirmation["name"], confirmation["name"], confirmation["source"], subscriber_id),
                 )
-                created = False
             else:
-                conn.execute(
+                cursor = conn.execute(
                     """INSERT INTO newsletter_subscribers
                        (email, normalized_email, name, source, status, consent_basis, visitor_hash)
-                       VALUES (?, ?, ?, ?, 'subscribed', 'explicit_opt_in', ?)""",
+                       VALUES (?, ?, ?, ?, 'subscribed', 'double_opt_in', ?)""",
                     (
-                        address[:254], normalized, subscriber_name,
-                        plain_line(source)[:80] or "listen-page", plain_line(visitor_hash)[:64],
+                        confirmation["email"], confirmation["normalized_email"], confirmation["name"],
+                        confirmation["source"], confirmation["visitor_hash"],
                     ),
                 )
+                subscriber_id = int(cursor.lastrowid)
                 created = True
+            conn.execute(
+                """UPDATE newsletter_confirmations
+                   SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP, subscriber_id = ? WHERE id = ?""",
+                (subscriber_id, int(confirmation["id"])),
+            )
             signup_meta = {
-                "source": plain_line(source)[:80],
-                "source_platform": resolved_platform,
+                "source": confirmation["source"],
+                "source_platform": confirmation["platform"],
                 "subscriber_new": created,
-                "email_domain": normalized.split("@", 1)[-1],
+                "email_domain": confirmation["normalized_email"].split("@", 1)[-1],
+                "double_opt_in": True,
             }
-            if resolved_cta_arm:
-                signup_meta["cta_arm"] = resolved_cta_arm
+            if confirmation["cta_arm"]:
+                signup_meta["cta_arm"] = confirmation["cta_arm"]
             conn.execute(
                 """INSERT INTO funnel_events
                    (event_type, episode_id, platform, campaign, target, visitor_hash,
                     is_bot, is_unique, metadata_json)
                    VALUES ('email_signup', ?, ?, ?, 'listen-page', ?, 0, ?, ?)""",
                 (
-                    int(episode_id) if episode_id else None,
-                    resolved_platform,
-                    resolved_campaign,
-                    plain_line(visitor_hash)[:64], 1 if created else 0,
+                    int(confirmation["episode_id"]) if confirmation["episode_id"] else None,
+                    confirmation["platform"], confirmation["campaign"],
+                    confirmation["visitor_hash"], 1 if created else 0,
                     json.dumps(signup_meta, ensure_ascii=False),
                 ),
             )
-            count = int(conn.execute(
-                "SELECT COUNT(*) FROM newsletter_subscribers WHERE status = 'subscribed'"
-            ).fetchone()[0])
             conn.commit()
-        return {"status": "subscribed", "new": created, "subscriber_count": count}
+        return {
+            "status": "confirmed", "new": created, "email": confirmation["email"], "name": confirmation["name"],
+            "episode_id": int(confirmation["episode_id"] or 0), "campaign": confirmation["campaign"],
+            "cta_arm": confirmation["cta_arm"], "source_platform": confirmation["platform"],
+        }
 
     def summary(self) -> Dict[str, Any]:
         with connect_database(self.db_path) as conn:

@@ -76,15 +76,21 @@ def test_owned_funnel_filters_bots_dedupes_clicks_and_records_signup(temp_db):
             timeout=10,
         )
         assert signup.status_code == 302
-        assert "subscribed=1" in signup.headers["Location"]
+        assert "subscribed=pending" in signup.headers["Location"]
         duplicate = session.post(
             f"{base_url}/api/newsletter/subscribe",
             json={"email": "listener@example.com", "episode_id": episode["id"]},
             timeout=10,
         )
         assert duplicate.status_code == 201
-        assert duplicate.json()["new"] is False
-        assert duplicate.json()["subscriber_count"] == 1
+        assert duplicate.json()["status"] == "pending_confirmation"
+        # Simulate the guest clicking the emailed confirmation link.
+        pending = service.funnel.subscribe(
+            email="listener@example.com", name="Alex", episode_id=episode["id"],
+            source="listen-page", visitor_hash="listener-visitor",
+        )
+        confirmed = service.funnel.confirm_subscription(pending["confirmation_token"])
+        assert confirmed["status"] == "confirmed" and confirmed["new"] is True
 
         follow = session.get(
             f"{base_url}/go",
@@ -326,7 +332,19 @@ def test_cta_experiment_arm_applies_variant_and_attributes_email_signup(temp_db,
             timeout=10,
         )
         assert signup.status_code == 302
-        assert "subscribed=1" in signup.headers["Location"]
+        assert "subscribed=pending" in signup.headers["Location"]
+        pending = service.funnel.subscribe(
+            email="cta-listener@example.com", name="CTA Listener", episode_id=episode["id"],
+            source="listen-page", campaign=f"amplify_episode_{episode['id']}",
+            cta_arm="subscribe_alerts", platform="linkedin", visitor_hash="cta-visitor",
+        )
+        confirm = session.post(
+            f"{base_url}/newsletter/confirm",
+            data={"token": pending["confirmation_token"]},
+            allow_redirects=False, timeout=10,
+        )
+        assert confirm.status_code == 302
+        assert "subscribed=1" in confirm.headers["Location"]
 
     with temp_db._connect() as conn:
         conn.row_factory = sqlite3.Row

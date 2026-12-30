@@ -3206,6 +3206,32 @@ class SchemaManager:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_experiment_evaluations_key ON experiment_evaluations(experiment_key, window, platform)")
 
     @staticmethod
+    def _migration_087_newsletter_double_opt_in(conn: sqlite3.Connection) -> None:
+        """Store expiring one-time confirmation tokens for newsletter double opt-in."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS newsletter_confirmations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_hash TEXT NOT NULL UNIQUE,
+                email TEXT NOT NULL,
+                normalized_email TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'listen-page',
+                visitor_hash TEXT NOT NULL DEFAULT '',
+                episode_id INTEGER,
+                campaign TEXT NOT NULL DEFAULT 'newsletter',
+                cta_arm TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT 'email',
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'confirmed', 'expired')),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP NOT NULL,
+                confirmed_at TIMESTAMP,
+                subscriber_id INTEGER
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_newsletter_confirmations_email ON newsletter_confirmations(normalized_email, status)")
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3297,6 +3323,7 @@ class SchemaManager:
             (84, "booking_closed_periods", SchemaManager._migration_084_booking_closed_periods),
             (85, "persisted_worker_health", SchemaManager._migration_085_persisted_worker_health),
             (86, "experiment_registry", SchemaManager._migration_086_experiment_registry),
+            (87, "newsletter_double_opt_in", SchemaManager._migration_087_newsletter_double_opt_in),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:
