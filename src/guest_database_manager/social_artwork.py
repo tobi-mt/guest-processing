@@ -2019,3 +2019,27 @@ def render_carousel_pngs(copy: Dict[str, Any], platform: str = "instagram") -> l
         png = _cached_png(key, platform, spec["kind"], index, total)
         results.append({**spec, "png": png})
     return results
+
+
+def render_carousel_slide_png(
+    copy: Dict[str, Any], platform: str = "instagram", index: int = 0
+) -> Dict[str, Any]:
+    """Render only one carousel slide so public media requests stay fast."""
+    platform = (platform or "instagram").strip().lower()
+    if platform not in PLATFORM_SIZES:
+        platform = "instagram"
+    specs = carousel_specs(copy, platform)
+    wanted = int(index)
+    for spec in specs:
+        if int(spec["index"]) != wanted:
+            continue
+        total = int(spec["total"])
+        png = _cached_png(_copy_key(copy), platform, spec["kind"], wanted, total)
+        return {**spec, "png": png}
+    raise IndexError("Carousel slide index is out of range.")
+
+
+def carousel_slide_cache_token(copy: Dict[str, Any], platform: str, index: int) -> str:
+    """Stable content digest for disk-caching a rendered carousel slide."""
+    payload = repr((_copy_key(copy), str(platform or "instagram").strip().lower(), int(index)))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]

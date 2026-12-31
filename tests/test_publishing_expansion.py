@@ -976,6 +976,77 @@ def test_buffer_instagram_channel_matches_exact_user_id_and_posts_reel(monkeypat
     assert "Connect @unknown" in str(excinfo.value)
 
 
+def test_instagram_carousel_media_failure_retries_then_falls_back_to_single_image(temp_db, monkeypatch):
+    import pytest
+
+    from guest_database_manager.social_providers import PublisherError
+    from guest_database_manager.web_interface import GuestWebService
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_TOKEN_KEY", "ig-carousel-retry-key")
+    service = GuestWebService(temp_db.db_path)
+    slides = [
+        {"index": 0, "alt_text": "Cover", "png": b"cover"},
+        {"index": 1, "alt_text": "Point", "png": b"point"},
+    ]
+    attempts = []
+
+    class FakePublisher:
+        def publish_images(self, *, image_urls, caption, alt_texts=None):
+            attempts.append(list(image_urls))
+            if len(attempts) == 1:
+                raise PublisherError(
+                    "Instagram rejected carousel image 1 (HTTP 400): Only photo or video can be accepted as media type.; "
+                    "Die Mediendatei konnte nicht von dieser URI abgerufen werden."
+                )
+            if len(attempts) == 2:
+                raise PublisherError("Instagram rejected carousel image 1 (HTTP 400).")
+            return {"provider": "instagram", "provider_post_id": "single-1", "provider_permalink": ""}
+
+    generated = {"count": 0}
+
+    def urls_factory():
+        generated["count"] += 1
+        return [f"https://go.mirrortalkpodcast.com/slide-{generated['count']}-{i}.jpg" for i in range(len(slides))]
+
+    monkeypatch.setattr(service, "_buffer_social_client", lambda: None)
+    result = service._publish_instagram_with_fallback(
+        FakePublisher(),
+        urls_factory=urls_factory,
+        caption="Caption",
+        alt_texts=["Cover", "Point"],
+        slides=slides,
+        target={"id": None, "credentials": {}},
+    )
+    assert result["provider_post_id"] == "single-1"
+    assert len(attempts) == 3
+    assert len(attempts[0]) == 2
+    assert len(attempts[1]) == 2
+    assert attempts[0] != attempts[1]
+    assert len(attempts[2]) == 1
+    assert generated["count"] == 3
+
+    attempts.clear()
+    class AlwaysFail:
+        def publish_images(self, *, image_urls, caption, alt_texts=None):
+            attempts.append(list(image_urls))
+            raise PublisherError(f"Instagram rejected carousel image 1 (HTTP 400): {image_urls}")
+
+    with pytest.raises(PublisherError) as excinfo:
+        service._publish_instagram_with_fallback(
+            AlwaysFail(),
+            urls_factory=urls_factory,
+            caption="Caption",
+            alt_texts=["Cover", "Point"],
+            slides=slides,
+            target={"id": None, "credentials": {}},
+        )
+    message = str(excinfo.value)
+    assert "Direct carousel failed" in message
+    assert "Fresh-URL carousel retry failed" in message
+    assert "Single-image fallback failed" in message
+    assert len(attempts) == 3
+
+
 def test_direct_instagram_image_publish_falls_back_to_exact_buffer_channel(temp_db, monkeypatch):
     from guest_database_manager.social_providers import InstagramPublisher, PublisherError
     from guest_database_manager.web_interface import GuestWebService

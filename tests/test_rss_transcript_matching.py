@@ -220,3 +220,42 @@ def test_reassigned_imported_feed_item_fills_the_newly_linked_missing_episode(mo
     result = reconciler.reconcile(actor="rss-release-automation", payload=feed, apply_lifecycle=True)
     assert result["transcript_imports"] == 1
     assert temp_db.get_episode_by_id(missing_id)["transcript_text"] == "Re-fetched transcript for the reassigned episode."
+
+
+def test_shared_release_day_coguest_records_link_to_one_canonical_episode(temp_db):
+    first_id, _ = temp_db.upsert_episode({
+        "guest_name": "Ruth Ajibodu",
+        "guest_email": "ruth@example.com",
+        "episode_title": "The Ajibodus: Actively Developing",
+        "published_title": "The Ajibodus: Actively Developing",
+        "release_status": "released",
+        "release_date": "2021-01-12",
+        "production_status": "released",
+        "promotion_status": "released",
+        "source_type": "released_archive",
+        "transcript_text": "Shared co-guest episode transcript.",
+    })
+    second_id, _ = temp_db.upsert_episode({
+        "guest_name": "Praise Ajibodu",
+        "guest_email": "praise@example.com",
+        "episode_title": "The Ajibodus: Actively Developing",
+        "published_title": "The Ajibodus: Actively Developing",
+        "release_status": "released",
+        "release_date": "2021-01-12T10:00:00Z",
+        "production_status": "released",
+        "promotion_status": "released",
+        "source_type": "released_archive",
+        "transcript_text": "Shared co-guest episode transcript.",
+    })
+    feed = FEED_HEADER + """
+      <item><guid>ajibodus</guid><title>The Ajibodus: Actively Developing</title>
+        <pubDate>Tue, 12 Jan 2021 10:00:00 GMT</pubDate>
+      </item>
+    """ + FEED_FOOTER
+    preview = RSSReleaseReconciler(
+        temp_db.db_path, feed_url="https://example.com/feed.xml"
+    ).preview(feed)
+    match = preview["matches"][0]
+    assert match["status"] == "auto_linked"
+    assert match["episode_id"] == min(first_id, second_id)
+    assert preview["counts"] == {"auto_linked": 1}

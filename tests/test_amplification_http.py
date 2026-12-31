@@ -189,6 +189,12 @@ def test_amplification_carousel_endpoints_and_signed_media_links(monkeypatch, te
         assert jpeg_response.content[:2] == b"\xff\xd8"
         assert Image.open(BytesIO(jpeg_response.content)).size == (1080, 1350)
 
+        head_response = requests.head(f"{base_url}{signed_jpeg}", timeout=10)
+        assert head_response.status_code == 200
+        assert head_response.headers["Content-Type"].startswith("image/jpeg")
+        assert int(head_response.headers["Content-Length"]) == len(jpeg_response.content)
+        assert head_response.content == b""
+
         anonymous = requests.get(
             f"{base_url}/api/amplification/{episode['id']}/carousel?platform=instagram",
             timeout=10,

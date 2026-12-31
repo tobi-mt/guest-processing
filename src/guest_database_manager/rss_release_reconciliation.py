@@ -578,6 +578,20 @@ class RSSReleaseReconciler:
                 ]
                 if len(missing_transcript) == 1:
                     candidates = missing_transcript
+                elif not missing_transcript:
+                    # Co-guest or multi-record releases can share one title and
+                    # publication day while carrying the same episode transcript.
+                    # They represent one feed episode; pick the oldest record as
+                    # the canonical link instead of blocking every run.
+                    def _shared_release_record(episode_id: int) -> bool:
+                        episode = by_id[episode_id]
+                        if str(episode.get("release_status") or "").strip().casefold() != "released":
+                            return False
+                        distance = _date_distance_days(item.published_at, episode.get("release_date"))
+                        return distance is not None and distance <= 1
+
+                    if all(_shared_release_record(episode_id) for episode_id in candidates):
+                        candidates = [min(candidates)]
 
             status = "unmatched"
             reason = "No unique title candidate"

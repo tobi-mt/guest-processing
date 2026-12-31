@@ -534,6 +534,10 @@ class WordPressPublisher:
                     "content": content_html,
                     "excerpt": excerpt,
                     "status": status,
+                    # Disable Jetpack Publicize for this post: Mirror Talk
+                    # Publisher already shares the episode to every connected
+                    # network, so Jetpack sharing would create duplicates.
+                    "meta": {"jetpack_publicize_feature_enabled": False},
                 },
                 timeout=60,
             )
@@ -562,7 +566,12 @@ class WordPressPublisher:
             response = requests.post(
                 f"{self.base_url}/wp-json/wp/v2/posts",
                 auth=(self.username, self.app_password),
-                json={"title": (title or "Mirror Talk")[:200], "content": content, "status": "publish"},
+                json={
+                    "title": (title or "Mirror Talk")[:200],
+                    "content": content,
+                    "status": "publish",
+                    "meta": {"jetpack_publicize_feature_enabled": False},
+                },
                 timeout=30,
             )
         except requests.RequestException as exc:

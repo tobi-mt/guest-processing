@@ -2,12 +2,14 @@ from guest_database_manager.content_amplification import ContentAmplification
 from guest_database_manager.first_party_publisher import WordPressPublisher
 
 
-def test_auto_publish_platforms_exclude_wordpress_to_prevent_jetpack_duplicates(monkeypatch):
+def test_auto_publish_platforms_include_wordpress_with_operator_kill_switch(monkeypatch):
     monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_PLATFORMS", "mastodon,wordpress,linkedin")
     monkeypatch.delenv("MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", raising=False)
     settings = ContentAmplification.autopublish_settings()
-    assert "wordpress" not in settings["allowed_platforms"]
+    assert "wordpress" in settings["allowed_platforms"]
     assert "mastodon" in settings["allowed_platforms"]
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", "false")
+    assert "wordpress" not in ContentAmplification.autopublish_settings()["allowed_platforms"]
     monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", "true")
     assert "wordpress" in ContentAmplification.autopublish_settings()["allowed_platforms"]
 
@@ -40,6 +42,7 @@ def test_wordpress_gallery_excerpt_does_not_cut_mid_word_or_repeat_title(monkeyp
     assert excerpt.endswith("…")
     assert "belie…" not in excerpt
     assert not excerpt.casefold().startswith(title.casefold())
+    assert captured["meta"] == {"jetpack_publicize_feature_enabled": False}
 
 
 def test_social_pack_waits_six_hours_after_recent_wordpress_post(temp_db):

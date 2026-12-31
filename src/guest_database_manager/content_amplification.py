@@ -22,7 +22,8 @@ import time
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from PIL import ImageDraw
+from PIL import Image, ImageDraw
+from io import BytesIO
 
 from guest_database_manager.algorithm_playbook import preflight_package
 from guest_database_manager.autonomous_publisher import preflight_post
@@ -54,10 +55,12 @@ from guest_database_manager.social_funnel import canonical_spotify_episode_url
 from guest_database_manager.social_artwork import (
     PLATFORM_SIZES,
     THEMES,
+    carousel_slide_cache_token,
     carousel_specs,
     reflection_question,
     render_card_png,
     render_carousel_pngs,
+    render_carousel_slide_png,
     select_theme,
 )
 from guest_database_manager.social_ai import (
@@ -1083,6 +1086,112 @@ class ContentAmplification:
         copy = self._artwork_copy(record, experiment=experiment)
         return render_carousel_pngs(copy, self._normalize_platform(platform))
 
+    def _carousel_cache_dir(self) -> Path:
+        configured = os.environ.get("MIRROR_TALK_SOCIAL_MEDIA_DIR", "").strip()
+        root = Path(configured) if configured else Path(self.db_path).parent / "social_media"
+        return root / "carousel_cache"
+
+    def carousel_slide_bytes(
+        self, episode_id: int, platform: str = "instagram", index: int = 0, *,
+        experiment: Optional[Dict[str, Any]] = None, jpeg: bool = False,
+    ) -> bytes:
+        """Render (and disk-cache) one carousel slide for a public media fetch.
+
+        Meta's image crawler abandons slow URLs, so slide requests must never
+        render the whole carousel from scratch. The rendered bytes are cached
+        under a content-addressed key on the app volume.
+        """
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        normalized = self._normalize_platform(platform)
+        copy = self._artwork_copy(record, experiment=experiment)
+        slide_index = int(index)
+        token = carousel_slide_cache_token(copy, normalized, slide_index)
+        extension = "jpg" if jpeg else "png"
+        cache_dir = self._carousel_cache_dir()
+        cache_path = cache_dir / f"{token}.{extension}"
+        try:
+            if cache_path.is_file() and cache_path.stat().st_size > 0:
+                return cache_path.read_bytes()
+        except OSError:
+            pass
+        slide = render_carousel_slide_png(copy, normalized, slide_index)
+        png = slide["png"]
+        if jpeg:
+            image = Image.open(BytesIO(png)).convert("RGB")
+            output = BytesIO()
+            image.save(output, format="JPEG", quality=92, optimize=True)
+            payload = output.getvalue()
+        else:
+            payload = png
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            temporary = cache_dir / f".{cache_path.name}.{os.getpid()}.{secrets.token_hex(4)}.part"
+            temporary.write_bytes(payload)
+            temporary.replace(cache_path)
+            cutoff = time.time() - 30 * 24 * 3600
+            for old in cache_dir.glob("*.*"):
+                try:
+                    if old.stat().st_mtime < cutoff:
+                        old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return payload
+
+    def prime_carousel_slides(
+        self, episode_id: int, platform: str, slides: list[Dict[str, Any]], *,
+        experiment: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Write already-rendered slides to the media cache as fast JPEGs."""
+        record = self.episode_record(episode_id)
+        if not record:
+            return 0
+        normalized = self._normalize_platform(platform)
+        copy = self._artwork_copy(record, experiment=experiment)
+        cache_dir = self._carousel_cache_dir()
+        written = 0
+        for slide in slides or []:
+            try:
+                index = int(slide.get("index", 0))
+                png = slide.get("png") or b""
+                if not png:
+                    continue
+                token = carousel_slide_cache_token(copy, normalized, index)
+                image = Image.open(BytesIO(png)).convert("RGB")
+                output = BytesIO()
+                image.save(output, format="JPEG", quality=92, optimize=True)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                target = cache_dir / f"{token}.jpg"
+                temporary = cache_dir / f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.part"
+                temporary.write_bytes(output.getvalue())
+                temporary.replace(target)
+                written += 1
+            except Exception:
+                continue
+        return written
+
+    def prewarm_carousel_slides(
+        self, episode_id: int, platform: str = "instagram", *,
+        experiment: Optional[Dict[str, Any]] = None, jpeg: bool = False,
+    ) -> int:
+        """Write every slide for an episode to the fast media cache before publishing."""
+        record = self.episode_record(episode_id)
+        if not record:
+            raise ValueError("Episode not found.")
+        normalized = self._normalize_platform(platform)
+        copy = self._artwork_copy(record, experiment=experiment)
+        count = 0
+        for spec in carousel_specs(copy, normalized):
+            self.carousel_slide_bytes(
+                episode_id, normalized, int(spec["index"]),
+                experiment=experiment, jpeg=jpeg,
+            )
+            count += 1
+        return count
+
     def publish_slides(
         self, episode_id: int, platform: str = "instagram",
         experiment: Optional[Dict[str, Any]] = None,
@@ -1318,11 +1427,14 @@ class ContentAmplification:
                 "flipboard", "telegram", "discord",
             }
         ]
-        # WordPress promo posts trigger Jetpack Publicize, which then cross-posts
-        # the same episode to Mastodon/other networks and duplicates our cleaner
-        # Mirror Talk Publisher posts. Keep WordPress promo posts out of the
-        # automatic pack unless explicitly opted in by an operator.
-        if os.environ.get("MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", "false").strip().lower() not in {"1", "true", "yes", "on"}:
+        # WordPress promo posts are enabled by default. Jetpack Publicize is
+        # disabled per post in WordPressPublisher, so Jetpack no longer
+        # cross-posts duplicates to social networks; this flag remains an
+        # explicit operator kill switch.
+        wordpress_promo_enabled = os.environ.get(
+            "MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", "true"
+        ).strip().lower() not in {"0", "false", "no", "off"}
+        if not wordpress_promo_enabled:
             platforms = [item for item in platforms if item != "wordpress"]
         try:
             min_score = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_MIN_SCORE", "85")))
@@ -2461,6 +2573,28 @@ class ContentAmplification:
                 "skipped": len(skipped),
             },
         }
+
+    def requeue_missed_posts(self, *, limit: int = 1000) -> Dict[str, Any]:
+        """Requeue every failed post and every stale held/step-up queued post."""
+        failed_result = self.retry_failed_posts(limit=limit)
+
+        def write() -> int:
+            with connect_database(self.db_path) as conn:
+                cursor = conn.execute(
+                    """UPDATE amplification_posts
+                       SET next_attempt_at = CURRENT_TIMESTAMP, last_error = '',
+                           provider_status = ''
+                       WHERE status = 'queued'
+                         AND (provider_status IN ('HELD', 'STEP_UP')
+                              OR last_error LIKE 'Holding %')"""
+                )
+                conn.commit()
+                return int(cursor.rowcount or 0)
+
+        requeued_blocked = int(_retry_locked(write) or 0)
+        counts = dict(failed_result.get("counts") or {})
+        counts["requeued_blocked"] = requeued_blocked
+        return {**failed_result, "counts": counts}
 
     def publish_status(self) -> Dict[str, Any]:
         """Return queue counts and recent publishing attempts for operators."""

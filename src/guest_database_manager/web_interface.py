@@ -29,7 +29,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, StringIO
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -1344,6 +1344,18 @@ class GuestWebService:
         )
         return result
 
+    def requeue_missed_amplification_posts(self, *, actor: str = "") -> Dict[str, Any]:
+        """Requeue every failed post and stale held/step-up post."""
+        result = self.content_amplification.requeue_missed_posts()
+        logger.info(
+            "Amplification missed-post requeue requested by %s: requeued=%s cancelled=%s blocked=%s",
+            actor or "operator",
+            result.get("counts", {}).get("requeued", 0),
+            result.get("counts", {}).get("cancelled", 0),
+            result.get("counts", {}).get("requeued_blocked", 0),
+        )
+        return result
+
     def _bundle_social_client(self) -> Optional[BundleSocialClient]:
         enabled = os.environ.get("MIRROR_TALK_BUNDLE_SOCIAL_ENABLED", "true").strip().lower()
         if enabled in {"0", "false", "no", "off", "disabled"}:
@@ -1530,12 +1542,23 @@ class GuestWebService:
                     return candidate[:limit].rstrip() or "Mirror Talk"
             return "Mirror Talk"
 
-        instagram_urls = (
-            [
-                f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
+        if platform in {"instagram", "threads"}:
+            # Meta's image crawler abandons slow URLs. Write the already-rendered
+            # JPEG slides to disk before asking Instagram/Threads to download them.
+            try:
+                self.content_amplification.prime_carousel_slides(
+                    episode_id, platform, slides, experiment=experiment,
+                )
+            except Exception:
+                logger.exception("Carousel slide prewarm failed for episode %s", episode_id)
+
+        def instagram_urls() -> list[str]:
+            if platform != "instagram":
+                return []
+            return [
+                f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, 'instagram', int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
                 for slide in slides
-            ] if platform == "instagram" else []
-        )
+            ]
         youtube_video = b""
         if platform == "youtube":
             youtube_video = self._render_platform_short_video(episode_id, "youtube", slides)
@@ -1598,25 +1621,14 @@ class GuestWebService:
                         images=[slide["png"] for slide in slides], caption=body, alt_texts=alt_texts
                     )
                 elif platform == "instagram":
-                    try:
-                        result = InstagramPublisher(creds).publish_images(
-                            image_urls=instagram_urls, caption=body, alt_texts=alt_texts
-                        )
-                    except PublisherError as direct_exc:
-                        buffer_client = self._buffer_social_client()
-                        if buffer_client is None:
-                            raise
-                        try:
-                            result = self._publish_instagram_via_buffer(
-                                buffer_client,
-                                target,
-                                caption=body,
-                                images=[slide["png"] for slide in slides],
-                            )
-                        except PublisherError as buffer_exc:
-                            raise PublisherError(
-                                f"{direct_exc}; Buffer fallback: {buffer_exc}"
-                            ) from direct_exc
+                    result = self._publish_instagram_with_fallback(
+                        InstagramPublisher(creds),
+                        urls_factory=instagram_urls,
+                        caption=body,
+                        alt_texts=alt_texts,
+                        slides=slides,
+                        target=target,
+                    )
                 elif platform == "threads":
                     urls = [
                         f"{self._public_base_url()}{self.social_media.signed_carousel_path(episode_id, platform, int(slide['index']), ttl_seconds=24 * 60 * 60, jpeg=True)}"
@@ -2051,13 +2063,11 @@ class GuestWebService:
                             provider_permalink = ""
                             platform = str(post.get("platform") or "").lower()
                             if platform == "wordpress" and os.environ.get(
-                                "MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", "false"
-                            ).strip().lower() not in {"1", "true", "yes", "on"}:
-                                # Prevent Jetpack Publicize from duplicating the
-                                # episode on Mastodon and other connected networks.
+                                "MIRROR_TALK_AMPLIFICATION_ENABLE_WORDPRESS_PROMO", "true"
+                            ).strip().lower() in {"0", "false", "no", "off"}:
                                 self.content_amplification.hold_post(
                                     int(post["id"]),
-                                    error="WordPress promo auto-publishing is disabled to prevent Jetpack duplicate shares.",
+                                    error="WordPress promo auto-publishing is disabled by the operator kill switch.",
                                     retry_minutes=1440,
                                 )
                                 continue
@@ -3084,6 +3094,80 @@ class GuestWebService:
         self.social_media.delete_post(post_id)
         if not self.social_studio.clip_has_pending_posts(clip_id):
             self.social_media.delete(clip_id)
+
+    @staticmethod
+    def _instagram_media_fetch_failure(error: Exception) -> bool:
+        """Return True when Instagram could not download or decode our carousel image."""
+        message = str(error or "").casefold()
+        return any(marker in message for marker in (
+            "rejected carousel image",
+            "rejected the image upload",
+            "could not start the image upload",
+            "could not start a carousel image upload",
+            "could not process the image",
+            "did not finish processing the image",
+        ))
+
+    def _publish_instagram_with_fallback(
+        self,
+        publisher: InstagramPublisher,
+        *,
+        urls_factory: Callable[[], list[str]],
+        caption: str,
+        alt_texts: Optional[list[str]],
+        slides: list[Dict[str, Any]],
+        target: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Publish to Instagram with fresh-URL retry, single-cover fallback, then Buffer."""
+        try:
+            return publisher.publish_images(
+                image_urls=urls_factory(), caption=caption, alt_texts=alt_texts,
+            )
+        except PublisherError as direct_exc:
+            if not self._instagram_media_fetch_failure(direct_exc):
+                buffer_client = self._buffer_social_client()
+                if buffer_client is not None:
+                    try:
+                        return self._publish_instagram_via_buffer(
+                            buffer_client,
+                            target,
+                            caption=caption,
+                            images=[slide["png"] for slide in slides],
+                        )
+                    except PublisherError as buffer_exc:
+                        raise PublisherError(
+                            f"{direct_exc}; Buffer fallback: {buffer_exc}"
+                        ) from direct_exc
+                raise
+            first_error = direct_exc
+        errors = [f"Direct carousel failed: {first_error}"]
+        try:
+            return publisher.publish_images(
+                image_urls=urls_factory(), caption=caption, alt_texts=alt_texts,
+            )
+        except PublisherError as retry_exc:
+            errors.append(f"Fresh-URL carousel retry failed: {retry_exc}")
+        if len(slides) > 1:
+            try:
+                return publisher.publish_images(
+                    image_urls=urls_factory()[:1],
+                    caption=caption,
+                    alt_texts=list(alt_texts or [])[:1],
+                )
+            except PublisherError as single_exc:
+                errors.append(f"Single-image fallback failed: {single_exc}")
+        buffer_client = self._buffer_social_client()
+        if buffer_client is not None:
+            try:
+                return self._publish_instagram_via_buffer(
+                    buffer_client,
+                    target,
+                    caption=caption,
+                    images=[slide["png"] for slide in slides],
+                )
+            except PublisherError as buffer_exc:
+                errors.append(f"Buffer fallback: {buffer_exc}")
+        raise PublisherError("; ".join(errors)) from first_error
 
     def _publish_instagram_via_buffer(
         self,
@@ -13270,6 +13354,9 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 request_path.removeprefix("/static/"), head_only=True,
             )
             return
+        if request_path.startswith("/media/"):
+            self._serve_social_media(request_path, head_only=True)
+            return
         if request_path == "/healthz":
             body = b'{"status": "ok", "service": "guest-processing"}'
             self.send_response(HTTPStatus.OK)
@@ -15913,11 +16000,14 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 if str(value).strip()
             ] if isinstance(raw_platforms, list) else []
             actor = str((self._session_claims() or {}).get("sub") or "operator")
-            result = self.service.retry_failed_amplification_posts(
-                post_ids=post_ids or None,
-                platforms=platforms or None,
-                actor=actor,
-            )
+            if payload.get("include_blocked") and not post_ids and not platforms:
+                result = self.service.requeue_missed_amplification_posts(actor=actor)
+            else:
+                result = self.service.retry_failed_amplification_posts(
+                    post_ids=post_ids or None,
+                    platforms=platforms or None,
+                    actor=actor,
+                )
             self._send_json(HTTPStatus.OK, result)
             return
 
@@ -17726,7 +17816,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
 
         return fields, files
 
-    def _serve_social_media(self, request_path: str) -> None:
+    def _serve_social_media(self, request_path: str, *, head_only: bool = False) -> None:
         """Serve a staged clip to a platform through a signed, expiring link."""
         parts = request_path.strip("/").split("/")
         if len(parts) == 8 and parts[1] == "carousel":
@@ -17735,23 +17825,23 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             if not store.verify_carousel(episode_id, platform, index, expires, token, filename):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "This media link is invalid or expired"})
                 return
+            wants_jpeg = filename.lower().endswith((".jpg", ".jpeg"))
             try:
-                slides = self.service.content_amplification.carousel_pngs(int(episode_id), platform)
-                slide = slides[int(index)]
+                payload = self.service.content_amplification.carousel_slide_bytes(
+                    int(episode_id), platform, int(index), jpeg=wants_jpeg,
+                )
             except (ValueError, IndexError):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Media not found"})
                 return
-            if filename.lower().endswith((".jpg", ".jpeg")):
-                try:
-                    image = Image.open(BytesIO(slide["png"])).convert("RGB")
-                    output = BytesIO()
-                    image.save(output, format="JPEG", quality=92, optimize=True)
-                except Exception:
-                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Media could not be encoded"})
-                    return
-                self._send_inline_png(output.getvalue(), filename=filename, content_type="image/jpeg")
+            except Exception:
+                logger.exception("Carousel slide media rendering failed")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Media could not be encoded"})
                 return
-            self._send_inline_png(slide["png"], filename=filename)
+            self._send_inline_png(
+                payload, filename=filename,
+                content_type="image/jpeg" if wants_jpeg else "image/png",
+                head_only=head_only,
+            )
             return
         if len(parts) == 6 and parts[1] == "post":
             _, _, post_id, expires, token, filename = parts
@@ -18170,14 +18260,19 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
 
-    def _send_inline_png(self, payload: bytes, *, filename: str, content_type: str = "image/png") -> None:
+    def _send_inline_png(
+        self, payload: bytes, *, filename: str, content_type: str = "image/png",
+        head_only: bool = False,
+    ) -> None:
         self.send_response(HTTPStatus.OK)
         self._send_cors_headers(self.headers.get("Origin"))
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Disposition", f'inline; filename="{filename}"')
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "private, max-age=300")
+        self.send_header("Cache-Control", "public, max-age=300")
         self.end_headers()
+        if head_only or getattr(self, "command", "GET") == "HEAD":
+            return
         try:
             self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError):

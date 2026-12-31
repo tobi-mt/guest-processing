@@ -146,6 +146,57 @@ def test_retry_failed_posts_dedupes_supersedes_and_fits_x_caption(temp_db):
     assert statuses == {"failed-x-2": "cancelled", "failed-x-3": "cancelled"}
 
 
+def test_requeue_missed_posts_requeues_failed_and_stale_blocked_but_not_future_posts(temp_db):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    amplifier = service.content_amplification
+    episode = service.create_episode({"guest_name": "Missed Guest", "episode_title": "Missed Episode"})
+    episode_id = episode["id"]
+    with temp_db._connect() as conn:
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, idempotency_key, status, attempts,
+                last_error, provider_status)
+               VALUES (?, 'pinterest', ?, 'Failed pin', 'failed-pin', 'failed', 1,
+                       'Pinterest rejected (HTTP 403)', 'ERROR')""",
+            (episode_id, f"amplify_episode_{episode_id}"),
+        )
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, idempotency_key, status, attempts,
+                last_error, provider_status)
+               VALUES (?, 'substack', ?, 'Stale step up', 'stale-substack', 'queued', 1,
+                       'Substack requires a fresh identity confirmation', 'STEP_UP')""",
+            (episode_id, f"amplify_episode_{episode_id}"),
+        )
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, idempotency_key, status, attempts,
+                last_error, provider_status, scheduled_for)
+               VALUES (?, 'instagram', ?, 'Future pack', 'future-ig', 'queued', 0, '', '',
+                       datetime('now', '+12 hours'))""",
+            (episode_id, f"amplify_episode_{episode_id}"),
+        )
+        conn.commit()
+
+    result = service.requeue_missed_amplification_posts(actor="tester")
+    assert result["counts"]["requeued"] == 1
+    assert result["counts"]["requeued_blocked"] == 1
+    with temp_db._connect() as conn:
+        rows = {
+            row[0]: (row[1], row[2], row[3])
+            for row in conn.execute(
+                """SELECT idempotency_key, status, provider_status, next_attempt_at
+                   FROM amplification_posts"""
+            ).fetchall()
+        }
+    assert rows["failed-pin"][0:2] == ("queued", "")
+    assert rows["stale-substack"][0:2] == ("queued", "")
+    assert rows["stale-substack"][2] is not None
+    assert rows["future-ig"][0:2] == ("queued", "")
+
+
 def test_reconciliation_requeues_transient_provider_errors_but_fails_credits(temp_db):
     from guest_database_manager.web_interface import GuestWebService
 

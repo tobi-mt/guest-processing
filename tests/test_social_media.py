@@ -107,6 +107,37 @@ def test_store_rejects_truncated_uploads(tmp_path):
     assert not store.exists(6)
 
 
+def test_carousel_slide_bytes_renders_one_slide_and_reuses_disk_cache(temp_db, monkeypatch, tmp_path):
+    from guest_database_manager.content_amplification import ContentAmplification
+    from guest_database_manager import content_amplification as module
+
+    monkeypatch.setenv("MIRROR_TALK_SOCIAL_MEDIA_DIR", str(tmp_path / "media"))
+    episode_id, _ = temp_db.upsert_episode({
+        "guest_name": "Fast Slide Guest",
+        "episode_title": "Fast slide rendering",
+        "release_status": "released",
+        "production_status": "released",
+    })
+    amplifier = ContentAmplification(temp_db.db_path)
+    calls = []
+
+    def fake_render(copy, platform, index):
+        calls.append((platform, int(index)))
+        from io import BytesIO
+        from PIL import Image
+        output = BytesIO()
+        Image.new("RGB", (40, 50), (10, 20, 30)).save(output, format="PNG")
+        return {"index": int(index), "total": 3, "kind": "point", "label": "", "alt_text": "", "png": output.getvalue()}
+
+    monkeypatch.setattr(module, "render_carousel_slide_png", fake_render)
+    first = amplifier.carousel_slide_bytes(episode_id, "instagram", 1, jpeg=True)
+    second = amplifier.carousel_slide_bytes(episode_id, "instagram", 1, jpeg=True)
+
+    assert first[:2] == b"\xff\xd8"
+    assert second == first
+    assert calls == [("instagram", 1)]
+
+
 def test_post_scoped_media_round_trips(tmp_path):
     store = SocialMediaStore(tmp_path / "db.sqlite", directory=tmp_path / "media")
 

@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from json import dumps, loads
@@ -52,6 +53,11 @@ def _interview_instant(value: Any) -> Optional[datetime]:
 def _normalized_episode_identity(value: Optional[str]) -> str:
     """Normalize episode identity fields for duplicate matching."""
     return _normalized_identity(value)
+
+
+def _normalized_title_key(value: Any) -> str:
+    """Normalize titles to lowercase alphanumeric tokens for duplicate matching."""
+    return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
 
 
 def _episode_row_text(row: Dict[str, Any], key: str) -> str:
@@ -291,6 +297,13 @@ class GuestDatabase:
                 item = direct_items[0]
                 evidence_type = "matching_title"
             elif not direct_items and len(linked_items) == 1 and len(feeds[_normalized_episode_identity(linked_items[0]["title"])]) == 1:
+                guest_name_key = _normalized_title_key(row["guest_name"])
+                canonical_title_text = " ".join(
+                    _normalized_title_key(canonical.get(field))
+                    for field in ("episode_title", "working_title", "published_title")
+                )
+                if not guest_name_key or guest_name_key not in canonical_title_text:
+                    continue
                 item = linked_items[0]
                 evidence_type = "released_record"
             else:
@@ -395,6 +408,73 @@ class GuestDatabase:
                 event_type="duplicate_archived", actor=actor, source="action_queue_review",
                 reason=f"Operator approved duplicate of released episode {canonical_id}; RSS item {rss_item_id}.",
                 correlation_id=f"rss-duplicate:{rss_item_id}:episode:{episode_id}",
+                before=before, after=after,
+            )
+            conn.commit()
+            return after
+
+    def archive_duplicate_episode_record(
+        self, *, episode_id: int, row_version: int, canonical_id: int, actor: str,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Archive a duplicate episode record after revalidating identical content evidence."""
+        if episode_id == canonical_id or episode_id < 1 or canonical_id < 1 or row_version < 1:
+            raise ValueError("Invalid duplicate episode identifiers.")
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            target_row = conn.execute("SELECT * FROM episodes WHERE id = ?", (episode_id,)).fetchone()
+            canonical_row = conn.execute("SELECT * FROM episodes WHERE id = ?", (canonical_id,)).fetchone()
+            if not target_row or not canonical_row:
+                raise ValueError("The episode or canonical record no longer exists.")
+            before = dict(target_row)
+            canonical = dict(canonical_row)
+            if (
+                _normalized_episode_identity(before.get("editorial_disposition") or "active") != "active"
+                or _normalized_episode_identity(canonical.get("editorial_disposition") or "active") != "active"
+            ):
+                raise ValueError("Both episodes must be active before archiving a duplicate.")
+            if _normalized_episode_identity(canonical.get("release_status")) != "released":
+                raise ValueError("The canonical episode must be released.")
+            target_titles = {
+                _normalized_title_key(before.get(field))
+                for field in ("episode_title", "working_title", "published_title")
+            } - {""}
+            canonical_titles = {
+                _normalized_title_key(canonical.get(field))
+                for field in ("episode_title", "working_title", "published_title")
+            } - {""}
+            if not target_titles or not (target_titles & canonical_titles):
+                raise ValueError("The episode title does not match the canonical release.")
+            target_transcript = str(before.get("transcript_text") or "").strip()
+            canonical_transcript = str(canonical.get("transcript_text") or "").strip()
+            if not target_transcript or target_transcript != canonical_transcript:
+                raise ValueError("The episode transcript does not match the canonical release.")
+            if int(before.get("row_version") or 0) != row_version:
+                raise ValueError("The episode changed. Refresh the review before approving.")
+            if conn.execute(
+                """SELECT 1 FROM email_outbox WHERE correlation_id = ?
+                   AND status IN ('pending', 'retrying', 'sending') LIMIT 1""",
+                (f"episode:{episode_id}",),
+            ).fetchone():
+                raise ValueError("This episode has a pending communication. Resolve it before archiving.")
+            cursor = conn.execute(
+                """UPDATE episodes SET editorial_disposition = 'archive',
+                   row_version = row_version + 1, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND row_version = ?""",
+                (episode_id, row_version),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("The episode changed. Refresh the review before approving.")
+            after = dict(conn.execute("SELECT * FROM episodes WHERE id = ?", (episode_id,)).fetchone())
+            detail = str(reason or "").strip() or (
+                "Identical title and transcript evidence matched active canonical episode."
+            )
+            self._append_audit_event_conn(
+                conn, entity_type="episode", entity_id=episode_id,
+                event_type="duplicate_archived", actor=actor, source="duplicate_remediation",
+                reason=f"Archived duplicate of episode {canonical_id}: {detail}",
+                correlation_id=f"duplicate-record:{canonical_id}:episode:{episode_id}",
                 before=before, after=after,
             )
             conn.commit()
