@@ -1127,48 +1127,9 @@ def _load_artwork(url: str) -> Optional[Image.Image]:
             return image
         except Exception:
             return None
-    if not url.startswith("https://"):
-        return None
-    try:
-        host = (urlsplit(url).hostname or "").lower()
-    except ValueError:
-        return None
-    if not host or not any(host == allowed or host.endswith("." + allowed) for allowed in ALLOWED_ART_HOSTS):
-        return None
-    cache_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
-    cache_path = ART_CACHE_DIR / f"{cache_key}.img"
-    try:
-        if cache_path.is_file() and cache_path.stat().st_size > 1024:
-            data = cache_path.read_bytes()
-    except OSError:
-        data = None
+    data = _artwork_bytes(url)
     if data is None:
-        try:
-            response = requests.get(
-                url, timeout=(4, 12), stream=True,
-                headers={"User-Agent": "MirrorTalkSocialBot/1.0"},
-            )
-            if not response.ok:
-                return None
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in response.iter_content(65536):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > 12 * 1024 * 1024:
-                    return None
-                chunks.append(chunk)
-            data = b"".join(chunks)
-            if not data:
-                return None
-            try:
-                ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                cache_path.write_bytes(data)
-            except OSError:
-                pass
-        except requests.RequestException:
-            return None
+        return None
     try:
         image = Image.open(BytesIO(data))
         image.load()
@@ -1177,6 +1138,58 @@ def _load_artwork(url: str) -> Optional[Image.Image]:
         return image
     except Exception:
         return None
+
+
+def _artwork_bytes(url: str) -> Optional[bytes]:
+    """Fetch and cache trusted https episode artwork bytes without re-encoding."""
+    value = str(url or "").strip()
+    if not value.startswith("https://"):
+        return None
+    try:
+        host = (urlsplit(value).hostname or "").lower()
+    except ValueError:
+        return None
+    if not host or not any(host == allowed or host.endswith("." + allowed) for allowed in ALLOWED_ART_HOSTS):
+        return None
+    cache_key = hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+    cache_path = ART_CACHE_DIR / f"{cache_key}.img"
+    try:
+        if cache_path.is_file() and cache_path.stat().st_size > 1024:
+            return cache_path.read_bytes()
+    except OSError:
+        pass
+    try:
+        response = requests.get(
+            value, timeout=(4, 12), stream=True,
+            headers={"User-Agent": "MirrorTalkSocialBot/1.0"},
+        )
+        if not response.ok:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > 12 * 1024 * 1024:
+                return None
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        if not data:
+            return None
+        try:
+            ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(data)
+        except OSError:
+            pass
+        return data
+    except requests.RequestException:
+        return None
+
+
+def episode_artwork_upload_bytes(url: str) -> bytes:
+    """Return the actual trusted episode cover artwork bytes for publishing surfaces."""
+    return _artwork_bytes(url) or b""
 
 
 def _artwork_ambient_background(poster: Poster, artwork: Image.Image, variant: int = 0) -> Image.Image:

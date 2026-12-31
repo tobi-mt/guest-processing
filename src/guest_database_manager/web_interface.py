@@ -1801,12 +1801,19 @@ class GuestWebService:
                         subtitle = re.split(r"(?<=[.!?])\s+", first_paragraph, maxsplit=1)[0]
                     if len(subtitle) > 180:
                         subtitle = subtitle[:179].rsplit(" ", 1)[0].rstrip(" ,;:-–—") + "…"
+                    cover_art = self.content_amplification.episode_cover_art_bytes(episode_id)
+                    if cover_art:
+                        substack_images = [cover_art]
+                        substack_alts = [f"Mirror Talk episode cover art for {title}"]
+                    else:
+                        substack_images = [slide["png"] for slide in slides]
+                        substack_alts = alt_texts
                     result = SubstackPublisher(creds).publish_images(
                         text=body,
                         title=title,
                         subtitle=subtitle,
-                        images=[slide["png"] for slide in slides],
-                        alt_texts=alt_texts,
+                        images=substack_images,
+                        alt_texts=substack_alts,
                         link_url=f"{self._public_base_url()}/l/{int(episode_id)}/substack",
                     )
                 elif platform == "flipboard":

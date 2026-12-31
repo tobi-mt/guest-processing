@@ -337,6 +337,58 @@ def test_substack_image_upload_uses_json_data_uri_and_prosemirror_image_node():
     assert all("<" not in node.get("text", "") for block in document["content"] for node in block.get("content") or [])
 
 
+def test_direct_substack_uses_actual_episode_cover_art_when_available(temp_db, monkeypatch):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "Cover Guest",
+        "episode_title": "Cover Episode",
+        "published_description": "<p>A thoughtful episode description with enough real detail to read.</p>",
+        "release_status": "released",
+        "production_status": "released",
+    })
+    monkeypatch.setattr(service, "_connected_first_party_accounts", lambda platform: [])
+    monkeypatch.setattr(
+        service.content_amplification, "publish_slides",
+        lambda *args, **kwargs: [{
+            "index": 0, "alt_text": "Generated alternate artwork", "png": b"generated-card",
+        }],
+    )
+    monkeypatch.setattr(
+        service.content_amplification, "episode_cover_art_bytes",
+        lambda episode_id: b"\xff\xd8\xff\xe0actual-jpeg-cover",
+    )
+    captured = {}
+
+    def fake_publish_images(self, **kwargs):
+        captured.update(kwargs)
+        return {
+            "provider": "substack", "provider_post_id": "draft-cover-1",
+            "provider_permalink": "https://mirrortalk.substack.com/p/cover-episode",
+        }
+
+    monkeypatch.setattr(SubstackPublisher, "publish_images", fake_publish_images)
+    service._direct_social_publish(
+        episode["id"], "substack", "Cover Episode\n\nOpening paragraph.",
+        {"publication": "mirrortalk", "session_cookie": "substack.sid=ss-secret"},
+        actor="tester",
+    )
+    assert captured["images"] == [b"\xff\xd8\xff\xe0actual-jpeg-cover"]
+    assert "cover art" in captured["alt_texts"][0].lower()
+    assert captured["title"] == "Cover Episode"
+    publisher = SubstackPublisher({
+        "publication": "mirrortalk", "session_cookie": "substack.sid=ss-secret",
+        "user_id": "140191343", "publication_user_id": "1554035",
+    })
+    upload = FakeResponse(200, {"url": "https://substack-post-media.s3.amazonaws.com/public/images/cover.jpg"})
+    with patch("guest_database_manager.social_providers.requests.post", return_value=upload) as post:
+        assert publisher._image_url(b"\xff\xd8\xff\xe0actual-jpeg-cover", "Cover art") == (
+            "https://substack-post-media.s3.amazonaws.com/public/images/cover.jpg"
+        )
+    assert post.call_args.kwargs["json"]["image"].startswith("data:image/jpeg;base64,")
+
+
 def test_substack_issue_content_is_structured_and_never_exposes_markup(temp_db):
     from guest_database_manager.web_interface import GuestWebService
 

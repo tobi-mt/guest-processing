@@ -57,6 +57,7 @@ from guest_database_manager.social_artwork import (
     THEMES,
     carousel_slide_cache_token,
     carousel_specs,
+    episode_artwork_upload_bytes,
     reflection_question,
     render_card_png,
     render_carousel_pngs,
@@ -1237,6 +1238,14 @@ class ContentAmplification:
             )
             count += 1
         return count
+
+    def episode_cover_art_bytes(self, episode_id: int) -> bytes:
+        """Return the original episode cover art when a trusted RSS image is available."""
+        record = self.episode_record(episode_id)
+        if not record:
+            return b""
+        record = self._enrich_record(record)
+        return episode_artwork_upload_bytes(_text(record.get("rss_artwork_url")))
 
     def publish_slides(
         self, episode_id: int, platform: str = "instagram",

@@ -3459,7 +3459,14 @@ class SubstackPublisher:
     def _image_url(self, image: bytes, alt_text: str) -> str:
         if not self.publication:
             return ""
-        data_uri = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+        mime = "image/png"
+        if image[:3] == b"\xff\xd8\xff":
+            mime = "image/jpeg"
+        elif image[:4] == b"RIFF" and image[8:12] == b"WEBP":
+            mime = "image/webp"
+        elif image[:6] in {b"GIF87a", b"GIF89a"}:
+            mime = "image/gif"
+        data_uri = f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
         try:
             response = requests.post(
                 f"https://{self.publication}.substack.com/api/v1/image",
