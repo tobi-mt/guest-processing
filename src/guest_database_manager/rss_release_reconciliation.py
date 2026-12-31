@@ -500,17 +500,24 @@ class RSSReleaseReconciler:
             conn.row_factory = __import__("sqlite3").Row
             return [dict(row) for row in conn.execute(
                 """SELECT id, guest_name, episode_title, working_title, published_title,
-                          release_date, release_status
+                          release_date, release_status, editorial_disposition,
+                          CASE WHEN TRIM(COALESCE(transcript_text, '')) <> '' THEN 1 ELSE 0 END AS has_transcript
                    FROM episodes ORDER BY id"""
             ).fetchall()]
 
     def preview(self, payload: bytes | str | None = None) -> dict[str, Any]:
         items = self.parse(payload if payload is not None else self.fetch())
         episodes = self._episodes()
+        # Archived/retired/hold records are not valid RSS destinations; excluding
+        # them prevents a stale duplicate from blocking its active episode.
+        active_episodes = [
+            episode for episode in episodes
+            if str(episode.get("editorial_disposition") or "active").strip().casefold() == "active"
+        ]
         title_index: dict[str, set[int]] = {}
         normalized_by_episode: dict[int, set[str]] = {}
-        by_id = {int(row["id"]): row for row in episodes}
-        for episode in episodes:
+        by_id = {int(row["id"]): row for row in active_episodes}
+        for episode in active_episodes:
             episode_id = int(episode["id"])
             titles = {_normalize_title(episode.get(field)) for field in ("published_title", "episode_title", "working_title")}
             titles.discard("")
@@ -519,7 +526,6 @@ class RSSReleaseReconciler:
                 title_index.setdefault(title, set()).add(episode_id)
 
         matches: list[dict[str, Any]] = []
-        claimed: dict[int, str] = {}
         for item in items:
             candidates = sorted(title_index.get(item.normalized_title, set()))
             method = "exact_title"
@@ -563,6 +569,17 @@ class RSSReleaseReconciler:
                     method = "guest_name_date"
                     confidence = 0.0
 
+            # A title can exist on multiple active records (for example a legacy
+            # duplicate). If exactly one of those records still lacks a transcript,
+            # it is the only unresolved destination and is safe to link.
+            if method == "exact_title" and len(candidates) > 1:
+                missing_transcript = [
+                    episode_id for episode_id in candidates
+                    if not int(by_id[episode_id].get("has_transcript") or 0)
+                ]
+                if len(missing_transcript) == 1:
+                    candidates = missing_transcript
+
             status = "unmatched"
             reason = "No unique title candidate"
             episode_id = candidates[0] if len(candidates) == 1 else None
@@ -578,15 +595,12 @@ class RSSReleaseReconciler:
                     status, reason = "review_required", "RSS publication time has not arrived"
                 elif str(episode.get("release_status") or "").strip().casefold() != "released":
                     status, reason = "review_required", "RSS confirms publication but the episode is not marked released"
-                elif episode_id in claimed and claimed[episode_id] != item.key:
-                    status, reason = "conflict", "More than one feed item maps to the same episode"
                 elif distance is not None and distance > 14:
                     status, reason = "review_required", "Feed and system release dates differ by more than 14 days"
                 elif method == "strong_title" and (confidence < 0.94 or distance is None or distance > 3):
                     status, reason = "review_required", "Fuzzy title match lacks strong date agreement"
                 else:
                     status, reason = "auto_linked", "Unique released episode match"
-                    claimed[episode_id] = item.key
             matches.append({
                 "item": item, "episode_id": episode_id, "status": status, "match_method": method,
                 "confidence": round(confidence, 4), "date_distance_days": distance, "reason": reason,
@@ -595,16 +609,63 @@ class RSSReleaseReconciler:
                     if episode_id else ""
                 ),
             })
-        episode_match_counts: dict[int, int] = {}
+
+        # A guest/date heuristic must never steal an episode that another feed
+        # item identifies by exact (or strong) title. Repeat guests often publish
+        # two episodes within days, so the weaker heuristic would otherwise block
+        # both the correct title match and its transcript import.
+        strong_claimed_episodes = {
+            int(match["episode_id"]) for match in matches
+            if match.get("episode_id") is not None
+            and match.get("match_method") in {"exact_title", "strong_title"}
+        }
         for match in matches:
-            if match["episode_id"] is not None:
-                episode_id = int(match["episode_id"])
-                episode_match_counts[episode_id] = episode_match_counts.get(episode_id, 0) + 1
+            if (
+                match.get("episode_id") is not None
+                and match.get("match_method") == "guest_name_date"
+                and int(match["episode_id"]) in strong_claimed_episodes
+            ):
+                match["episode_id"] = None
+                match["status"] = "unmatched"
+                match["reason"] = "Guest/date match overlaps an exact-title RSS episode"
+                match["episode_release_status"] = ""
+
+        # Resolve multiple feed items that still point at one episode. Prefer the
+        # single exact-title item closest to the episode release date; genuine
+        # ties (for example two republished copies on the same day) stay blocked.
+        by_episode: dict[int, list[dict[str, Any]]] = {}
         for match in matches:
-            episode_id = match["episode_id"]
-            if episode_id is not None and episode_match_counts[int(episode_id)] > 1:
-                match["status"] = "conflict"
-                match["reason"] = "More than one feed item maps to the same episode"
+            if match.get("episode_id") is not None:
+                by_episode.setdefault(int(match["episode_id"]), []).append(match)
+        for group in by_episode.values():
+            if len(group) <= 1:
+                continue
+            exact = [match for match in group if match.get("match_method") == "exact_title"]
+            canonical: dict[str, Any] | None = None
+            if exact:
+                distances = [
+                    match["date_distance_days"]
+                    for match in exact
+                    if match.get("date_distance_days") is not None
+                ]
+                if len(distances) == len(exact) and distances:
+                    minimum = min(distances)
+                    closest = [match for match in exact if match["date_distance_days"] == minimum]
+                    if len(closest) == 1:
+                        canonical = closest[0]
+                elif len(exact) == 1:
+                    canonical = exact[0]
+            if canonical is not None:
+                for match in group:
+                    if match is canonical:
+                        continue
+                    match["status"] = "review_required"
+                    match["reason"] = "Duplicate feed item maps to the same episode"
+            else:
+                for match in group:
+                    match["status"] = "conflict"
+                    match["reason"] = "More than one feed item maps to the same episode"
+
         counts: dict[str, int] = {}
         for match in matches:
             counts[match["status"]] = counts.get(match["status"], 0) + 1
@@ -691,6 +752,7 @@ class RSSReleaseReconciler:
                          transcript_status=CASE
                            WHEN excluded.transcript_url = '' THEN 'unavailable'
                            WHEN rss_feed_items.transcript_url <> excluded.transcript_url THEN 'pending'
+                           WHEN LOWER(COALESCE(rss_feed_items.transcript_status, '')) IN ('review_required', 'conflict') THEN 'pending'
                            ELSE rss_feed_items.transcript_status END,
                          transcript_url=excluded.transcript_url,
                          content_hash=excluded.content_hash, last_seen_at=excluded.last_seen_at""",

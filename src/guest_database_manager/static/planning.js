@@ -652,16 +652,23 @@ function formatDateForDateTimeInput(value) {
   return normalized.slice(0, 16);
 }
 
+const RSS_TRANSCRIPT_PENDING_STATES = new Set(["pending", "review_required", "failed"]);
+
+function rssTranscriptPending(episode) {
+  return RSS_TRANSCRIPT_PENDING_STATES.has(normalizeText(episode.rss_transcript_status));
+}
+
 function transcriptExpectedSoon(episode) {
   const releaseStatus = normalizeText(episode.release_status);
-  if (releaseStatus === "released") {
-    return true;
-  }
-  if (releaseStatus !== "scheduled") {
-    return false;
-  }
   const releaseDate = parseDate(episode.release_date);
   if (!releaseDate) {
+    return false;
+  }
+  if (releaseStatus === "released") {
+    const daysSinceRelease = (Date.now() - releaseDate.getTime()) / (1000 * 60 * 60 * 24);
+    return daysSinceRelease <= 14;
+  }
+  if (releaseStatus !== "scheduled") {
     return false;
   }
   const millisecondsUntilRelease = releaseDate.getTime() - Date.now();
@@ -669,18 +676,28 @@ function transcriptExpectedSoon(episode) {
   return daysUntilRelease <= 14;
 }
 
+function episodeHasTranscript(episode) {
+  return Boolean(episode.transcript_text || episode.transcript_available);
+}
+
+function episodeNeedsTranscript(episode) {
+  return !episodeHasTranscript(episode) && (rssTranscriptPending(episode) || transcriptExpectedSoon(episode));
+}
+
 function transcriptStatusLabel(episode) {
-  if (episode.transcript_text || episode.transcript_available) {
+  if (episodeHasTranscript(episode)) {
     return "Available";
+  }
+  if (rssTranscriptPending(episode)) {
+    return "Pending RSS import";
+  }
+  if (normalizeText(episode.rss_transcript_status) === "unavailable") {
+    return "Not available in RSS";
   }
   if (transcriptExpectedSoon(episode)) {
     return "Missing";
   }
   return "Not expected yet";
-}
-
-function episodeHasTranscript(episode) {
-  return Boolean(episode.transcript_text || episode.transcript_available);
 }
 
 function getEpisodeYear(episode) {
@@ -1440,6 +1457,8 @@ function renderEpisodeBadges(episode) {
   }
   if (episodeHasTranscript(episode)) {
     badges.push('<span class="signal-chip good">Transcript Available</span>');
+  } else if (rssTranscriptPending(episode)) {
+    badges.push('<span class="signal-chip warning">Transcript Pending from RSS</span>');
   } else if (transcriptExpectedSoon(episode)) {
     badges.push('<span class="signal-chip warning">Missing Transcript</span>');
   }
@@ -2158,7 +2177,7 @@ function filterEpisodes(episodes) {
     if (transcriptStatus === "has_transcript" && !episodeHasTranscript(episode)) {
       return false;
     }
-    if (transcriptStatus === "missing_transcript" && (episodeHasTranscript(episode) || !transcriptExpectedSoon(episode))) {
+    if (transcriptStatus === "missing_transcript" && !episodeNeedsTranscript(episode)) {
       return false;
     }
     if (activeProductionStage && getProductionStage(episode) !== activeProductionStage) {

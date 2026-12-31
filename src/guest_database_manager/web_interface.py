@@ -6524,6 +6524,29 @@ class GuestWebService:
         ai_copilot = self._build_openai_scheduling_copilot()
         release_heads_up_outbox = self.database.list_release_heads_up_outbox()
         post_release_activity = self._post_release_activity_indexes()
+        rss_transcript_status_by_episode: Dict[int, str] = {}
+        status_priority = {
+            "imported": 0, "existing": 0, "pending": 1,
+            "review_required": 2, "failed": 3, "unavailable": 4,
+        }
+        try:
+            with connect_database(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                for row in conn.execute(
+                    """SELECT r.episode_id, f.transcript_url, f.transcript_status
+                       FROM rss_release_reconciliations r
+                       JOIN rss_feed_items f ON f.id = r.rss_item_id
+                       WHERE r.episode_id IS NOT NULL"""
+                ).fetchall():
+                    episode_id_value = int(row["episode_id"])
+                    transcript_status = _normalize_text(row["transcript_status"]).lower()
+                    if not transcript_status:
+                        transcript_status = "pending" if _normalize_text(row["transcript_url"]) else "unavailable"
+                    current = rss_transcript_status_by_episode.get(episode_id_value)
+                    if current is None or status_priority.get(transcript_status, 9) < status_priority.get(current, 9):
+                        rss_transcript_status_by_episode[episode_id_value] = transcript_status
+        except Exception:
+            rss_transcript_status_by_episode = {}
         enriched_episodes = []
         for episode in episodes:
             enriched = dict(episode)
@@ -6532,6 +6555,9 @@ class GuestWebService:
             enriched["promotion_readiness"] = build_promotion_readiness(enriched)
             enriched["copy_assist"] = build_episode_copy_assist(enriched)
             enriched["workflow"] = build_episode_workflow(enriched)
+            enriched["rss_transcript_status"] = rss_transcript_status_by_episode.get(
+                int(episode.get("id") or 0), ""
+            )
             heads_up = release_heads_up_outbox.get(f"episode:{episode.get('id')}") or {}
             heads_up_matches_release = bool(
                 heads_up
