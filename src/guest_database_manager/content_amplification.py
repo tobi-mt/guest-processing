@@ -513,6 +513,7 @@ TIMING_EXPERIMENT_ENV = "MIRROR_TALK_SOCIAL_TIMING_EXPERIMENT_ENABLED"
 EDITORIAL_MODE_ENV = "MIRROR_TALK_AMPLIFICATION_EDITORIAL_MODE"
 EDITORIAL_MAX_DAILY_POSTS_ENV = "MIRROR_TALK_AMPLIFICATION_MAX_DAILY_POSTS"
 EDITORIAL_PLATFORM_DAILY_CAP_ENV = "MIRROR_TALK_AMPLIFICATION_MAX_PER_PLATFORM_PER_DAY"
+EDITORIAL_START_DATE_ENV = "MIRROR_TALK_AMPLIFICATION_EDITORIAL_START_DATE"
 CONTENT_FORMATS = ("carousel", "single_image", "short_clip", "text_starter", "text_cta", "gallery", "article")
 TEXT_CONTENT_FORMATS = frozenset({"text_starter", "text_cta"})
 PLATFORM_CONTENT_FORMATS: Dict[str, tuple[str, ...]] = {
@@ -1809,7 +1810,16 @@ class ContentAmplification:
         cutoff = (
             now - timedelta(days=max(1, int(cooldown_days)))
         ).strftime("%Y-%m-%d %H:%M:%S")
-        week_start = (today_date - timedelta(days=6)).isoformat()
+        week_start_date = today_date - timedelta(days=6)
+        editorial_start = os.environ.get(EDITORIAL_START_DATE_ENV, "").strip()
+        if editorial_start:
+            try:
+                parsed_start = datetime.fromisoformat(editorial_start).date()
+                if parsed_start > week_start_date:
+                    week_start_date = parsed_start
+            except ValueError:
+                pass
+        week_start = week_start_date.isoformat()
         queued = 0
         skipped = 0
         exposures: list[tuple[str, int, str, int, str]] = []
@@ -1846,12 +1856,11 @@ class ContentAmplification:
                 return existing_daily.get((date_key, platform), 0)
 
             def week_platform(date_key: str, platform: str) -> int:
-                start_date = today_date - timedelta(days=6)
                 return sum(
                     count
                     for (day, item_platform), count in existing_daily.items()
                     if item_platform == platform
-                    and start_date.isoformat() <= day <= date_key
+                    and week_start <= day <= date_key
                 )
 
             recent_texts_by_platform: Dict[str, list[str]] = {}
