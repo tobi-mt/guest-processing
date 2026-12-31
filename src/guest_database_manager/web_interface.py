@@ -1488,6 +1488,94 @@ class GuestWebService:
             pass
         return video
 
+    def _direct_social_publish_text(
+        self,
+        episode_id: int,
+        platform: str,
+        body: str,
+        credentials: Dict[str, Any],
+        *,
+        actor: str,
+        only_account_ids: Optional[set[int]] = None,
+    ) -> Dict[str, Any]:
+        """Publish a text-only conversation starter without rendering artwork."""
+        platform = str(platform or "").strip().lower()
+        body = fit_platform_text(platform, clean_post_text(body))
+        if not body:
+            raise ValueError("A caption is required before publishing.")
+        connected = self._connected_first_party_accounts(platform)
+        targets = connected[:1] if connected else [{
+            "id": None, "account_label": "", "username": "",
+            "credentials": credentials,
+        }]
+        if only_account_ids is not None:
+            targets = [
+                target for target in targets
+                if target.get("id") in {int(value) for value in only_account_ids}
+            ]
+            if not targets:
+                raise PublisherError(
+                    f"The connected {platform} account is no longer available; reconnect it to retry."
+                )
+        deliveries: list[Dict[str, Any]] = []
+        successes: list[Dict[str, Any]] = []
+        for target in targets:
+            creds = target["credentials"]
+            try:
+                if platform == "threads":
+                    result = ThreadsPublisher(creds).publish_text(text=body)
+                elif platform == "bluesky":
+                    result = BlueskyPublisher(creds).publish(text=body)
+                elif platform == "facebook":
+                    result = FacebookPublisher(creds).publish_text(text=body)
+                elif platform == "linkedin":
+                    result = LinkedInPublisher(creds).publish_text(text=body)
+                elif platform == "mastodon":
+                    result = MastodonPublisher(creds).publish_images(text=body, images=[], alt_texts=[])
+                elif platform == "telegram":
+                    result = TelegramPublisher(creds).publish_images(text=body, images=[], alt_texts=[])
+                elif platform == "discord":
+                    result = DiscordPublisher(creds).publish_images(text=body, images=[], alt_texts=[])
+                else:
+                    raise PublisherError(f"{platform} does not support text-only auto-posts.")
+                delivery = {
+                    "account_id": target.get("id"),
+                    "platform": platform,
+                    "account_label": str(target.get("account_label") or ""),
+                    "provider": str(result.get("provider") or platform),
+                    "provider_post_id": str(result.get("provider_post_id") or ""),
+                    "provider_permalink": str(result.get("provider_permalink") or ""),
+                    "status": "posted",
+                    "error": "",
+                }
+                deliveries.append(delivery)
+                successes.append(delivery)
+            except (PublisherError, ValueError) as exc:
+                deliveries.append({
+                    "account_id": target.get("id"),
+                    "platform": platform,
+                    "account_label": str(target.get("account_label") or ""),
+                    "provider": platform,
+                    "provider_post_id": "",
+                    "provider_permalink": "",
+                    "status": "failed",
+                    "error": str(exc)[:500],
+                })
+        if not successes:
+            if len(deliveries) == 1:
+                raise PublisherError(deliveries[0]["error"])
+            raise PublisherError(
+                f"All {platform} accounts failed: "
+                + "; ".join(f"{item['account_label'] or 'account'}: {item['error']}" for item in deliveries)
+            )
+        primary = successes[0]
+        return {
+            "provider": platform,
+            "provider_post_id": primary["provider_post_id"],
+            "provider_permalink": primary["provider_permalink"],
+            "deliveries": deliveries,
+        }
+
     def _direct_social_publish(
         self,
         episode_id: int,
@@ -1498,8 +1586,14 @@ class GuestWebService:
         actor: str,
         experiment: Optional[Dict[str, Any]] = None,
         only_account_ids: Optional[set[int]] = None,
+        content_format: str = "",
     ) -> Dict[str, Any]:
         """Publish artwork through every connected target account for the platform."""
+        if str(content_format or "").strip().lower() in {"text_starter", "text_cta"}:
+            return self._direct_social_publish_text(
+                episode_id, platform, body, credentials, actor=actor,
+                only_account_ids=only_account_ids,
+            )
         artwork_platform = "instagram" if platform in {"wordpress", "youtube"} else platform
         slides = self.content_amplification.publish_slides(
             episode_id, artwork_platform, experiment=experiment
@@ -2125,6 +2219,8 @@ class GuestWebService:
                                 "timing_arm": str(post.get("timing_arm") or ""),
                                 "cta_arm": str(post.get("cta_arm") or ""),
                             }
+                            content_format = str(post.get("format") or "").strip().lower()
+                            text_format = content_format in {"text_starter", "text_cta"}
                             try:
                                 caption = fit_platform_text(platform, str(post["text"]))
                                 if direct_credentials:
@@ -2135,6 +2231,7 @@ class GuestWebService:
                                         direct_credentials,
                                         actor="amplification-autopublish",
                                         experiment=experiment,
+                                        content_format=content_format,
                                     )
                                     provider = platform
                                     provider_status = "POSTED"
@@ -2142,27 +2239,36 @@ class GuestWebService:
                                     provider_permalink = str(result.get("provider_permalink") or "")
                                 elif has_buffer:
                                     episode_id = int(post["episode_id"])
-                                    slides = self.content_amplification.publish_slides(
-                                        episode_id,
-                                        "youtube" if platform == "tiktok" else platform,
-                                        experiment=experiment,
-                                    )
-                                    caption = validate_publish_payload(platform, caption, slides)
-                                    if platform == "tiktok":
-                                        video = self._render_platform_short_video(episode_id, platform, slides)
+                                    if text_format:
+                                        if not caption:
+                                            raise ValueError("A caption is required before publishing.")
                                         result = buffer_client.create_post(
                                             platform,
                                             caption,
-                                            videos=[video],
                                             scheduled_for=str(post.get("scheduled_for") or ""),
                                         )
                                     else:
-                                        result = buffer_client.create_post(
-                                            platform,
-                                            caption,
-                                            images=[slide["png"] for slide in slides],
-                                            scheduled_for=str(post.get("scheduled_for") or ""),
+                                        slides = self.content_amplification.publish_slides(
+                                            episode_id,
+                                            "youtube" if platform == "tiktok" else platform,
+                                            experiment=experiment,
                                         )
+                                        caption = validate_publish_payload(platform, caption, slides)
+                                        if platform == "tiktok":
+                                            video = self._render_platform_short_video(episode_id, platform, slides)
+                                            result = buffer_client.create_post(
+                                                platform,
+                                                caption,
+                                                videos=[video],
+                                                scheduled_for=str(post.get("scheduled_for") or ""),
+                                            )
+                                        else:
+                                            result = buffer_client.create_post(
+                                                platform,
+                                                caption,
+                                                images=[slide["png"] for slide in slides],
+                                                scheduled_for=str(post.get("scheduled_for") or ""),
+                                            )
                                     provider = "buffer"
                                     provider_status = str(result.get("provider_status") or "SCHEDULED")
                                     provider_post_id = str(result.get("provider_post_id") or "")
@@ -2185,12 +2291,18 @@ class GuestWebService:
                                         or record.get("episode_title")
                                         or "Mirror Talk"
                                     ) or "Mirror Talk"
-                                    slides = self.content_amplification.publish_slides(
-                                        int(post["episode_id"]), platform, experiment=experiment
-                                    )
-                                    caption = validate_publish_payload(platform, caption, slides)
-                                    images = [slide["png"] for slide in slides]
-                                    alt_texts = [slide["alt_text"] for slide in slides]
+                                    if text_format:
+                                        if not caption:
+                                            raise ValueError("A caption is required before publishing.")
+                                        images = []
+                                        alt_texts = []
+                                    else:
+                                        slides = self.content_amplification.publish_slides(
+                                            int(post["episode_id"]), platform, experiment=experiment
+                                        )
+                                        caption = validate_publish_payload(platform, caption, slides)
+                                        images = [slide["png"] for slide in slides]
+                                        alt_texts = [slide["alt_text"] for slide in slides]
                                     result = bundle_client.create_post(
                                         platform,
                                         caption,
@@ -2210,12 +2322,12 @@ class GuestWebService:
                                     headers = {"Content-Type": "application/json"}
                                     if webhook_token:
                                         headers["Authorization"] = f"Bearer {webhook_token}"
-                                    slide_payloads = self._amplification_webhook_slides(
+                                    slide_payloads = [] if text_format else self._amplification_webhook_slides(
                                         int(post["episode_id"]), platform, public_base_url
                                     )
                                     if not caption:
                                         raise ValueError("A caption is required before publishing.")
-                                    if not slide_payloads:
+                                    if not text_format and not slide_payloads:
                                         raise ValueError("No artwork slides could be rendered for this post.")
                                     response = requests.post(
                                         webhook_url,
@@ -2224,6 +2336,7 @@ class GuestWebService:
                                             "episode_id": int(post["episode_id"]),
                                             "platform": platform,
                                             "campaign": post["campaign"],
+                                            "format": content_format,
                                             "text": caption,
                                             "tracked_link": post.get("tracked_link") or "",
                                             "idempotency_key": post["idempotency_key"],

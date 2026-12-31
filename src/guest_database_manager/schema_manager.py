@@ -3254,6 +3254,13 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_090_amplification_content_formats(conn: sqlite3.Connection) -> None:
+        """Track the editorial format chosen for each auto-published post."""
+        SchemaManager._add_column_if_missing(
+            conn, "amplification_posts", "format", "TEXT NOT NULL DEFAULT ''"
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3348,6 +3355,7 @@ class SchemaManager:
             (87, "newsletter_double_opt_in", SchemaManager._migration_087_newsletter_double_opt_in),
             (88, "partner_outcome_loop", SchemaManager._migration_088_partner_outcome_loop),
             (89, "shared_contact_emails", SchemaManager._migration_089_shared_contact_emails),
+            (90, "amplification_content_formats", SchemaManager._migration_090_amplification_content_formats),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:

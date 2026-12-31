@@ -510,6 +510,51 @@ EXPERIMENT_CTA_ARMS = ("listen_only", "subscribe_alerts")
 BUNDLE_QUOTA_ENV = "MIRROR_TALK_BUNDLE_MONTHLY_LIMIT"
 BUNDLE_RESERVED_ENV = "MIRROR_TALK_BUNDLE_RESERVED_PLATFORMS"
 TIMING_EXPERIMENT_ENV = "MIRROR_TALK_SOCIAL_TIMING_EXPERIMENT_ENABLED"
+EDITORIAL_MODE_ENV = "MIRROR_TALK_AMPLIFICATION_EDITORIAL_MODE"
+EDITORIAL_MAX_DAILY_POSTS_ENV = "MIRROR_TALK_AMPLIFICATION_MAX_DAILY_POSTS"
+EDITORIAL_PLATFORM_DAILY_CAP_ENV = "MIRROR_TALK_AMPLIFICATION_MAX_PER_PLATFORM_PER_DAY"
+CONTENT_FORMATS = ("carousel", "single_image", "short_clip", "text_starter", "text_cta", "gallery", "article")
+TEXT_CONTENT_FORMATS = frozenset({"text_starter", "text_cta"})
+PLATFORM_CONTENT_FORMATS: Dict[str, tuple[str, ...]] = {
+    "instagram": ("carousel",),
+    "facebook": ("carousel", "text_starter", "text_cta"),
+    "threads": ("carousel", "text_starter", "text_cta"),
+    "linkedin": ("single_image", "text_starter", "text_cta"),
+    "x": ("single_image", "text_starter", "text_cta"),
+    "bluesky": ("carousel", "text_starter", "text_cta"),
+    "tiktok": ("short_clip",),
+    "youtube": ("short_clip",),
+    "pinterest": ("single_image",),
+    "tumblr": ("carousel",),
+    "mastodon": ("carousel", "text_starter", "text_cta"),
+    "reddit": ("single_image",),
+    "medium": ("article",),
+    "substack": ("article",),
+    "flipboard": ("single_image",),
+    "telegram": ("carousel", "text_starter", "text_cta"),
+    "discord": ("single_image", "text_starter", "text_cta"),
+    "wordpress": ("gallery",),
+}
+EDITORIAL_PLATFORM_WEEKLY_CAPS: Dict[str, int] = {
+    "instagram": 3, "facebook": 3, "threads": 4, "linkedin": 3, "x": 4,
+    "bluesky": 3, "tiktok": 3, "youtube": 3, "pinterest": 2, "tumblr": 3,
+    "mastodon": 3, "reddit": 2, "medium": 1, "substack": 1, "flipboard": 2,
+    "telegram": 3, "discord": 3, "wordpress": 2,
+}
+EDITORIAL_DEFAULT_MAX_DAILY_POSTS = 6
+EDITORIAL_DEFAULT_PLATFORM_DAILY_CAP = 1
+EDITORIAL_UTC_SLOT_HOURS = (9, 11, 13, 15, 17, 19, 21, 23)
+EDITORIAL_CATEGORY_ORDER = (
+    "carousel", "text_starter", "text_cta", "short_clip", "single_image", "long_form",
+)
+EDITORIAL_PLATFORM_GROUPS: Dict[str, tuple[str, ...]] = {
+    "carousel": ("instagram", "facebook", "threads", "tumblr", "bluesky", "mastodon", "telegram"),
+    "short_clip": ("tiktok", "youtube"),
+    "text_starter": ("threads", "bluesky", "x", "linkedin", "facebook", "mastodon", "telegram", "discord"),
+    "text_cta": ("x", "threads", "bluesky", "linkedin", "facebook", "mastodon", "telegram", "discord"),
+    "single_image": ("linkedin", "pinterest", "reddit", "flipboard", "discord"),
+    "long_form": ("wordpress", "medium", "substack"),
+}
 
 
 def _with_cta_arm(url: str, cta_arm: str) -> str:
@@ -1451,6 +1496,25 @@ class ContentAmplification:
             cooldown_days = int(float(os.environ.get("MIRROR_TALK_AMPLIFICATION_AUTOPUBLISH_COOLDOWN_DAYS", "30")))
         except (TypeError, ValueError):
             cooldown_days = 30
+        try:
+            max_daily_posts = int(float(os.environ.get(
+                EDITORIAL_MAX_DAILY_POSTS_ENV, str(EDITORIAL_DEFAULT_MAX_DAILY_POSTS)
+            )))
+        except (TypeError, ValueError):
+            max_daily_posts = EDITORIAL_DEFAULT_MAX_DAILY_POSTS
+        try:
+            platform_daily_cap = int(float(os.environ.get(
+                EDITORIAL_PLATFORM_DAILY_CAP_ENV, str(EDITORIAL_DEFAULT_PLATFORM_DAILY_CAP)
+            )))
+        except (TypeError, ValueError):
+            platform_daily_cap = EDITORIAL_DEFAULT_PLATFORM_DAILY_CAP
+        editorial_enabled = os.environ.get(EDITORIAL_MODE_ENV, "true").strip().lower() not in {
+            "0", "false", "no", "off", "disabled",
+        }
+        weekly_caps = {
+            platform: ContentAmplification._editorial_weekly_cap(platform)
+            for platform in PLATFORM_CONTENT_FORMATS
+        }
         webhook_configured = ContentAmplification.publishing_webhook_configured()
         bundle_configured = ContentAmplification.bundle_social_configured()
         return {
@@ -1460,10 +1524,26 @@ class ContentAmplification:
             "daily_limit": max(1, min(10, daily_limit)),
             "pack_mode": pack_mode,
             "cooldown_days": max(1, min(365, cooldown_days)),
+            "editorial_mode": editorial_enabled,
+            "max_daily_posts": max(1, min(30, max_daily_posts)),
+            "max_per_platform_per_day": max(1, min(5, platform_daily_cap)),
+            "weekly_caps": weekly_caps,
             "webhook_configured": webhook_configured,
             "bundle_social_configured": bundle_configured,
             "publishing_configured": webhook_configured or bundle_configured,
         }
+
+    @staticmethod
+    def _editorial_weekly_cap(platform: str) -> int:
+        key = plain_line(platform).lower()
+        raw = os.environ.get(
+            f"MIRROR_TALK_AMPLIFICATION_WEEKLY_CAP_{key.upper()}",
+            str(EDITORIAL_PLATFORM_WEEKLY_CAPS.get(key, 3)),
+        )
+        try:
+            return max(1, min(14, int(float(raw))))
+        except (TypeError, ValueError):
+            return int(EDITORIAL_PLATFORM_WEEKLY_CAPS.get(key, 3))
 
     @staticmethod
     def _timing_experiment_enabled() -> bool:
@@ -1672,6 +1752,396 @@ class ContentAmplification:
             )
         return True, ""
 
+    @staticmethod
+    def _editorial_now() -> datetime:
+        return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _editorial_rotate(items: tuple[str, ...], offset: int) -> list[str]:
+        if not items:
+            return []
+        start = int(offset) % len(items)
+        return list(items[start:]) + list(items[:start])
+
+    def _queue_editorial_auto_publish(
+        self,
+        opportunities: list[dict[str, Any]],
+        *,
+        allowed_platforms: list[str],
+        min_score: int = 85,
+        daily_limit: int = 1,
+        cooldown_days: int = 30,
+        timing_experiment: Optional[bool] = None,
+    ) -> Dict[str, int]:
+        """Queue one small, mixed-format daily editorial pack with cadence caps.
+
+        Each selected platform gets at most one carefully chosen format for the
+        episode: carousel, short clip, plain-text conversation starter, text
+        starter with a CTA/link, single image, or long-form companion. Per-platform
+        daily/weekly caps and a global daily cap keep every channel from turning
+        into a repetitive daily broadcast.
+        """
+        allowed = [
+            platform for platform in allowed_platforms
+            if platform in PLATFORM_CONTENT_FORMATS
+        ]
+        if not allowed:
+            return {"queued": 0, "skipped": 0}
+        settings = self.autopublish_settings()
+        max_daily_posts = int(settings.get("max_daily_posts") or EDITORIAL_DEFAULT_MAX_DAILY_POSTS)
+        platform_daily_cap = int(
+            settings.get("max_per_platform_per_day") or EDITORIAL_DEFAULT_PLATFORM_DAILY_CAP
+        )
+        weekly_caps = settings.get("weekly_caps") or {}
+        now = self._editorial_now()
+        today_date = now.date()
+        today = today_date.isoformat()
+        future_slots = [
+            datetime(
+                today_date.year, today_date.month, today_date.day, hour, 0, 0,
+                tzinfo=timezone.utc,
+            )
+            for hour in EDITORIAL_UTC_SLOT_HOURS
+        ]
+        future_slots = [moment for moment in future_slots if moment > now + timedelta(minutes=2)]
+        if not future_slots:
+            return {"queued": 0, "skipped": 0}
+        cutoff = (
+            now - timedelta(days=max(1, int(cooldown_days)))
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        week_start = (today_date - timedelta(days=6)).isoformat()
+        queued = 0
+        skipped = 0
+        exposures: list[tuple[str, int, str, int, str]] = []
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            started_today = {
+                int(row[0]) for row in conn.execute(
+                    """SELECT DISTINCT episode_id FROM amplification_posts
+                       WHERE DATE(created_at) = ? AND status != 'cancelled'
+                         AND campaign LIKE 'amplify_episode_%'""",
+                    (today,),
+                ).fetchall()
+            }
+            remaining_packs = max(0, int(daily_limit) - len(started_today))
+            if remaining_packs <= 0:
+                return {"queued": 0, "skipped": 0}
+            existing_daily: Dict[tuple[str, str], int] = {}
+            for row in conn.execute(
+                """SELECT platform, DATE(COALESCE(scheduled_for, created_at)) AS post_date,
+                          COUNT(*) AS count
+                   FROM amplification_posts
+                   WHERE status != 'cancelled'
+                     AND DATE(COALESCE(scheduled_for, created_at)) >= ?
+                   GROUP BY platform, post_date""",
+                (week_start,),
+            ).fetchall():
+                key = (str(row["post_date"]), str(row["platform"] or "").lower())
+                existing_daily[key] = existing_daily.get(key, 0) + int(row["count"] or 0)
+
+            def day_total(date_key: str) -> int:
+                return sum(count for (day, _platform), count in existing_daily.items() if day == date_key)
+
+            def day_platform(date_key: str, platform: str) -> int:
+                return existing_daily.get((date_key, platform), 0)
+
+            def week_platform(date_key: str, platform: str) -> int:
+                start_date = today_date - timedelta(days=6)
+                return sum(
+                    count
+                    for (day, item_platform), count in existing_daily.items()
+                    if item_platform == platform
+                    and start_date.isoformat() <= day <= date_key
+                )
+
+            recent_texts_by_platform: Dict[str, list[str]] = {}
+            for row in conn.execute(
+                """SELECT platform, text FROM amplification_posts
+                   WHERE created_at >= ? AND status != 'cancelled'""",
+                ((now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S"),),
+            ).fetchall():
+                recent_texts_by_platform.setdefault(
+                    str(row["platform"] or "").lower(), []
+                ).append(str(row["text"] or ""))
+            last_format_by_platform: Dict[str, str] = {}
+            for row in conn.execute(
+                """SELECT platform, format FROM amplification_posts
+                   WHERE status != 'cancelled' AND COALESCE(format, '') != ''
+                   ORDER BY COALESCE(scheduled_for, created_at) DESC, id DESC"""
+            ).fetchall():
+                platform_key = str(row["platform"] or "").lower()
+                if platform_key not in last_format_by_platform:
+                    last_format_by_platform[platform_key] = str(row["format"] or "").lower()
+
+            wordpress_recent: Dict[int, datetime] = {}
+            for row in conn.execute(
+                """SELECT episode_id, MAX(sent_at) AS last_sent FROM amplification_posts
+                   WHERE platform = 'wordpress' AND status = 'sent' AND sent_at >= ?
+                   GROUP BY episode_id""",
+                ((now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"),),
+            ).fetchall():
+                try:
+                    parsed = datetime.fromisoformat(
+                        str(row["last_sent"] or "").replace("Z", "+00:00")
+                    )
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    wordpress_recent[int(row["episode_id"])] = parsed.astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+
+            candidates = [
+                item for item in opportunities
+                if int(item.get("score") or 0) >= int(min_score)
+            ]
+            existing: Dict[int, Dict[str, list[str]]] = {}
+            existing_arms: Dict[int, Dict[str, str]] = {}
+            for item in candidates:
+                episode_id = int(item.get("episode_id") or 0)
+                if not episode_id or episode_id in existing:
+                    continue
+                campaign = f"amplify_episode_{episode_id}"
+                rows = conn.execute(
+                    """SELECT platform, created_at, copy_arm, art_arm, timing_arm, cta_arm, experiment_arm
+                       FROM amplification_posts
+                       WHERE episode_id = ? AND campaign = ? AND status != 'cancelled'""",
+                    (episode_id, campaign),
+                ).fetchall()
+                by_platform: Dict[str, list[str]] = {}
+                arms: Dict[str, str] = {}
+                for row in rows:
+                    by_platform.setdefault(str(row["platform"]).lower(), []).append(
+                        str(row["created_at"] or "")
+                    )
+                    if not arms and (
+                        row["copy_arm"] or row["art_arm"] or row["timing_arm"]
+                        or row["cta_arm"] or row["experiment_arm"]
+                    ):
+                        arms = {
+                            "copy_arm": str(row["copy_arm"] or ""),
+                            "art_arm": str(row["art_arm"] or ""),
+                            "timing_arm": str(row["timing_arm"] or ""),
+                            "cta_arm": str(row["cta_arm"] or ""),
+                            "experiment_arm": str(row["experiment_arm"] or ""),
+                        }
+                existing[episode_id] = by_platform
+                if arms:
+                    existing_arms[episode_id] = arms
+
+            timing_enabled = (
+                self._timing_experiment_enabled() if timing_experiment is None
+                else bool(timing_experiment)
+            )
+
+            def priority(item: dict[str, Any]) -> tuple:
+                episode_id = int(item.get("episode_id") or 0)
+                score = int(item.get("score") or 0)
+                by_platform = existing.get(episode_id, {})
+                if episode_id in started_today:
+                    return (0, "", -score)
+                if not by_platform:
+                    return (1, "", -score)
+                latest = max((max(values) for values in by_platform.values()), default="")
+                return (2, latest, -score)
+
+            for item in sorted(candidates, key=priority):
+                if remaining_packs <= 0:
+                    break
+                episode_id = int(item.get("episode_id") or 0)
+                if not episode_id:
+                    continue
+                campaign = f"amplify_episode_{episode_id}"
+                by_platform = existing.get(episode_id, {})
+                arms = existing_arms.get(episode_id)
+                if not arms:
+                    arms = self.assign_experiment_arms(
+                        episode_id, today, timing_experiment=timing_enabled, conn=conn
+                    )
+                if not arms.get("cta_arm"):
+                    arms["cta_arm"] = self._choose_arm(
+                        "cta_arm", EXPERIMENT_CTA_ARMS, episode_id, today
+                    )
+                cta_arm = arms.get("cta_arm") or "listen_only"
+                variants = item.get("cta_variants") or {}
+                variant_texts = variants.get(cta_arm) if isinstance(variants.get(cta_arm), dict) else {}
+                text_by_platform = item.get("drafts") or {}
+                links = item.get("tracked_links") or {}
+                raw_format_variants = item.get("format_variants") or {}
+                if isinstance(raw_format_variants.get(cta_arm), dict):
+                    format_variants = raw_format_variants.get(cta_arm) or {}
+                else:
+                    format_variants = raw_format_variants
+                capacity = min(
+                    max(0, max_daily_posts - day_total(today)),
+                    len(future_slots),
+                )
+                if capacity <= 0:
+                    break
+                planned: list[dict[str, Any]] = []
+                used_platforms: set[str] = set()
+                category_shift = (today_date.toordinal() + episode_id) % len(EDITORIAL_CATEGORY_ORDER)
+                category_order = (
+                    list(EDITORIAL_CATEGORY_ORDER[category_shift:])
+                    + list(EDITORIAL_CATEGORY_ORDER[:category_shift])
+                )
+                for attempt in range(len(category_order) * 2):
+                    if len(planned) >= capacity:
+                        break
+                    category = category_order[attempt % len(category_order)]
+                    group = EDITORIAL_PLATFORM_GROUPS.get(category, ())
+                    rotated = self._editorial_rotate(
+                        group,
+                        today_date.toordinal() * 3 + episode_id + attempt * 5,
+                    )
+                    chosen: Optional[dict[str, Any]] = None
+                    for platform in rotated:
+                        if platform not in allowed or platform in used_platforms:
+                            continue
+                        formats = PLATFORM_CONTENT_FORMATS.get(platform, ())
+                        content_format = (
+                            next((name for name in ("gallery", "article") if name in formats), "")
+                            if category == "long_form"
+                            else (category if category in formats else "")
+                        )
+                        if not content_format:
+                            continue
+                        if (
+                            len(formats) > 1
+                            and last_format_by_platform.get(platform) == content_format
+                        ):
+                            continue
+                        history = by_platform.get(platform, [])
+                        if history and max(history) > cutoff:
+                            continue
+                        planned_platform = sum(1 for row in planned if row["platform"] == platform)
+                        if day_platform(today, platform) + planned_platform >= platform_daily_cap:
+                            continue
+                        weekly_cap = int(
+                            weekly_caps.get(
+                                platform,
+                                EDITORIAL_PLATFORM_WEEKLY_CAPS.get(platform, 3),
+                            )
+                        )
+                        if week_platform(today, platform) + planned_platform >= weekly_cap:
+                            continue
+                        if content_format in TEXT_CONTENT_FORMATS:
+                            text = _text((format_variants.get(content_format) or {}).get(platform))
+                            tracked_link = (
+                                "" if content_format == "text_starter"
+                                else _with_cta_arm(_text(links.get(platform)), cta_arm)
+                            )
+                        else:
+                            text = clean_post_text(
+                                variant_texts.get(platform) or text_by_platform.get(platform)
+                            )
+                            tracked_link = _with_cta_arm(_text(links.get(platform)), cta_arm)
+                        if not text:
+                            continue
+                        if content_format == "text_starter" and re.search(r"https?://", text):
+                            continue
+                        if content_format == "text_cta" and not re.search(r"https?://", text):
+                            continue
+                        preflight = preflight_post(
+                            text=text,
+                            link=tracked_link,
+                            platform=platform,
+                            recent_texts=recent_texts_by_platform.get(platform, []),
+                        )
+                        if not preflight["passed"]:
+                            skipped += 1
+                            continue
+                        key = (
+                            f"amplify:{episode_id}:{platform}:{campaign}"
+                            if not history
+                            else f"amplify:{episode_id}:{platform}:{campaign}:cycle:{today}"
+                        )
+                        chosen = {
+                            "platform": platform,
+                            "format": content_format,
+                            "text": text,
+                            "tracked_link": tracked_link,
+                            "idempotency_key": key,
+                        }
+                        break
+                    if chosen:
+                        planned.append(chosen)
+                        used_platforms.add(chosen["platform"])
+                if not planned:
+                    skipped += 1
+                    continue
+
+                if any(row["platform"] == "wordpress" for row in planned):
+                    planned.sort(key=lambda row: 0 if row["platform"] == "wordpress" else 1)
+                    first = future_slots[0]
+                    after_wp = [
+                        moment for moment in future_slots
+                        if moment >= first + timedelta(hours=6)
+                    ]
+                    if len(after_wp) < len(planned) - 1:
+                        planned = planned[: 1 + len(after_wp)]
+                    times = [first] + after_wp[: len(planned) - 1]
+                else:
+                    times = future_slots[: len(planned)]
+                    if len(times) < len(planned):
+                        planned = planned[: len(times)]
+                if episode_id in wordpress_recent:
+                    earliest = wordpress_recent[episode_id] + timedelta(hours=6)
+                    times = [max(moment, earliest) for moment in times]
+                if not planned or not times:
+                    continue
+
+                created_here = 0
+                for slot, moment in zip(planned, times):
+                    platform = slot["platform"]
+                    idempotency_key = slot["idempotency_key"]
+                    conn.execute(
+                        """UPDATE amplification_posts
+                           SET idempotency_key = idempotency_key || ':cancelled:' || id
+                           WHERE idempotency_key = ? AND status = 'cancelled'""",
+                        (idempotency_key,),
+                    )
+                    cursor = conn.execute(
+                        """INSERT OR IGNORE INTO amplification_posts
+                           (episode_id, platform, campaign, text, tracked_link, idempotency_key,
+                            status, scheduled_for, copy_arm, art_arm, timing_arm, cta_arm,
+                            experiment_arm, format)
+                           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            episode_id, platform, campaign, slot["text"], slot["tracked_link"],
+                            idempotency_key, moment.strftime("%Y-%m-%d %H:%M:%S"),
+                            arms.get("copy_arm") or "", arms.get("art_arm") or "",
+                            arms.get("timing_arm") or "", arms.get("cta_arm") or "",
+                            arms.get("experiment_arm") or "", slot["format"],
+                        ),
+                    )
+                    if cursor.rowcount:
+                        created_here += 1
+                        queued += 1
+                        post_id = int(cursor.lastrowid or 0)
+                        for lever, arm in (
+                            ("copy_arm", arms.get("copy_arm") or ""),
+                            ("art_arm", arms.get("art_arm") or ""),
+                            ("cta_arm", arms.get("cta_arm") or ""),
+                        ):
+                            if arm:
+                                exposures.append(
+                                    (f"social:{lever}", episode_id, arm, post_id, platform)
+                                )
+                    else:
+                        skipped += 1
+                if created_here:
+                    existing[episode_id] = by_platform
+                    started_today.add(episode_id)
+                    remaining_packs = max(0, remaining_packs - 1)
+            conn.commit()
+        registry = ExperimentRegistry(self.db_path)
+        for experiment_key, episode_id, arm, post_id, platform in exposures:
+            registry.record_exposure(
+                experiment_key, "episode", episode_id, arm,
+                {"post_id": post_id, "platform": platform},
+            )
+        return {"queued": queued, "skipped": skipped}
+
     def queue_auto_publish(
         self,
         opportunities: list[dict[str, Any]],
@@ -1702,6 +2172,24 @@ class ContentAmplification:
         ]
         if not allowed:
             return {"queued": 0, "skipped": 0}
+        editorial_enabled = os.environ.get(EDITORIAL_MODE_ENV, "true").strip().lower() not in {
+            "0", "false", "no", "off", "disabled",
+        }
+        if (
+            pack_mode and editorial_enabled
+            and any(
+                isinstance(item.get("format_variants"), dict) and item.get("format_variants")
+                for item in opportunities
+            )
+        ):
+            return self._queue_editorial_auto_publish(
+                opportunities,
+                allowed_platforms=allowed,
+                min_score=min_score,
+                daily_limit=daily_limit,
+                cooldown_days=cooldown_days,
+                timing_experiment=timing_experiment,
+            )
         if not pack_mode:
             return self._queue_auto_publish_legacy(
                 opportunities, allowed_platforms=allowed, min_score=min_score, daily_limit=daily_limit
@@ -2609,7 +3097,7 @@ class ContentAmplification:
             recent = [dict(row) for row in conn.execute(
                 """SELECT id, episode_id, platform, status, attempts, last_error, created_at, sent_at,
                           provider, provider_status, provider_post_id, provider_permalink,
-                          scheduled_for, copy_arm, art_arm, timing_arm, cta_arm, experiment_arm
+                          scheduled_for, copy_arm, art_arm, timing_arm, cta_arm, experiment_arm, format
                    FROM amplification_posts ORDER BY id DESC LIMIT 15"""
             ).fetchall()]
             today_row = conn.execute(
@@ -3229,6 +3717,122 @@ class ContentAmplification:
             cleaned[platform] = text.strip()
         return cleaned
 
+    @classmethod
+    def _format_drafts(
+        cls,
+        episode: Dict[str, Any],
+        copy_assist: Dict[str, Any],
+        *,
+        title: str,
+        guest_name: str,
+        category: str,
+        links: Dict[str, str],
+        cta_arm: str = "listen_only",
+    ) -> Dict[str, Dict[str, str]]:
+        """Build link-free and CTA/link conversation starters for text-capable networks."""
+        normalized_cta = plain_line(cta_arm).lower()
+        if normalized_cta not in EXPERIMENT_CTA_ARMS:
+            normalized_cta = "listen_only"
+        subscribe_cta = normalized_cta == "subscribe_alerts"
+        episode = dict(episode or {})
+        guest_raw = plain_line(guest_name) or plain_line(episode.get("guest_name"))
+        guest_display = display_guest_name(
+            plain_line(episode.get("guest_display_name")) or guest_raw
+        )
+
+        def clean_text(value: Any) -> str:
+            text = strip_host_names(plain_line(value))
+            text = re.sub(r"https?://\S+|www\.\S+", "", text)
+            text = re.sub(r"^new on mirror talk:\s*", "", text, flags=re.IGNORECASE)
+            text = re.sub(r"\s+", " ", text).strip(" ,;:-–—")
+            return text
+
+        raw_title = plain_line(title) or plain_line(
+            episode.get("published_title") or episode.get("episode_title") or ""
+        )
+        clean_title = clean_episode_title(raw_title, guest_raw) or clean_episode_title(
+            raw_title, guest_display
+        )
+        category = plain_line(category)
+        context = ""
+        for candidate in (
+            episode.get("copy_hook"),
+            copy_assist.get("quote_pull"),
+            copy_assist.get("social_caption"),
+            copy_assist.get("summary"),
+            clean_title,
+        ):
+            value = clean_text(candidate)
+            if value and len(value.split()) >= 4:
+                if len(value) > 180:
+                    value = _truncate_words(value, 180)
+                context = value
+                break
+        if not context:
+            context = clean_title or "A new Mirror Talk conversation."
+        question = clean_text(episode.get("copy_question"))
+        if not question or len(question.split()) < 4:
+            question = clean_text(copy_assist.get("reflection_question"))
+        if not question or len(question.split()) < 4:
+            question = reflection_question(category, f"{title} {category}")
+        if question:
+            question = question.rstrip(" .!") + "?"
+        if context.casefold().strip(" .!?") == question.casefold().strip(" .!?"):
+            context = clean_title or context
+
+        def compose(context_text: str, question_text: str, cta_text: str, limit: int) -> str:
+            def joined(context_value: str, question_value: str, cta_value: str) -> str:
+                return "\n\n".join(
+                    part for part in (context_value, question_value, cta_value) if part
+                ).strip()
+
+            full = joined(context_text, question_text, cta_text)
+            if len(full) <= limit:
+                return full
+            fixed = joined("", question_text, cta_text)
+            if len(fixed) > limit:
+                cta_room = len(cta_text) + 2 if cta_text else 0
+                question_text = _truncate_words(question_text, max(30, limit - cta_room))
+                fixed = joined("", question_text, cta_text)
+                if len(fixed) > limit:
+                    return _truncate_words(fixed, limit)
+            room = limit - len(fixed) - 2
+            if room >= 24:
+                return joined(_truncate_words(context_text, room), question_text, cta_text)
+            return fixed
+
+        starters: Dict[str, str] = {}
+        cta_posts: Dict[str, str] = {}
+        for platform in (
+            "x", "threads", "bluesky", "linkedin", "facebook",
+            "mastodon", "telegram", "discord",
+        ):
+            limit = caption_limit(platform)
+            if limit <= 0:
+                continue
+            link = _with_cta_arm(_text(links.get(platform)), normalized_cta)
+            starter = compose(context, question, "", limit)
+            if starter and not re.search(r"https?://", starter):
+                starters[platform] = starter
+            if link and link.startswith(("https://", "http://")):
+                if platform in {"x", "threads", "bluesky", "mastodon"}:
+                    cta_prefix = (
+                        "Listen and subscribe for episode alerts:"
+                        if subscribe_cta else "Listen to the full conversation:"
+                    )
+                elif platform == "discord":
+                    cta_prefix = "Join the conversation and listen:"
+                else:
+                    cta_prefix = (
+                        "Listen and subscribe for episode alerts:"
+                        if subscribe_cta else "Listen to the full conversation:"
+                    )
+                cta_text = f"{cta_prefix} {link}"
+                cta_post = compose(context, question, cta_text, limit)
+                if cta_post and len(re.findall(r"https?://\S+", cta_post)) == 1:
+                    cta_posts[platform] = cta_post
+        return {"text_starter": starters, "text_cta": cta_posts}
+
     def opportunities(
         self,
         *,
@@ -3360,6 +3964,18 @@ class ContentAmplification:
                 )
                 for arm in EXPERIMENT_CTA_ARMS
             }
+            format_variants = {
+                arm: self._format_drafts(
+                    record,
+                    copy_assist,
+                    title=title,
+                    guest_name=guest_name,
+                    category=category,
+                    links=tracked_links,
+                    cta_arm=arm,
+                )
+                for arm in EXPERIMENT_CTA_ARMS
+            }
             opportunities.append({
                 "episode_id": episode_id,
                 "title": title,
@@ -3382,6 +3998,7 @@ class ContentAmplification:
                 "click_total": sum(click_by_platform.values()),
                 "drafts": cta_variants["listen_only"],
                 "cta_variants": cta_variants,
+                "format_variants": format_variants,
             })
         opportunities.sort(key=lambda item: (
             -item["score"],

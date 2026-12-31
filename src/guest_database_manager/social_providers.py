@@ -605,6 +605,34 @@ class FacebookPublisher:
             "provider_permalink": f"https://www.facebook.com/{post_id}" if post_id else "",
         }
 
+    def publish_text(self, *, text: str) -> Dict[str, Any]:
+        """Publish a text-only conversation starter to the Facebook Page feed."""
+        body = clean_post_text(text)[:6000]
+        if not body:
+            raise PublisherError("A Facebook caption is required.")
+        try:
+            response = requests.post(
+                f"{META_GRAPH}/{self.page_id}/feed",
+                data={"message": body, "access_token": self.page_token},
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Facebook could not publish the post.") from exc
+        if not response.ok:
+            detail = _meta_graph_error_detail(response)
+            raise PublisherError(
+                f"Facebook rejected the text post (HTTP {response.status_code})"
+                + (f": {detail}" if detail else "") + "."
+            )
+        post_id = str((response.json() or {}).get("id") or "")
+        if not post_id:
+            raise PublisherError("Facebook did not return a post id.")
+        return {
+            "provider": "facebook",
+            "provider_post_id": post_id,
+            "provider_permalink": f"https://www.facebook.com/{post_id}",
+        }
+
     def publish_video(self, *, video: bytes, caption: str) -> Dict[str, Any]:
         if not video:
             raise PublisherError("The clip file is empty.")
@@ -1430,6 +1458,52 @@ class LinkedInPublisher:
         if not uploaded.ok:
             raise PublisherError(f"LinkedIn rejected image {index + 1} (HTTP {uploaded.status_code}).")
         return image_urn
+
+    def publish_text(self, *, text: str) -> Dict[str, Any]:
+        """Publish a text-only Company Page post without media."""
+        if not self.author_urn.startswith("urn:li:organization:"):
+            raise PublisherError(
+                "LinkedIn publishing is limited to the connected Mirror Talk Company Page."
+            )
+        body = clean_post_text(text)[:3000]
+        if not body:
+            raise PublisherError("A LinkedIn caption is required.")
+        payload = {
+            "author": self.author_urn,
+            "commentary": body,
+            "visibility": "PUBLIC",
+            "distribution": {
+                "feedDistribution": "MAIN_FEED",
+                "targetEntities": [],
+                "thirdPartyDistributionChannels": [],
+            },
+            "lifecycleState": "PUBLISHED",
+            "isReshareDisabledByAuthor": False,
+        }
+        try:
+            response = requests.post(
+                f"{LINKEDIN_API}/rest/posts",
+                headers={**self._headers(), "Content-Type": "application/json"},
+                json=payload,
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("LinkedIn could not publish the post.") from exc
+        if not response.ok:
+            detail = ""
+            try:
+                detail = _text((response.json() or {}).get("message"))
+            except ValueError:
+                detail = ""
+            suffix = f": {detail[:200]}" if detail else ""
+            raise PublisherError(f"LinkedIn rejected the post (HTTP {response.status_code}){suffix}.")
+        post_urn = _text(response.headers.get("x-restli-id")) or _text((response.json() or {}).get("id"))
+        permalink = f"https://www.linkedin.com/feed/update/{post_urn}" if post_urn else ""
+        return {
+            "provider": "linkedin",
+            "provider_post_id": post_urn,
+            "provider_permalink": permalink,
+        }
 
     def publish_images(
         self, *, images: list[bytes], caption: str, alt_texts: Optional[list[str]] = None,
