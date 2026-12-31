@@ -3214,7 +3214,7 @@ class ContentAmplification:
         for sentence in sentences:
             if sentence and sentence not in opening:
                 opening.append(sentence)
-            if len(opening) >= 2:
+            if len(opening) >= 3:
                 break
         if not opening:
             fallback = tidy(
@@ -3229,7 +3229,7 @@ class ContentAmplification:
         for sentence in sentences:
             if sentence not in opening and sentence not in points:
                 points.append(sentence)
-            if len(points) >= 4:
+            if len(points) >= 5:
                 break
         if len(points) < 3:
             transcript = clean_post_text(episode.get("transcript_text") or "", keep_paragraphs=False)
@@ -3246,18 +3246,29 @@ class ContentAmplification:
                     and not _BOILERPLATE_SENTENCE_RE.search(value)
                 ):
                     points.append(value)
-                if len(points) >= 4:
+                if len(points) >= 5:
                     break
-        points = points[:4]
+        points = points[:5]
+        def usable_quote(value: str) -> bool:
+            words = len(value.split())
+            return bool(
+                value
+                and 7 <= words <= 34
+                and re.search(r"""[.!?…][”"']?$""", value)
+            )
+
         quote = tidy(copy_assist.get("quote_pull") or episode.get("copy_quote") or "", 220)
-        quote_words = len(quote.split())
-        if quote and (
-            quote_words < 6
-            or quote_words > 34
-            or quote in opening
-            or quote in points
-        ):
+        if quote and (not usable_quote(quote) or quote in opening or quote in points):
             quote = ""
+        if not quote:
+            for sentence in sentences:
+                if (
+                    sentence not in opening
+                    and sentence not in points
+                    and usable_quote(sentence)
+                ):
+                    quote = sentence
+                    break
         opening_text = " ".join(opening)
         guest_already_named = bool(
             guest_display

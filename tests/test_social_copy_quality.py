@@ -154,7 +154,8 @@ def test_sparse_episode_is_enriched_once_and_produces_editorial_captions(temp_db
     for platform, text in drafts.items():
         assert text, platform
         if platform != "guest_co_promotion":
-            assert text.casefold().count("riccardi") <= 1, platform
+            name_limit = 2 if platform == "substack" else 1
+            assert text.casefold().count("riccardi") <= name_limit, platform
         assert len(text) <= caption_limit(platform), platform
 
     instagram = drafts["instagram"]

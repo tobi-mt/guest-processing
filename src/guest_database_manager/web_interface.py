@@ -1796,6 +1796,8 @@ class GuestWebService:
                 elif platform == "substack":
                     title = publish_title(prefer_episode_title=True)
                     subtitle = plain_line(str(record.get("copy_hook") or ""))
+                    if not subtitle:
+                        subtitle = plain_line((body or "").split("\n\n", 1)[0])
                     if len(subtitle) > 180:
                         subtitle = subtitle[:179].rsplit(" ", 1)[0].rstrip(" ,;:-–—") + "…"
                     result = SubstackPublisher(creds).publish_images(
