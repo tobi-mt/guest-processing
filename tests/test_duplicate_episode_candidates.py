@@ -55,3 +55,42 @@ def test_duplicate_candidate_uses_same_title_canonical_when_identity_is_reused(t
     )
     assert candidate["canonical_id"] == canonical_id
     assert candidate["canonical_id"] != other_released_id
+
+
+def test_duplicate_candidate_allows_inaccurate_interview_date_when_release_date_corroborates(temp_db):
+    canonical_id, _ = temp_db.upsert_episode({
+        "guest_name": "Legacy Record Guest",
+        "guest_email": "legacy@example.com",
+        "episode_title": "Published Before Recorded Metadata",
+        "interview_date": "2022-11-16",
+        "release_date": "2022-06-07T08:00:08Z",
+        "release_status": "released",
+        "production_status": "released",
+        "promotion_status": "released",
+        "source_type": "release_queue",
+        "transcript_text": "Canonical transcript.",
+    })
+    with sqlite3.connect(temp_db.db_path) as conn:
+        duplicate_id = conn.execute(
+            """INSERT INTO episodes
+               (guest_name, guest_email, episode_title, working_title, interview_date,
+                release_status, production_status, promotion_status, source_type,
+                editorial_disposition, transcript_text)
+               VALUES ('Legacy Record Guest', 'legacy@example.com',
+                       'Published Before Recorded Metadata', 'Published Before Recorded Metadata',
+                       '2022-11-16', 'unplanned', 'editing', 'needs_assets',
+                       'release_queue', 'active', 'Canonical transcript.')"""
+        ).lastrowid
+        conn.commit()
+    feed_url = "https://example.com/feed.xml"
+    feed = """<rss><channel><item><guid>legacy-date</guid>
+      <title>Published Before Recorded Metadata</title>
+      <pubDate>Tue, 07 Jun 2022 08:00:08 GMT</pubDate>
+      </item></channel></rss>"""
+    RSSReleaseReconciler(temp_db.db_path, feed_url=feed_url).reconcile(
+        actor="test", payload=feed
+    )
+    candidates = temp_db.list_released_duplicate_candidates(feed_url)
+    candidate = next(item for item in candidates if item["episode_id"] == duplicate_id)
+    assert candidate["canonical_id"] == canonical_id
+    assert candidate["evidence_type"] == "matching_title"

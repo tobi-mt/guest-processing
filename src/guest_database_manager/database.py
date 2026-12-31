@@ -296,7 +296,6 @@ class GuestDatabase:
             else:
                 continue
             try:
-                interview_time = datetime.fromisoformat(interview_date.replace("z", "+00:00")).date()
                 published_at = datetime.fromisoformat(str(item["published_at"]).replace("Z", "+00:00"))
                 canonical_date = datetime.fromisoformat(
                     str(canonical["release_date"] or "").replace("Z", "+00:00")
@@ -307,7 +306,6 @@ class GuestDatabase:
                 published_at = published_at.replace(tzinfo=timezone.utc)
             if (
                 published_at > datetime.now(timezone.utc)
-                or published_at.date() < interview_time
                 or abs((canonical_date - published_at.date()).days) > 3
             ):
                 continue
