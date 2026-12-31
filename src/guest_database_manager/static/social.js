@@ -468,6 +468,11 @@
       summary.textContent = parts.join(' · ');
       summary.className = `status-chip ${failedRows.length ? 'danger' : heldRows.length ? 'warning' : 'success'}`;
     }
+    const requeueFailed = $('#queue-requeue-failed');
+    if (requeueFailed) {
+      requeueFailed.hidden = failedRows.length === 0;
+      requeueFailed.textContent = `Requeue failed (${number(failedRows.length)})`;
+    }
     const more = $('#queue-more');
     if (!rows.length) {
       if (more) more.hidden = true;
@@ -523,7 +528,9 @@
         : '';
       const action = post.status === 'scheduled'
         ? `<button class="ghost-button" type="button" data-cancel-post="${post.id}">Cancel</button>`
-        : '';
+        : post.status === 'failed'
+          ? `<button class="ghost-button" type="button" data-requeue-post="${post.id}">Requeue</button>`
+          : '';
       return `<article class="queue-row${held ? ' is-held' : ''}">
         <div class="queue-time"><strong>${escape(formatTime(post.scheduled_for))}</strong><span>${escape(dayLabel(post.scheduled_for))}</span></div>
         <div class="queue-main">
@@ -1018,6 +1025,23 @@
       }
       return;
     }
+    const requeue = event.target.closest('[data-requeue-post]');
+    if (requeue) {
+      requeue.disabled = true;
+      try {
+        const result = await request('/api/social/posts/requeue', {
+          method: 'POST',
+          body: JSON.stringify({ post_ids: [Number(requeue.dataset.requeuePost)] }),
+        });
+        const count = Number(result.counts?.requeued || 0);
+        message(count ? `Post requeued and rescheduled to the next available slot.` : 'Post was not requeued.', count ? 'success' : 'error');
+        await load();
+      } catch (error) {
+        requeue.disabled = false;
+        message(error.message, 'error');
+      }
+      return;
+    }
     const button = event.target.closest('[data-cancel-post]');
     if (!button) return;
     try {
@@ -1028,6 +1052,24 @@
       message('Post cancelled.', 'success');
       await load();
     } catch (error) {
+      message(error.message, 'error');
+    }
+  });
+
+  $('#queue-requeue-failed')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    if (!window.confirm('Requeue every failed post? Duplicate failed attempts are cancelled and posts are rescheduled to the next available slots.')) return;
+    button.disabled = true;
+    try {
+      const result = await request('/api/social/posts/requeue', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const counts = result.counts || {};
+      message(`Requeued ${Number(counts.requeued || 0)} · cancelled ${Number(counts.cancelled || 0)} duplicates · skipped ${Number(counts.skipped || 0)}.`, 'success');
+      await load();
+    } catch (error) {
+      button.disabled = false;
       message(error.message, 'error');
     }
   });

@@ -299,6 +299,102 @@ def test_linkedin_hold_release_and_requeue_failed_post(temp_db):
         studio.requeue_failed_post(post_id, actor="tester")
 
 
+def test_requeue_failed_posts_dedupes_and_reschedules_future_learned_slots(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips([
+        {
+            "source_filename": f"GD - Topic {index}.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": f"Topic {index}",
+            "duration_seconds": 45,
+            "bundle_upload_id": f"upload_{index}",
+        }
+        for index in range(1, 4)
+    ], actor="test")
+    clips = [int(item["id"]) for item in studio.library()["clips"]]
+    now = datetime.now(timezone.utc)
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, attempts, last_error,
+                idempotency_key, created_at)
+               VALUES (?, 'youtube', 'Failed clip 1 older', ?, 'failed', 4,
+                       'The YouTube connection needs to be reauthorized.',
+                       'failed-yt-1-old', ?)""",
+            (
+                clips[0], (now - timedelta(days=3)).isoformat(),
+                (now - timedelta(days=4)).strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, attempts, last_error,
+                idempotency_key, created_at)
+               VALUES (?, 'youtube', 'Failed clip 1 newer', ?, 'failed', 4,
+                       'The YouTube connection needs to be reauthorized.',
+                       'failed-yt-1-new', ?)""",
+            (
+                clips[0], (now - timedelta(days=2)).isoformat(),
+                (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, attempts, last_error,
+                idempotency_key, created_at)
+               VALUES (?, 'youtube', 'Failed clip 2', ?, 'failed', 4,
+                       'The YouTube connection needs to be reauthorized.',
+                       'failed-yt-2', ?)""",
+            (
+                clips[1], (now - timedelta(days=1)).isoformat(),
+                (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, attempts, idempotency_key)
+               VALUES (?, 'youtube', 'Already scheduled', ?, 'scheduled', 0, 'scheduled-yt-3')""",
+            (clips[2], (now + timedelta(days=1)).replace(hour=21, minute=7, second=0, microsecond=0).isoformat()),
+        )
+        conn.commit()
+    result = studio.requeue_failed_posts(actor="tester", platforms=["youtube"])
+    assert result["counts"] == {"requeued": 2, "cancelled": 1, "skipped": 0}
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        rows = [dict(row) for row in conn.execute(
+            "SELECT id, clip_id, status, attempts, last_error, scheduled_for, idempotency_key "
+            "FROM social_clip_posts ORDER BY id"
+        ).fetchall()]
+    failed = [row for row in rows if row["status"] == "failed"]
+    assert failed == []
+    cancelled = [row for row in rows if row["status"] == "cancelled"]
+    assert len(cancelled) == 1 and cancelled[0]["idempotency_key"] == "failed-yt-1-old"
+    requeued = [row for row in rows if row["status"] == "scheduled" and ":requeued:" in row["idempotency_key"]]
+    assert len(requeued) == 2
+    assert all(row["attempts"] == 0 and row["last_error"] == "" for row in requeued)
+    assert all(datetime.fromisoformat(row["scheduled_for"]) > now for row in requeued)
+    scheduled_days = {row["scheduled_for"][:10] for row in requeued}
+    existing = next(row for row in rows if row["idempotency_key"] == "scheduled-yt-3")
+    assert existing["scheduled_for"] == (now + timedelta(days=1)).replace(
+        hour=21, minute=7, second=0, microsecond=0
+    ).isoformat()
+    assert len(scheduled_days) == 2
+    with connect_database(temp_db.db_path) as conn:
+        audits = conn.execute(
+            "SELECT event_type, COUNT(*) FROM audit_events WHERE entity_type='social_clip_post' "
+            "GROUP BY event_type"
+        ).fetchall()
+    assert dict(audits) == {"cancelled_duplicate": 1, "requeued": 2}
+    library = studio.library()
+    counts = {int(item["id"]): int(item.get("scheduled_count") or 0) for item in library["clips"]}
+    assert counts[clips[0]] == 1 and counts[clips[1]] == 1 and counts[clips[2]] == 1
+
+
 def test_schedule_assigns_a_copy_experiment_arm(temp_db):
     episode_id = _episode(temp_db)
     studio = SocialStudio(temp_db.db_path)

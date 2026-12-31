@@ -14505,6 +14505,11 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     username=str(channel.get("id") or "")[:200],
                     credentials={"refresh_token": refresh_token},
                 )
+                self.service.social_studio.release_holds("youtube")
+                self.service.content_amplification.release_holds("youtube")
+                self.service.social_studio.requeue_failed_posts(
+                    actor="youtube-reconnect", platforms=["youtube"],
+                )
             except PublisherError as exc:
                 logger.warning("YouTube connection failed: %s", exc)
                 target = "/social?connect=youtube&state=error"
@@ -16369,6 +16374,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             "/api/social/schedule-window",
             "/api/social/clips/import",
             "/api/social/posts/cancel",
+            "/api/social/posts/requeue",
             "/api/social/deliveries/retry",
         }:
             if not self._enforce_dashboard_security(required_role="operator", require_csrf=True):
@@ -16387,6 +16393,28 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                         raise SocialStudioError("A valid post id is required.")
                     self.service.social_studio.cancel_post(post_id, actor=actor)
                     result = {"cancelled": post_id}
+                elif self.path == "/api/social/posts/requeue":
+                    raw_ids = payload.get("post_ids") or payload.get("post_id") or []
+                    if not isinstance(raw_ids, list):
+                        raw_ids = [raw_ids]
+                    post_ids = []
+                    for value in raw_ids:
+                        try:
+                            post_ids.append(int(value))
+                        except (TypeError, ValueError):
+                            continue
+                    raw_platforms = payload.get("platforms") or []
+                    if not isinstance(raw_platforms, list):
+                        raw_platforms = [raw_platforms]
+                    platforms = [
+                        str(value).strip().lower() for value in raw_platforms
+                        if str(value).strip()
+                    ]
+                    result = self.service.social_studio.requeue_failed_posts(
+                        actor=actor,
+                        post_ids=post_ids or None,
+                        platforms=platforms or None,
+                    )
                 elif self.path == "/api/social/deliveries/retry":
                     post_id = int(payload.get("post_id") or 0)
                     if post_id <= 0:
@@ -18284,7 +18312,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             return "viewer"
         if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/identity-shared-inbox", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
-            "/api/social/posts/cancel", "/api/social/deliveries/retry",
+            "/api/social/posts/cancel", "/api/social/posts/requeue", "/api/social/deliveries/retry",
             "/api/social/accounts", "/api/social/ingest",
             "/api/growth/cycle", "/api/growth/experiments/ensure",
             "/api/system/catalog/reconcile",

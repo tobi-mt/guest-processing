@@ -984,6 +984,212 @@ class SocialStudio:
             conn.commit()
             return int(cursor.rowcount or 0)
 
+    def requeue_failed_posts(
+        self,
+        *,
+        actor: str,
+        post_ids: Optional[list[int]] = None,
+        platforms: Optional[list[str]] = None,
+    ) -> Dict[str, Any]:
+        """Requeue failed clip posts safely, dedupe duplicates, and reschedule future slots.
+
+        A failed platform group keeps one canonical post, cancels duplicate failed
+        attempts, and moves the canonical row to the next available day for that
+        platform using the shared learned slot model. Existing scheduled posts
+        are never displaced, so a reconnected channel does not receive a burst.
+        """
+        selected_ids = {int(value) for value in (post_ids or []) if str(value).strip().isdigit()}
+        selected_platforms = {
+            _clean(value).lower() for value in (platforms or []) if _clean(value)
+        }
+        with connect_database(self.db_path) as conn:
+            conn.row_factory = __import__("sqlite3").Row
+            rows = [dict(row) for row in conn.execute(
+                "SELECT * FROM social_clip_posts WHERE status='failed' ORDER BY scheduled_for, id"
+            ).fetchall()]
+            if selected_ids:
+                rows = [row for row in rows if int(row["id"]) in selected_ids]
+            if selected_platforms:
+                rows = [
+                    row for row in rows
+                    if str(row.get("platform") or "").lower() in selected_platforms
+                ]
+            if not rows:
+                return {
+                    "requeued": [], "cancelled": [],
+                    "counts": {"requeued": 0, "cancelled": 0, "skipped": 0},
+                }
+            active_pairs = {
+                (int(row["clip_id"]), str(row["platform"] or "").lower())
+                for row in conn.execute(
+                    """SELECT clip_id, platform FROM social_clip_posts
+                       WHERE status IN ('scheduled', 'sending', 'posted')"""
+                ).fetchall()
+            }
+            grouped: Dict[tuple[int, str], list[Dict[str, Any]]] = {}
+            for row in rows:
+                pair = (int(row["clip_id"]), str(row.get("platform") or "").lower())
+                grouped.setdefault(pair, []).append(row)
+            requeued: list[Dict[str, Any]] = []
+            cancelled: list[Dict[str, Any]] = []
+            skipped: list[Dict[str, Any]] = []
+            affected_clips: set[int] = set()
+
+            def audit(row: Dict[str, Any], event_type: str, reason: str, after: Dict[str, Any]) -> None:
+                conn.execute(
+                    """INSERT INTO audit_events
+                       (entity_type, entity_id, event_type, actor, source, reason, before_json, after_json)
+                       VALUES ('social_clip_post', ?, ?, ?, 'social_studio', ?, ?, ?)""",
+                    (
+                        str(int(row["id"])), str(event_type), str(actor or "operator")[:120],
+                        str(reason)[:500],
+                        json.dumps(row, ensure_ascii=False, sort_keys=True, default=str),
+                        json.dumps(after, ensure_ascii=False, sort_keys=True, default=str),
+                    ),
+                )
+
+            def cancel(row: Dict[str, Any], reason: str) -> None:
+                edited = conn.execute(
+                    """UPDATE social_clip_posts
+                       SET status='cancelled', next_attempt_at=NULL, last_error=?
+                       WHERE id=? AND status='failed'""",
+                    (_clean(reason)[:500], int(row["id"])),
+                )
+                if edited.rowcount:
+                    cancelled.append({
+                        "id": int(row["id"]), "clip_id": int(row["clip_id"]),
+                        "platform": str(row["platform"]), "reason": reason,
+                    })
+                    audit(row, "cancelled_duplicate", reason, {"status": "cancelled"})
+                    affected_clips.add(int(row["clip_id"]))
+
+            platform_candidates: Dict[str, list[Dict[str, Any]]] = {}
+            for pair, group in grouped.items():
+                group.sort(key=lambda row: (str(row.get("scheduled_for") or ""), int(row["id"])))
+                canonical = group[-1]
+                if pair in active_pairs:
+                    for row in group:
+                        cancel(
+                            row,
+                            "Superseded: this clip already has a scheduled or published post on this platform.",
+                        )
+                    continue
+                for row in group[:-1]:
+                    cancel(
+                        row,
+                        f"Duplicate failed attempt; superseded by requeued post #{int(canonical['id'])}.",
+                    )
+                platform_candidates.setdefault(pair[1], []).append(canonical)
+
+            local_tz = audience_timezone(conn)
+            now = datetime.now(timezone.utc)
+            today_local = now.astimezone(local_tz).date()
+            occupied: set[tuple[str, str]] = set()
+            for row in conn.execute(
+                """SELECT platform, scheduled_for FROM social_clip_posts
+                   WHERE status IN ('scheduled', 'sending') AND scheduled_for IS NOT NULL"""
+            ).fetchall():
+                try:
+                    moment = datetime.fromisoformat(str(row["scheduled_for"]).replace("Z", "+00:00"))
+                    if moment.tzinfo is None:
+                        moment = moment.replace(tzinfo=timezone.utc)
+                    occupied.add((
+                        str(row["platform"] or "").lower(),
+                        moment.astimezone(local_tz).date().isoformat(),
+                    ))
+                except (TypeError, ValueError):
+                    continue
+
+            for platform, candidates in platform_candidates.items():
+                if platform not in PLATFORM_LIMITS:
+                    for row in candidates:
+                        skipped.append({
+                            "id": int(row["id"]), "platform": platform,
+                            "reason": "Platform is not supported for clip scheduling.",
+                        })
+                    continue
+                candidates.sort(key=lambda row: (
+                    str(row.get("scheduled_for") or ""), int(row["clip_id"]), int(row["id"])
+                ))
+                day = today_local
+                for row in candidates:
+                    slot = None
+                    moment = None
+                    for _ in range(60):
+                        if (platform, day.isoformat()) in occupied:
+                            day += timedelta(days=1)
+                            continue
+                        candidate_slot = choose_best_slot(conn, platform, day)
+                        candidate_moment = to_utc(
+                            day, int(candidate_slot["hour"]),
+                            offset_minutes=7, tz=local_tz,
+                        )
+                        if candidate_moment > now + timedelta(minutes=10):
+                            slot = candidate_slot
+                            moment = candidate_moment
+                            break
+                        day += timedelta(days=1)
+                    if slot is None or moment is None:
+                        skipped.append({
+                            "id": int(row["id"]), "platform": platform,
+                            "reason": "No future slot was available.",
+                        })
+                        continue
+                    key = (
+                        f"clip:{int(row['clip_id'])}:{platform}:"
+                        f"{moment.astimezone(local_tz).strftime('%Y%m%d')}:requeued:{int(row['id'])}"
+                    )
+                    edited = conn.execute(
+                        """UPDATE social_clip_posts
+                           SET status='scheduled', attempts=0, next_attempt_at=NULL,
+                               last_error='', provider='', provider_post_id='',
+                               provider_permalink='', scheduled_for=?, idempotency_key=?
+                           WHERE id=? AND status='failed'""",
+                        (moment.isoformat(), key, int(row["id"])),
+                    )
+                    if not edited.rowcount:
+                        skipped.append({
+                            "id": int(row["id"]), "platform": platform,
+                            "reason": "Post was no longer failed.",
+                        })
+                        continue
+                    occupied.add((platform, day.isoformat()))
+                    entry = {
+                        "id": int(row["id"]),
+                        "clip_id": int(row["clip_id"]),
+                        "platform": platform,
+                        "scheduled_for": moment.isoformat(),
+                        "slot_source": str(slot.get("source") or ""),
+                        "slot_confidence": slot.get("confidence"),
+                        "trim_to_seconds": row.get("trim_to_seconds"),
+                    }
+                    requeued.append(entry)
+                    audit(
+                        row, "requeued",
+                        "Requeued failed post and rescheduled to the next available learned slot.",
+                        {"status": "scheduled", **entry},
+                    )
+                    affected_clips.add(int(row["clip_id"]))
+                    day += timedelta(days=1)
+            for clip_id in affected_clips:
+                conn.execute(
+                    """UPDATE social_clips SET scheduled_count=(
+                           SELECT COUNT(*) FROM social_clip_posts
+                           WHERE clip_id=? AND status IN ('scheduled', 'sending', 'posted')) WHERE id=?""",
+                    (int(clip_id), int(clip_id)),
+                )
+            conn.commit()
+        return {
+            "requeued": requeued,
+            "cancelled": cancelled,
+            "skipped": skipped,
+            "counts": {
+                "requeued": len(requeued),
+                "cancelled": len(cancelled),
+                "skipped": len(skipped),
+            },
+        }
+
     def requeue_failed_post(self, post_id: int, *, actor: str) -> Dict[str, Any]:
         """Requeue one failed post with fresh attempts and an audit trail."""
         with connect_database(self.db_path) as conn:
