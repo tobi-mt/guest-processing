@@ -299,7 +299,7 @@ class GuestDatabase:
                 interview_time = datetime.fromisoformat(interview_date.replace("z", "+00:00")).date()
                 published_at = datetime.fromisoformat(str(item["published_at"]).replace("Z", "+00:00"))
                 canonical_date = datetime.fromisoformat(
-                    str(matches[0]["release_date"] or "").replace("Z", "+00:00")
+                    str(canonical["release_date"] or "").replace("Z", "+00:00")
                 ).date()
             except ValueError:
                 continue

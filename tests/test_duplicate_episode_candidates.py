@@ -5,18 +5,6 @@ from guest_database_manager.web_interface import GuestWebService
 
 
 def test_duplicate_candidate_uses_same_title_canonical_when_identity_is_reused(temp_db):
-    canonical_id, _ = temp_db.upsert_episode({
-        "guest_name": "Shared Identity Guest",
-        "guest_email": "shared@example.com",
-        "episode_title": "Canonical Episode",
-        "interview_date": "2024-01-10",
-        "release_date": "2026-06-02",
-        "release_status": "released",
-        "production_status": "released",
-        "promotion_status": "released",
-        "source_type": "release_queue",
-        "transcript_text": "Canonical transcript.",
-    })
     other_released_id, _ = temp_db.upsert_episode({
         "guest_name": "Shared Identity Guest",
         "guest_email": "shared@example.com",
@@ -28,6 +16,18 @@ def test_duplicate_candidate_uses_same_title_canonical_when_identity_is_reused(t
         "promotion_status": "released",
         "source_type": "release_queue",
         "transcript_text": "Other transcript.",
+    })
+    canonical_id, _ = temp_db.upsert_episode({
+        "guest_name": "Shared Identity Guest",
+        "guest_email": "shared@example.com",
+        "episode_title": "Canonical Episode",
+        "interview_date": "2024-01-10",
+        "release_date": "2026-06-02",
+        "release_status": "released",
+        "production_status": "released",
+        "promotion_status": "released",
+        "source_type": "release_queue",
+        "transcript_text": "Canonical transcript.",
     })
     with sqlite3.connect(temp_db.db_path) as conn:
         duplicate_id = conn.execute(
