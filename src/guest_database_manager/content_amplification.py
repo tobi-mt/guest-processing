@@ -3225,9 +3225,20 @@ class ContentAmplification:
             )
             if fallback:
                 opening = [fallback]
+        context_paragraphs: list[str] = []
+        for sentence in sentences:
+            if sentence in opening or sentence in context_paragraphs:
+                continue
+            context_paragraphs.append(sentence)
+            if len(context_paragraphs) >= 2:
+                break
         points: list[str] = list(bullets)
         for sentence in sentences:
-            if sentence not in opening and sentence not in points:
+            if (
+                sentence not in opening
+                and sentence not in context_paragraphs
+                and sentence not in points
+            ):
                 points.append(sentence)
             if len(points) >= 5:
                 break
@@ -3290,6 +3301,7 @@ class ContentAmplification:
 
         def render(
             opening_lines: list[str],
+            extra_paragraphs: list[str],
             key_points: list[str],
             pull_quote: str,
             include_question: bool = True,
@@ -3297,6 +3309,7 @@ class ContentAmplification:
             sections: list[str] = []
             if opening_lines:
                 sections.append(" ".join(opening_lines))
+            sections.extend(extra_paragraphs)
             if key_points:
                 sections.append(
                     "WHAT WE EXPLORE\n" + "\n".join(f"• {point}" for point in key_points)
@@ -3318,11 +3331,13 @@ class ContentAmplification:
             return strip_host_names("\n\n".join(sections), preserve_lines=True)
 
         limit = caption_limit("substack")
-        text = render(opening, points, quote)
+        text = render(opening, context_paragraphs, points, quote)
         if len(text) > limit:
-            text = render(opening[:1], points[:3], "", include_question=True)
+            text = render(opening[:2], context_paragraphs[:1], points[:4], quote)
         if len(text) > limit:
-            text = render(opening[:1], points[:2], "", include_question=True)
+            text = render(opening[:1], [], points[:3], "", include_question=True)
+        if len(text) > limit:
+            text = render(opening[:1], [], points[:2], "", include_question=True)
         if len(text) > limit:
             text = _truncate_words(text, limit)
         return text
