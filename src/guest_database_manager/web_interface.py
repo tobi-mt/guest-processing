@@ -107,7 +107,7 @@ from guest_database_manager.bundle_social import BundleSocialClient, BundleSocia
 from guest_database_manager.buffer_social import (
     BUFFER_SINGLE_UPLOAD_BYTES,
     BufferPublisher,
-    buffer_credentials_from_provider_app,
+    buffer_social_client_from_provider_app,
 )
 from guest_database_manager.social_video import render_pack_short
 from guest_database_manager.public_ratings import PublicRatingsCollector
@@ -1373,11 +1373,8 @@ class GuestWebService:
             app = self.provider_apps.get("buffer")
         except Exception:
             app = None
-        credentials = buffer_credentials_from_provider_app(app)
-        if not credentials:
-            return None
         try:
-            return BufferPublisher(credentials)
+            return buffer_social_client_from_provider_app(app)
         except PublisherError:
             return None
 

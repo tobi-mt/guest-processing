@@ -25,12 +25,72 @@ BUFFER_PLATFORM_SERVICES = {
 BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
 BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
 BUFFER_CHANNEL_CACHE_ENV = "MIRROR_TALK_BUFFER_CHANNEL_CACHE_SECONDS"
+BUFFER_FALLBACK_KEYS_ENV = "MIRROR_TALK_BUFFER_FALLBACK_API_KEYS"
 _BUFFER_RATE_LIMIT_UNTIL: Dict[str, float] = {}
 _BUFFER_CHANNEL_CACHE: Dict[str, tuple[float, List[Dict[str, Any]]]] = {}
 
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _buffer_key_fingerprint(api_key: str) -> str:
+    return hashlib.sha256(str(api_key or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _normalized_channel_text(*values: Any) -> str:
+    return "".join(
+        character for character in " ".join(_text(value) for value in values).casefold()
+        if character.isalnum()
+    )
+
+
+def _is_mirror_talk_channel(platform: str, channel: Dict[str, Any]) -> bool:
+    """Only accept fallback channels that clearly belong to Mirror Talk.
+
+    Buffer keys can belong to separate organizations with unrelated brands. A
+    fallback key must never publish Mirror Talk content to another account just
+    because it exposes the same network.
+    """
+    platform = _text(platform).casefold()
+    service = _text(channel.get("service")).casefold()
+    text = _normalized_channel_text(
+        channel.get("name"), channel.get("displayName"), channel.get("externalLink"),
+        channel.get("descriptor"),
+    )
+    if platform == "linkedin":
+        channel_type = _text(channel.get("type")).casefold()
+        return (
+            service in BUFFER_PLATFORM_SERVICES["linkedin"]
+            and channel_type != "profile"
+            and "mirrortalk" in text
+        )
+    if platform == "x":
+        return service in BUFFER_PLATFORM_SERVICES["x"] and "mirrortalk" in text
+    if platform == "tiktok":
+        return service in BUFFER_PLATFORM_SERVICES["tiktok"] and "mirrortalk" in text
+    if platform == "instagram":
+        return service in BUFFER_PLATFORM_SERVICES["instagram"]
+    return False
+
+
+def _looks_like_buffer_rate_limit(message: Any) -> bool:
+    folded = " ".join(_text(message).casefold().split())
+    return any(marker in folded for marker in (
+        "rate limit", "rate-limit", "quota", "too many requests",
+        "limit reached", "limit exceeded", "api limit", "exceeded your",
+    ))
+
+
+def _buffer_should_try_next_key(error: Exception) -> bool:
+    """True when another Buffer key can safely recover the failed operation."""
+    message = " ".join(str(error or "").split()).casefold()
+    return any(marker in message for marker in (
+        "rate limit", "quota", "limit reached", "too many requests",
+        "rejected the api key", "http 401", "http 429", "http 403",
+        "lacks permission", "api key is not configured",
+        "no buffer organization", "connect the mirror talk", "connect @",
+    ))
 
 
 class BufferPublisher:
@@ -106,6 +166,9 @@ class BufferPublisher:
             raise PublisherError("Buffer returned an unreadable API response.") from exc
         if payload.get("errors"):
             message = payload["errors"][0].get("message") if isinstance(payload["errors"][0], dict) else ""
+            if _looks_like_buffer_rate_limit(message):
+                _BUFFER_RATE_LIMIT_UNTIL[rate_key] = time.monotonic() + 3600
+                raise PublisherError("Buffer API rate limit reached; retry later.")
             raise PublisherError(f"Buffer API error: {_text(message) or 'unknown error'}")
         return payload.get("data") or {}
 
@@ -290,6 +353,13 @@ class BufferPublisher:
         except requests.RequestException as exc:
             raise PublisherError(f"Buffer could not receive the {label} upload.") from exc
         if response.status_code == 429:
+            try:
+                retry_after = int(float(response.headers.get("Retry-After") or 3600))
+            except (TypeError, ValueError):
+                retry_after = 3600
+            _BUFFER_RATE_LIMIT_UNTIL[_buffer_key_fingerprint(self.api_key)] = (
+                time.monotonic() + max(60, retry_after)
+            )
             raise PublisherError("Buffer upload rate limit reached; retry later.")
         if response.status_code == 403:
             raise PublisherError("Buffer API key lacks permission to upload media.")
@@ -330,6 +400,13 @@ class BufferPublisher:
         except requests.RequestException as exc:
             raise PublisherError("Buffer could not start the video download.") from exc
         if response.status_code == 429:
+            try:
+                retry_after = int(float(response.headers.get("Retry-After") or 3600))
+            except (TypeError, ValueError):
+                retry_after = 3600
+            _BUFFER_RATE_LIMIT_UNTIL[_buffer_key_fingerprint(self.api_key)] = (
+                time.monotonic() + max(60, retry_after)
+            )
             raise PublisherError("Buffer upload rate limit reached; retry later.")
         if response.status_code == 403:
             raise PublisherError("Buffer API key lacks permission to upload media.")
@@ -579,3 +656,243 @@ def buffer_credentials_from_provider_app(app: Optional[Dict[str, str]]) -> Optio
     if api_key:
         return {"organization_id": organization_id, "api_key": api_key}
     return None
+
+
+def buffer_fallback_credentials() -> List[Dict[str, str]]:
+    """Parse optional labelled Buffer fallback keys without logging their values.
+
+    Entries are comma/newline separated, in priority order:
+      label=api_key  or  api_key  or  label=api_key|organization_id
+    """
+    raw = os.environ.get(BUFFER_FALLBACK_KEYS_ENV, "")
+    result: List[Dict[str, str]] = []
+    for entry in raw.replace("\n", ",").split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        label = ""
+        key = item
+        if "=" in item:
+            label, key = (part.strip() for part in item.split("=", 1))
+        organization_id = ""
+        if "|" in key:
+            key, organization_id = (part.strip() for part in key.split("|", 1))
+        if not key:
+            continue
+        result.append({
+            "label": label or f"fallback-{len(result) + 1}",
+            "api_key": key,
+            "organization_id": organization_id,
+        })
+    return result
+
+
+def buffer_social_client_from_provider_app(app: Optional[Dict[str, str]]) -> Any:
+    """Build a Buffer client that safely rotates through fallback keys."""
+    credentials = buffer_credentials_from_provider_app(app)
+    if not credentials:
+        return None
+    fallbacks = buffer_fallback_credentials()
+    if fallbacks:
+        return BufferPublisherPool(credentials, fallbacks)
+    return BufferPublisher(credentials)
+
+
+class BufferPublisherPool:
+    """Rotate Buffer API keys when the primary key is rate-limited or rejected.
+
+    Every fallback key is evaluated independently because it may belong to a
+    different Buffer organization. A key is only used for a platform when its
+    channel is a Mirror Talk account; unrelated brands in another organization
+    are never posted to accidentally.
+    """
+
+    def __init__(
+        self,
+        credentials: Dict[str, Any],
+        fallback_credentials: List[Dict[str, Any]],
+    ):
+        primary = BufferPublisher(credentials)
+        self._clients: List[tuple[str, BufferPublisher]] = [("primary", primary)]
+        seen = {_buffer_key_fingerprint(primary.api_key)}
+        for index, item in enumerate(fallback_credentials or [], start=1):
+            api_key = _text(item.get("api_key"))
+            if not api_key:
+                continue
+            fingerprint = _buffer_key_fingerprint(api_key)
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            label = _text(item.get("label")) or f"fallback-{index}"
+            client_credentials = {
+                "api_key": api_key,
+                "organization_id": _text(item.get("organization_id")),
+            }
+            try:
+                client = BufferPublisher(client_credentials, platforms=list(primary.platforms))
+            except PublisherError:
+                continue
+            self._clients.append((label, client))
+        self.platforms = list(primary.platforms)
+
+    def verify(self) -> Dict[str, Any]:
+        errors: List[str] = []
+        for label, client in self._clients:
+            try:
+                organization_id = client.resolve_organization_id()
+                mapped = client.channel_platforms()
+            except PublisherError as exc:
+                errors.append(f"{label}: {exc}")
+                continue
+            platforms = {
+                platform: {
+                    "channel_id": _text(channel.get("id")),
+                    "name": _text(channel.get("name")),
+                    "service": _text(channel.get("service")),
+                }
+                for platform, channel in mapped.items()
+                if _is_mirror_talk_channel(platform, {
+                    **channel,
+                    "displayName": channel.get("displayName") or channel.get("name"),
+                    "type": channel.get("type") or "",
+                })
+            }
+            return {
+                "organization_id": organization_id,
+                "platforms": platforms,
+                "active_key": label,
+            }
+        raise PublisherError(
+            "Buffer failed on all configured keys: " + "; ".join(errors)
+        )
+
+    def channel_platforms(self) -> Dict[str, Dict[str, Any]]:
+        errors: List[str] = []
+        collected: Dict[str, Dict[str, Any]] = {}
+        primary_succeeded = False
+        required = {platform for platform in self.platforms if platform != "instagram"}
+        for index, (label, client) in enumerate(self._clients):
+            try:
+                mapped = client.channel_platforms()
+            except PublisherError as exc:
+                errors.append(f"{label}: {exc}")
+                continue
+            validated = {
+                platform: channel
+                for platform, channel in mapped.items()
+                if _is_mirror_talk_channel(platform, channel)
+            }
+            if index == 0:
+                primary_succeeded = True
+                collected.update(validated)
+                if required.issubset(collected):
+                    return collected
+                continue
+            for platform, channel in validated.items():
+                if platform not in collected:
+                    collected[platform] = channel
+        if collected:
+            return collected
+        if primary_succeeded:
+            return {}
+        if errors:
+            raise PublisherError(
+                "Buffer failed on all configured keys: " + "; ".join(errors)
+            )
+        return {}
+
+    def instagram_channel(
+        self, *, ig_user_id: str = "", username: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        for _label, client in self._clients:
+            try:
+                channel = client.instagram_channel(
+                    ig_user_id=ig_user_id, username=username
+                )
+            except PublisherError:
+                continue
+            if channel:
+                return channel
+        return None
+
+    def create_post(self, platform: str, text: str, **kwargs: Any) -> Dict[str, Any]:
+        platform_key = _text(platform).casefold()
+        if platform_key not in BUFFER_PLATFORM_SERVICES:
+            raise PublisherError("Buffer is configured for TikTok, X, LinkedIn and Instagram.")
+        if not _text(text):
+            raise PublisherError("A Buffer caption is required.")
+        errors: List[str] = []
+        last_error: Optional[PublisherError] = None
+        for label, client in self._clients:
+            if platform_key == "instagram":
+                try:
+                    channel = client.instagram_channel(
+                        ig_user_id=_text(kwargs.get("instagram_user_id")),
+                        username=_text(kwargs.get("instagram_username")),
+                    )
+                except PublisherError as exc:
+                    errors.append(f"{label}: {exc}")
+                    last_error = exc
+                    continue
+                if not channel:
+                    handle = _text(kwargs.get("instagram_username")).lstrip("@") or _text(
+                        kwargs.get("instagram_user_id")
+                    ) or "Instagram"
+                    errors.append(f"{label}: no matching @{handle} Instagram channel")
+                    continue
+            else:
+                try:
+                    mapped = client.channel_platforms()
+                except PublisherError as exc:
+                    errors.append(f"{label}: {exc}")
+                    last_error = exc
+                    continue
+                channel = mapped.get(platform_key)
+                if not channel or not _is_mirror_talk_channel(platform_key, channel):
+                    errors.append(f"{label}: no Mirror Talk {platform_key} channel")
+                    continue
+            try:
+                result = client.create_post(platform_key, text, **kwargs)
+            except PublisherError as exc:
+                last_error = exc
+                if _buffer_should_try_next_key(exc):
+                    errors.append(f"{label}: {exc}")
+                    continue
+                raise
+            result = dict(result)
+            result["buffer_key_label"] = label
+            return result
+        message = "Buffer failed on all configured keys: " + "; ".join(errors)
+        raise PublisherError(message) from last_error
+
+    def get_post(self, post_id: str) -> Dict[str, Any]:
+        errors: List[str] = []
+        last_error: Optional[PublisherError] = None
+        for label, client in self._clients:
+            try:
+                return client.get_post(post_id)
+            except PublisherError as exc:
+                errors.append(f"{label}: {exc}")
+                last_error = exc
+        raise PublisherError(
+            "Buffer could not read the post from any configured key: " + "; ".join(errors)
+        ) from last_error
+
+    def get_post_metrics(self, post_id: str) -> Dict[str, Any]:
+        errors: List[str] = []
+        last_error: Optional[PublisherError] = None
+        for label, client in self._clients:
+            try:
+                return client.get_post_metrics(post_id)
+            except PublisherError as exc:
+                errors.append(f"{label}: {exc}")
+                last_error = exc
+        raise PublisherError(
+            "Buffer could not read post metrics from any configured key: " + "; ".join(errors)
+        ) from last_error
+
+    def resolve_organization_id(self) -> str:
+        return self._clients[0][1].resolve_organization_id()
+
+    def organizations(self) -> List[Dict[str, str]]:
+        return self._clients[0][1].organizations()

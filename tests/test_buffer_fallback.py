@@ -1,0 +1,242 @@
+import pytest
+
+from guest_database_manager.buffer_social import (
+    BUFFER_FALLBACK_KEYS_ENV,
+    BufferPublisher,
+    BufferPublisherPool,
+    buffer_fallback_credentials,
+    buffer_social_client_from_provider_app,
+)
+from guest_database_manager.social_providers import PublisherError
+
+
+class FakeBufferResponse:
+    def __init__(self, payload=None, *, status=200, headers=None):
+        self._payload = payload or {}
+        self.status_code = status
+        self.ok = 200 <= status < 300
+        self.headers = headers or {}
+        self.content = b"json"
+
+    def json(self):
+        return self._payload
+
+
+def _token(kwargs):
+    return str(kwargs["headers"]["Authorization"]).split()[-1]
+
+
+def test_fallback_credentials_parse_labels_and_optional_organization(monkeypatch):
+    monkeypatch.setenv(
+        BUFFER_FALLBACK_KEYS_ENV,
+        "MT=key-one, key-two ,YBD=key-three|org-three",
+    )
+    parsed = buffer_fallback_credentials()
+    assert [(item["label"], item["api_key"], item["organization_id"]) for item in parsed] == [
+        ("MT", "key-one", ""),
+        ("fallback-2", "key-two", ""),
+        ("YBD", "key-three", "org-three"),
+    ]
+    monkeypatch.setenv(BUFFER_FALLBACK_KEYS_ENV, "")
+    assert buffer_fallback_credentials() == []
+    assert isinstance(
+        buffer_social_client_from_provider_app(
+            {"client_id": "org-primary", "client_secret": "primary-key"}
+        ),
+        BufferPublisher,
+    )
+    monkeypatch.setenv(BUFFER_FALLBACK_KEYS_ENV, "MT=key-one")
+    service = buffer_social_client_from_provider_app(
+        {"client_id": "org-primary", "client_secret": "primary-key"}
+    )
+    assert isinstance(service, BufferPublisherPool)
+    assert "primary-key" not in repr(service)
+    assert "key-one" not in repr(service)
+
+
+def test_buffer_pool_refuses_rate_limit_fallback_to_another_brand_x_account(monkeypatch):
+    creates = []
+    uploads = []
+    channels = {
+        "primary-key": [{
+            "id": "ch-x", "name": "mirrortalkTO", "displayName": "mirrortalkTO",
+            "service": "twitter", "type": "profile",
+            "externalLink": "https://twitter.com/mirrortalkTO",
+        }],
+        "ybd-key": [{
+            "id": "ch-ybd-x", "name": "YourBookDigest", "displayName": "YourBookDigest",
+            "service": "twitter", "type": "profile",
+            "externalLink": "https://twitter.com/YourBookDigest",
+        }],
+    }
+
+    def fake_post(url, **kwargs):
+        token = _token(kwargs)
+        if url == "https://uploads.buffer.com/uploads":
+            uploads.append(token)
+            return FakeBufferResponse({"id": "asset-1", "status": "ready"}, status=201)
+        assert url == "https://api.buffer.com"
+        query = kwargs["json"]["query"]
+        if "BufferOrganizations" in query:
+            return FakeBufferResponse({"data": {"account": {"organizations": [
+                {"id": "org-primary", "name": "My Organization"}
+                if token == "primary-key" else {"id": "org-ybd", "name": "My organization"},
+            ]}}})
+        if "channels(input" in query:
+            return FakeBufferResponse({"data": {"channels": channels[token]}})
+        if "createPost" in query:
+            creates.append(token)
+            if token == "primary-key":
+                return FakeBufferResponse(status=429, headers={"Retry-After": "3600"})
+            return FakeBufferResponse({"data": {"createPost": {"post": {
+                "id": "buffer-wrong", "dueAt": "2026-12-31T10:00:00.000Z",
+            }}}})
+        raise AssertionError(query)
+    for feed in channels.values():
+        feed[:] = [dict(channel) for channel in feed]
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    pool = BufferPublisherPool(
+        {"organization_id": "org-primary", "api_key": "primary-key"},
+        [{"label": "YBD", "api_key": "ybd-key"}],
+    )
+    with pytest.raises(PublisherError) as excinfo:
+        pool.create_post("x", "Mirror Talk post", images=[b"png"])
+    assert "rate limit" in str(excinfo.value)
+    assert "no Mirror Talk x channel" in str(excinfo.value)
+    assert creates == ["primary-key"]
+    assert "ybd-key" not in uploads
+
+
+def test_buffer_pool_uses_mirror_talk_instagram_fallback_key_and_exact_account(monkeypatch):
+    creates = []
+    uploads = []
+    channels = {
+        "primary-key": [{
+            "id": "ch-x", "name": "mirrortalkTO", "service": "twitter", "type": "profile",
+        }],
+        "mt-key": [{
+            "id": "ch-ig", "name": "mirrortalk.podcast", "service": "instagram",
+            "type": "business", "serviceId": "17841406790820376",
+            "externalLink": "https://instagram.com/mirrortalk.podcast",
+        }],
+    }
+
+    def fake_post(url, **kwargs):
+        token = _token(kwargs)
+        if url == "https://uploads.buffer.com/uploads":
+            uploads.append(token)
+            return FakeBufferResponse({"id": "asset-ig", "status": "ready"}, status=201)
+        assert url == "https://api.buffer.com"
+        query = kwargs["json"]["query"]
+        if "BufferOrganizations" in query:
+            return FakeBufferResponse({"data": {"account": {"organizations": [
+                {"id": "org-primary", "name": "My Organization"}
+                if token == "primary-key" else {"id": "org-mt", "name": "My Organization"},
+            ]}}})
+        if "channels(input" in query:
+            return FakeBufferResponse({"data": {"channels": channels[token]}})
+        if "createPost" in query:
+            creates.append((token, kwargs["json"]["variables"]["input"]))
+            return FakeBufferResponse({"data": {"createPost": {"post": {
+                "id": "buffer-ig-1", "dueAt": "2026-12-31T10:00:00.000Z",
+            }}}})
+        raise AssertionError(query)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    pool = BufferPublisherPool(
+        {"organization_id": "org-primary", "api_key": "primary-key"},
+        [{"label": "MT", "api_key": "mt-key"}],
+    )
+    result = pool.create_post(
+        "instagram",
+        "Mirror Talk caption",
+        images=[b"png"],
+        instagram_user_id="17841406790820376",
+        instagram_username="@mirrortalk.podcast",
+    )
+    assert result["provider_post_id"] == "buffer-ig-1"
+    assert result["buffer_key_label"] == "MT"
+    assert uploads == ["mt-key"]
+    assert creates == [("mt-key", creates[0][1])]
+    assert creates[0][1]["channelId"] == "ch-ig"
+
+    with pytest.raises(PublisherError) as excinfo:
+        pool.create_post(
+            "instagram",
+            "Mirror Talk caption",
+            images=[b"png"],
+            instagram_username="@thereelconvos",
+        )
+    assert "no matching @thereelconvos" in str(excinfo.value)
+    assert len(creates) == 1
+
+
+def test_buffer_pool_channel_discovery_rejects_unrelated_fallback_brand(monkeypatch):
+    channels = {
+        "primary-key": [],
+        "ybd-key": [{
+            "id": "ch-ybd-x", "name": "YourBookDigest", "displayName": "YourBookDigest",
+            "service": "twitter", "type": "profile",
+        }],
+    }
+
+    def fake_post(url, **kwargs):
+        token = _token(kwargs)
+        query = kwargs["json"]["query"]
+        if "BufferOrganizations" in query:
+            return FakeBufferResponse({"data": {"account": {"organizations": [
+                {"id": "org-primary", "name": "My Organization"},
+            ]}}})
+        if "channels(input" in query:
+            if token == "primary-key":
+                return FakeBufferResponse(status=429, headers={"Retry-After": "3600"})
+            return FakeBufferResponse({"data": {"channels": channels[token]}})
+        raise AssertionError(query)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    pool = BufferPublisherPool(
+        {"organization_id": "org-primary", "api_key": "primary-key"},
+        [{"label": "YBD", "api_key": "ybd-key"}],
+    )
+    with pytest.raises(PublisherError) as excinfo:
+        pool.channel_platforms()
+    assert "rate limit" in str(excinfo.value)
+    assert "ch-ybd-x" not in str(excinfo.value)
+
+
+def test_buffer_pool_primary_success_does_not_call_fallback_keys(monkeypatch):
+    calls = []
+
+    def fake_post(url, **kwargs):
+        token = _token(kwargs)
+        calls.append((token, url))
+        if url == "https://uploads.buffer.com/uploads":
+            return FakeBufferResponse({"id": "asset-li", "status": "ready"}, status=201)
+        assert url == "https://api.buffer.com"
+        query = kwargs["json"]["query"]
+        assert token == "primary-key"
+        if "BufferOrganizations" in query:
+            return FakeBufferResponse({"data": {"account": {"organizations": [
+                {"id": "org-primary", "name": "My Organization"},
+            ]}}})
+        if "channels(input" in query:
+            return FakeBufferResponse({"data": {"channels": [{
+                "id": "ch-li", "name": "mirror-talk-podcast", "service": "linkedin", "type": "page",
+                "displayName": "Mirror Talk: Soulful Conversations",
+            }]}})
+        if "createPost" in query:
+            return FakeBufferResponse({"data": {"createPost": {"post": {
+                "id": "buffer-li-1", "dueAt": "2026-12-31T10:00:00.000Z",
+            }}}})
+        raise AssertionError(query)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    pool = BufferPublisherPool(
+        {"organization_id": "org-primary", "api_key": "primary-key"},
+        [{"label": "MT", "api_key": "mt-key"}],
+    )
+    result = pool.create_post("linkedin", "Mirror Talk LinkedIn post", images=[b"png"])
+    assert result["provider_post_id"] == "buffer-li-1"
+    assert result["buffer_key_label"] == "primary"
+    assert {token for token, _url in calls} == {"primary-key"}

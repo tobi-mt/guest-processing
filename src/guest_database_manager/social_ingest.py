@@ -18,7 +18,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from guest_database_manager.buffer_social import (
     BufferPublisher,
-    buffer_credentials_from_provider_app,
+    buffer_social_client_from_provider_app,
 )
 from guest_database_manager.db_connection import connect_database
 from guest_database_manager.scheduling_intelligence import (
@@ -124,11 +124,11 @@ class SocialIngest:
             return list(self._buffer_platforms_cache[1])
         platforms: list[str] = []
         try:
-            credentials = buffer_credentials_from_provider_app(
+            client = buffer_social_client_from_provider_app(
                 ProviderAppStore(self.db_path).get("buffer")
             )
-            if credentials:
-                channels = BufferPublisher(credentials).channel_platforms()
+            if client:
+                channels = client.channel_platforms()
                 platforms = [
                     name for name in ACTIVE_PLATFORMS
                     if name in {"x", "tiktok"} and name in channels
