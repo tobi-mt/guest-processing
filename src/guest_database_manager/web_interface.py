@@ -16698,6 +16698,22 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, result)
             return
 
+        if self.path == "/api/identity-shared-inbox":
+            payload = self._read_json_payload()
+            try:
+                result = self.service.database.confirm_shared_contact_email(
+                    _normalize_text(payload.get("email")),
+                    actor=str((self._session_claims() or {}).get("sub") or "operator"),
+                    reason=_normalize_text(payload.get("reason")),
+                    label=_normalize_text(payload.get("label")),
+                )
+            except (TypeError, ValueError, RuntimeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.service._invalidate_payload_cache("guests", "guests_lite", "operations", "planning")
+            self._send_json(HTTPStatus.OK, {"shared_inbox": result})
+            return
+
         if self.path == "/api/intake":
             if not self._is_authorized_request():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized intake request"})
@@ -18041,7 +18057,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
     def _required_role_for_request(method: str, path: str) -> str:
         if method == "GET":
             return "viewer"
-        if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
+        if method == "DELETE" or path in {"/api/action-queue/duplicate-review", "/api/import", "/api/episodes/import", "/api/system/backup", "/api/exports", "/api/identity-merge", "/api/identity-shared-inbox", "/api/recommendation-learning/settings", "/api/recommendation-learning/promote", "/api/recommendation-learning/rollback", "/api/recommendation-learning/cycle", "/api/podcast-reach/refresh", "/api/analytics-connectors/openpodcast/sync", "/api/analytics-connectors/google/connect", "/api/analytics-connectors/google/sync", "/api/analytics-connectors/local/configure",
             "/api/social/schedule", "/api/social/schedule-window", "/api/social/clips/import",
             "/api/social/posts/cancel", "/api/social/deliveries/retry",
             "/api/social/accounts", "/api/social/ingest",

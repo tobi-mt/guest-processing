@@ -2008,6 +2008,29 @@ if (identityReviewButton) {
     try {
       await loadCandidates();
       aiModalBody.onclick = async (event) => {
+        const sharedInboxButton = event.target.closest("[data-shared-inbox]");
+        if (sharedInboxButton) {
+          const email = sharedInboxButton.dataset.sharedInbox || "";
+          const reason = await window.WorkspaceShell?.requestDecision({
+            title: "Confirm shared inbox",
+            description: `Keep every named guest on ${email} as a separate identity. This group will stop appearing as duplicate guests.`,
+            label: "Reason",
+            confirmLabel: "Keep guests separate",
+          });
+          if (!reason) return;
+          sharedInboxButton.disabled = true;
+          try {
+            await fetchJSON("/api/identity-shared-inbox", {
+              method: "POST",
+              body: JSON.stringify({email, reason}),
+            });
+            await loadCandidates();
+            await loadGuests();
+          } catch (error) {
+            showAIModal("Shared inbox update failed", `<p class="error">${escapeHtml(error.message)}</p>`);
+          }
+          return;
+        }
         const button = event.target.closest("[data-merge-survivor]");
         if (!button) return;
         const survivorId = Number(button.dataset.mergeSurvivor);
@@ -2143,6 +2166,7 @@ function renderIdentityCandidates(candidates) {
     <section class="identity-candidate">
       <h3>${escapeHtml(String(candidate.match_type || "possible duplicate").replaceAll("_", " "))}: ${escapeHtml(candidate.match_value || "")}</h3>
       <p class="inline-muted">Shared inboxes can represent different people. Compare the name, application history, and public profile before merging.</p>
+      ${candidate.match_type === "exact_email" ? `<div class="form-actions"><button type="button" class="secondary-button small-button" data-shared-inbox="${escapeHtml(candidate.match_value || "")}">Keep as shared inbox (not duplicates)</button></div>` : ""}
       ${(candidate.guests || []).map((guest, index) => `
         <div class="mini-card">
           <strong>${escapeHtml(guest.full_name || "Unnamed guest")}</strong>

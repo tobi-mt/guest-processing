@@ -805,7 +805,7 @@ def test_dashboard_defaults_to_all_guests_and_needs_review_uses_canonical_stage(
     assert 'class="preset-chip" data-guest-preset="needs_review"' in html
     assert 'let activeGuestPreset = "all";' in javascript
     assert 'guest.workflow?.stage === "review"' in javascript
-    assert 'app.js?v=20261220.1' in html
+    assert 'app.js?v=20261231.1' in html
 
 
 def test_schedule_dialog_uses_native_modal_and_restores_focus() -> None:

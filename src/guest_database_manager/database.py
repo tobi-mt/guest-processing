@@ -1314,10 +1314,101 @@ class GuestDatabase:
             )
             return [dict(row) for row in cursor.fetchall()]
 
+    def list_shared_contact_emails(self) -> List[Dict[str, Any]]:
+        """Return verified shared inboxes that are not duplicate identities."""
+        try:
+            with self._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT * FROM shared_contact_emails ORDER BY normalized_email"
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except sqlite3.OperationalError:
+            return []
+
+    def confirm_shared_contact_email(
+        self,
+        email: str,
+        *,
+        actor: str,
+        reason: str,
+        label: str = "",
+    ) -> Dict[str, Any]:
+        """Mark an inbox as shared so distinct guests are never treated as duplicates."""
+        normalized = _normalized_identity(email)
+        if "@" not in normalized:
+            raise ValueError("A valid email address is required")
+        if not reason.strip():
+            raise ValueError("A reason is required")
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute(
+                """INSERT INTO shared_contact_emails (normalized_email, label, reason, confirmed_by)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(normalized_email) DO UPDATE SET
+                     label = excluded.label,
+                     reason = excluded.reason,
+                     confirmed_by = excluded.confirmed_by,
+                     created_at = CURRENT_TIMESTAMP""",
+                (normalized, label.strip(), reason.strip(), actor.strip() or "operator"),
+            )
+            row = conn.execute(
+                "SELECT * FROM shared_contact_emails WHERE normalized_email = ?",
+                (normalized,),
+            ).fetchone()
+            self._append_audit_event_conn(
+                conn,
+                entity_type="shared_contact_email",
+                entity_id=0,
+                event_type="confirmed",
+                actor=actor.strip() or "operator",
+                source="deduplication_review",
+                reason=reason.strip(),
+                after=dict(row),
+            )
+            conn.commit()
+            return dict(row)
+
+    def remove_shared_contact_email(self, email: str, *, actor: str, reason: str = "") -> bool:
+        """Remove a shared-inbox confirmation so the group is reviewed again."""
+        normalized = _normalized_identity(email)
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM shared_contact_emails WHERE normalized_email = ?",
+                (normalized,),
+            ).fetchone()
+            if not row:
+                return False
+            conn.execute(
+                "DELETE FROM shared_contact_emails WHERE normalized_email = ?",
+                (normalized,),
+            )
+            self._append_audit_event_conn(
+                conn,
+                entity_type="shared_contact_email",
+                entity_id=0,
+                event_type="removed",
+                actor=actor.strip() or "operator",
+                source="deduplication_review",
+                reason=reason.strip() or "Shared-inbox confirmation removed",
+                before=dict(row),
+                after={},
+            )
+            conn.commit()
+            return True
+
     def list_identity_merge_candidates(self) -> List[Dict[str, Any]]:
         """Return exact-email and same-name identity groups for human review."""
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
+            try:
+                shared_emails = {
+                    str(row[0] or "")
+                    for row in conn.execute("SELECT normalized_email FROM shared_contact_emails").fetchall()
+                }
+            except sqlite3.OperationalError:
+                shared_emails = set()
             rows = conn.execute(
                 """SELECT * FROM guests
                    WHERE COALESCE(identity_status, 'active') IN ('active', 'review')
@@ -1328,6 +1419,8 @@ class GuestDatabase:
         for row in rows:
             item = dict(row)
             if item.get("normalized_email"):
+                if str(item["normalized_email"]) in shared_emails:
+                    continue
                 key = ("exact_email", str(item["normalized_email"]))
                 by_key.setdefault(key, []).append(item)
             elif item.get("normalized_name"):

@@ -60,12 +60,20 @@ def build_integrity_report(db_path: str | Path) -> dict[str, Any]:
 
         if _table_exists(conn, "guests"):
             counts["guests"] = _count(conn, "SELECT COUNT(*) FROM guests")
+            shared_contact_filter = ""
+            if _table_exists(conn, "shared_contact_emails"):
+                counts["shared_contact_emails"] = _count(conn, "SELECT COUNT(*) FROM shared_contact_emails")
+                shared_contact_filter = (
+                    " AND LOWER(TRIM(email)) NOT IN "
+                    "(SELECT normalized_email FROM shared_contact_emails)"
+                )
             findings["duplicate_guest_emails"] = _count(
                 conn,
                 "SELECT COUNT(*) FROM (SELECT LOWER(TRIM(email)) FROM guests "
                 "WHERE TRIM(COALESCE(email, '')) <> '' "
-                "AND COALESCE(identity_status, 'active') IN ('active', 'review') "
-                "GROUP BY LOWER(TRIM(email)) HAVING COUNT(*) > 1)",
+                "AND COALESCE(identity_status, 'active') IN ('active', 'review')"
+                + shared_contact_filter
+                + " GROUP BY LOWER(TRIM(email)) HAVING COUNT(*) > 1)",
             )
             findings["duplicate_guest_names"] = _count(
                 conn,

@@ -3241,6 +3241,19 @@ class SchemaManager:
         )
 
     @staticmethod
+    def _migration_089_shared_contact_emails(conn: sqlite3.Connection) -> None:
+        """Record verified shared inboxes that legitimately belong to distinct guests."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS shared_contact_emails (
+                normalized_email TEXT PRIMARY KEY,
+                label TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL,
+                confirmed_by TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+
+    @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
         """Apply each schema migration once, transactionally and in order."""
         conn.execute(SchemaManager.CREATE_MIGRATIONS_TABLE_SQL)
@@ -3334,6 +3347,7 @@ class SchemaManager:
             (86, "experiment_registry", SchemaManager._migration_086_experiment_registry),
             (87, "newsletter_double_opt_in", SchemaManager._migration_087_newsletter_double_opt_in),
             (88, "partner_outcome_loop", SchemaManager._migration_088_partner_outcome_loop),
+            (89, "shared_contact_emails", SchemaManager._migration_089_shared_contact_emails),
         )
         applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
         for version, name, migration in migrations:
