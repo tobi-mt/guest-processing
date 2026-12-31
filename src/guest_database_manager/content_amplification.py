@@ -3152,6 +3152,171 @@ class ContentAmplification:
     }
 
     @classmethod
+    def _substack_issue(
+        cls,
+        episode: Dict[str, Any],
+        copy_assist: Dict[str, Any],
+        *,
+        title: str,
+        guest_name: str,
+        category: str,
+        links: Dict[str, str],
+        cta_arm: str = "listen_only",
+    ) -> str:
+        """Build a structured, reader-first Substack companion from the episode's substance."""
+        normalized_cta = plain_line(cta_arm).lower()
+        if normalized_cta not in EXPERIMENT_CTA_ARMS:
+            normalized_cta = "listen_only"
+        episode = dict(episode or {})
+        guest_raw = plain_line(guest_name) or plain_line(episode.get("guest_name"))
+        guest_display = display_guest_name(
+            plain_line(episode.get("guest_display_name")) or guest_raw
+        )
+        raw_title = plain_line(title) or plain_line(
+            episode.get("published_title") or episode.get("episode_title") or ""
+        )
+        clean_title = clean_episode_title(raw_title, guest_raw) or clean_episode_title(
+            raw_title, guest_display
+        ) or raw_title
+        category = plain_line(category)
+
+        def tidy(value: Any, limit: int = 230) -> str:
+            text = strip_host_names(clean_post_text(value, keep_paragraphs=False))
+            text = re.sub(r"https?://\S+|www\.\S+", "", text)
+            text = re.sub(r"\s+", " ", text).strip(" ,;:-–—")
+            if len(text) > limit:
+                text = _truncate_words(text, limit)
+            return text
+
+        raw_description = str(episode.get("published_description") or "")
+        bullets: list[str] = []
+        for item in re.findall(r"<li[^>]*>(.*?)</li>", raw_description, flags=re.I | re.S):
+            value = tidy(item, 180)
+            if len(value.split()) >= 4 and value not in bullets:
+                bullets.append(value)
+            if len(bullets) >= 4:
+                break
+        sentences = []
+        for raw_sentence in _editorial_sentences(raw_description):
+            sentence = tidy(raw_sentence, 240)
+            if len(sentence.split()) >= 6 and sentence not in sentences:
+                sentences.append(sentence)
+        if not sentences:
+            summary = clean_post_text(
+                copy_assist.get("summary") or copy_assist.get("social_caption") or "",
+                keep_paragraphs=False,
+            )
+            sentences = [
+                tidy(sentence, 240) for sentence in _split_sentences(summary)
+                if len(tidy(sentence, 240).split()) >= 6
+            ]
+        opening: list[str] = []
+        for sentence in sentences:
+            if sentence and sentence not in opening:
+                opening.append(sentence)
+            if len(opening) >= 2:
+                break
+        if not opening:
+            fallback = tidy(
+                episode.get("copy_hook")
+                or copy_assist.get("social_caption")
+                or copy_assist.get("summary")
+                or clean_title
+            )
+            if fallback:
+                opening = [fallback]
+        points: list[str] = list(bullets)
+        for sentence in sentences:
+            if sentence not in opening and sentence not in points:
+                points.append(sentence)
+            if len(points) >= 4:
+                break
+        if len(points) < 3:
+            transcript = clean_post_text(episode.get("transcript_text") or "", keep_paragraphs=False)
+            for sentence in _split_sentences(transcript):
+                if guest_raw:
+                    sentence = re.sub(
+                        rf"^{re.escape(guest_raw)}\s*:\s*", "", sentence, flags=re.IGNORECASE
+                    )
+                value = tidy(sentence, 170)
+                if (
+                    len(value.split()) >= 7
+                    and value not in points
+                    and value not in opening
+                    and not _BOILERPLATE_SENTENCE_RE.search(value)
+                ):
+                    points.append(value)
+                if len(points) >= 4:
+                    break
+        points = points[:4]
+        quote = tidy(copy_assist.get("quote_pull") or episode.get("copy_quote") or "", 220)
+        quote_words = len(quote.split())
+        if quote and (
+            quote_words < 6
+            or quote_words > 34
+            or quote in opening
+            or quote in points
+        ):
+            quote = ""
+        opening_text = " ".join(opening)
+        guest_already_named = bool(
+            guest_display
+            and any(contains_any_name(value, guest_display) for value in [opening_text, quote, *points])
+        )
+        question = tidy(
+            episode.get("copy_question") or copy_assist.get("reflection_question") or "",
+            180,
+        )
+        if not question:
+            question = reflection_question(category, f"{clean_title} {category}")
+        if question and not question.endswith("?"):
+            question = question.rstrip(" .!") + "?"
+        episode_id = int(episode.get("id") or 0)
+        raw_link = _text(links.get("substack"))
+        if episode_id and "/r/amplify?" in raw_link:
+            raw_link = raw_link.split("/r/amplify?", 1)[0].rstrip("/") + f"/l/{episode_id}/substack"
+        link = _with_cta_arm(raw_link, normalized_cta)
+
+        def render(
+            opening_lines: list[str],
+            key_points: list[str],
+            pull_quote: str,
+            include_question: bool = True,
+        ) -> str:
+            sections: list[str] = []
+            if opening_lines:
+                sections.append(" ".join(opening_lines))
+            if key_points:
+                sections.append(
+                    "WHAT WE EXPLORE\n" + "\n".join(f"• {point}" for point in key_points)
+                )
+            if pull_quote:
+                sections.append(
+                    "A VOICE FROM THE CONVERSATION\n" + f"> “{pull_quote}”"
+                )
+            if include_question and question:
+                sections.append("A QUESTION TO CARRY\n" + question)
+            if link.startswith(("https://", "http://")):
+                sections.append(
+                    "LISTEN TO THE FULL CONVERSATION\n"
+                    f"[Listen on Mirror Talk]({link})"
+                )
+            if guest_display and not guest_already_named:
+                sections.append(f"With {guest_display}.")
+            sections.append("Mirror Talk: Soulful Conversations")
+            return strip_host_names("\n\n".join(sections), preserve_lines=True)
+
+        limit = caption_limit("substack")
+        text = render(opening, points, quote)
+        if len(text) > limit:
+            text = render(opening[:1], points[:3], "", include_question=True)
+        if len(text) > limit:
+            text = render(opening[:1], points[:2], "", include_question=True)
+        if len(text) > limit:
+            text = _truncate_words(text, limit)
+        return text
+
+    @classmethod
     def _drafts(
         cls,
         episode: Dict[str, Any],
@@ -3668,10 +3833,14 @@ class ContentAmplification:
             cta=f"Listen to the full conversation: {link_medium}",
             limit=caption_limit("medium"),
         )
-        substack = _pack_caption(
-            head=hook, body=body, credit=credit,
-            cta=f"Listen and subscribe: {link_substack}",
-            limit=caption_limit("substack"),
+        substack = cls._substack_issue(
+            episode,
+            copy_assist,
+            title=title,
+            guest_name=guest_name,
+            category=category,
+            links=links,
+            cta_arm=normalized_cta,
         )
         flipboard = _pack_caption(
             head=hook, body=body, credit=credit,

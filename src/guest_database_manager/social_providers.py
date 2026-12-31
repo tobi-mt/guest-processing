@@ -3456,7 +3456,7 @@ class SubstackPublisher:
             "publication_user_id": self.publication_user_id,
         }
 
-    def _image_html(self, image: bytes, alt_text: str) -> str:
+    def _image_url(self, image: bytes, alt_text: str) -> str:
         if not self.publication:
             return ""
         data_uri = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
@@ -3470,15 +3470,130 @@ class SubstackPublisher:
             if not response.ok:
                 return ""
             payload = response.json() or {}
-            url = _text(payload.get("url"))
-            if not url:
-                return ""
-            return (
-                f'<figure><img src="{html_escape(url, quote=True)}" '
-                f'alt="{html_escape(plain_line(alt_text)[:300], quote=True)}" /></figure>'
-            )
+            return _text(payload.get("url"))
         except (requests.RequestException, ValueError):
             return ""
+
+    @staticmethod
+    def _inline_nodes(text: str) -> list[Dict[str, Any]]:
+        value = plain_line(text)
+        if not value:
+            return []
+        nodes: list[Dict[str, Any]] = []
+        pattern = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+        cursor = 0
+        for match in pattern.finditer(value):
+            before = value[cursor:match.start()]
+            if before:
+                nodes.append({"type": "text", "text": before})
+            label = plain_line(match.group(1)) or match.group(2)
+            nodes.append({
+                "type": "text",
+                "text": label,
+                "marks": [{
+                    "type": "link",
+                    "attrs": {
+                        "href": match.group(2),
+                        "target": "_blank",
+                        "rel": "noopener noreferrer nofollow",
+                        "class": None,
+                    },
+                }],
+            })
+            cursor = match.end()
+        tail = value[cursor:]
+        if tail:
+            nodes.append({"type": "text", "text": tail})
+        return nodes
+
+    @classmethod
+    def _prosemirror_doc(cls, text: str) -> Dict[str, Any]:
+        """Convert plain editorial text into the ProseMirror document Substack stores."""
+        cleaned = clean_post_text(text, keep_paragraphs=True)
+        content: list[Dict[str, Any]] = []
+        paragraph: list[str] = []
+        bullets: list[str] = []
+        quotes: list[str] = []
+
+        def flush_paragraph() -> None:
+            if not paragraph:
+                return
+            nodes = cls._inline_nodes(" ".join(paragraph))
+            if nodes:
+                content.append({"type": "paragraph", "attrs": {"textAlign": None}, "content": nodes})
+            paragraph.clear()
+
+        def flush_bullets() -> None:
+            if not bullets:
+                return
+            items = []
+            for value in bullets:
+                nodes = cls._inline_nodes(value)
+                if not nodes:
+                    continue
+                items.append({
+                    "type": "listItem",
+                    "content": [{"type": "paragraph", "attrs": {"textAlign": None}, "content": nodes}],
+                })
+            if items:
+                content.append({"type": "bulletList", "content": items})
+            bullets.clear()
+
+        def flush_quotes() -> None:
+            if not quotes:
+                return
+            paragraphs = []
+            for value in quotes:
+                nodes = cls._inline_nodes(value)
+                if nodes:
+                    paragraphs.append({"type": "paragraph", "attrs": {"textAlign": None}, "content": nodes})
+            if paragraphs:
+                content.append({"type": "blockquote", "content": paragraphs})
+            quotes.clear()
+
+        for raw_line in cleaned.splitlines():
+            line = raw_line.strip()
+            if not line:
+                flush_paragraph()
+                flush_bullets()
+                flush_quotes()
+                continue
+            if line.startswith(("• ", "- ", "* ")) and not line.startswith("**"):
+                flush_paragraph()
+                flush_quotes()
+                item = line[2:].strip()
+                if item:
+                    bullets.append(item)
+                continue
+            flush_bullets()
+            if line.startswith(">"):
+                flush_paragraph()
+                item = line.lstrip("> ").strip()
+                if item:
+                    quotes.append(item)
+                continue
+            flush_quotes()
+            if len(line) <= 80 and line.isupper() and any(character.isalpha() for character in line):
+                flush_paragraph()
+                nodes = cls._inline_nodes(line.title())
+                if nodes:
+                    content.append({
+                        "type": "heading",
+                        "attrs": {"textAlign": None, "level": 2},
+                        "content": nodes,
+                    })
+                continue
+            paragraph.append(line)
+        flush_paragraph()
+        flush_bullets()
+        flush_quotes()
+        if not content:
+            content.append({
+                "type": "paragraph",
+                "attrs": {"textAlign": None},
+                "content": [{"type": "text", "text": "Mirror Talk: Soulful Conversations"}],
+            })
+        return {"type": "doc", "content": content}
 
     def publish_images(
         self,
@@ -3487,6 +3602,7 @@ class SubstackPublisher:
         images: Optional[list[bytes]] = None,
         alt_texts: Optional[list[str]] = None,
         title: str = "",
+        subtitle: str = "",
         **_: Any,
     ) -> Dict[str, Any]:
         if not self.publication or not self.user_id or not self.publication_user_id:
@@ -3511,26 +3627,33 @@ class SubstackPublisher:
         body = clean
         if lines and lines[0].strip() == post_title and len(lines) > 1:
             body = lines[1].strip()
-        paragraphs = [line.strip() for line in body.split("\n") if line.strip()]
-        html_parts = [f"<p>{html_escape(line)}</p>" for line in paragraphs]
+        document = self._prosemirror_doc(body)
         media = [bytes(item) for item in (images or []) if item]
         if media:
-            image_html = self._image_html(
-                media[0],
-                alt_texts[0] if alt_texts else "",
-            )
-            if image_html:
-                html_parts.insert(0, image_html)
+            image_url = self._image_url(media[0], alt_texts[0] if alt_texts else "")
+            if image_url:
+                document["content"].insert(0, {
+                    "type": "image",
+                    "attrs": {
+                        "src": image_url,
+                        "alt": plain_line(alt_texts[0] if alt_texts else "")[:300],
+                        "title": None,
+                        "caption": None,
+                        "width": None,
+                        "height": None,
+                    },
+                })
         draft = self._request(
             "POST",
             f"https://{self.publication}.substack.com/api/v1/drafts",
             json_body={
                 "draft_title": post_title[:200],
-                "draft_subtitle": "",
-                "draft_body": "".join(html_parts) or f"<p>{html_escape(post_title)}</p>",
+                "draft_subtitle": plain_line(subtitle)[:300],
+                "draft_body": json.dumps(document, ensure_ascii=False, separators=(",", ":")),
                 "type": "newsletter",
                 "draft_bylines": draft_bylines,
                 "audience": "everyone",
+                "editor_v2": True,
             },
         )
         draft_id = _text(draft.get("id"))

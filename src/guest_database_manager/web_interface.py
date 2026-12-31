@@ -1623,10 +1623,11 @@ class GuestWebService:
         record = self.content_amplification.episode_record(episode_id) or {}
         guest_raw = str(record.get("guest_name") or "").strip()
 
-        def publish_title(limit: int = 200) -> str:
-            first_line = plain_line((body or "").splitlines()[0] if body else "")
-            if first_line and not is_name_only_title(first_line, guest_raw):
-                return first_line[:limit].rstrip() or "Mirror Talk"
+        def publish_title(limit: int = 200, prefer_episode_title: bool = False) -> str:
+            if not prefer_episode_title:
+                first_line = plain_line((body or "").splitlines()[0] if body else "")
+                if first_line and not is_name_only_title(first_line, guest_raw):
+                    return first_line[:limit].rstrip() or "Mirror Talk"
             for field_name in ("published_title", "episode_title", "working_title"):
                 candidate = plain_line(clean_episode_title(record.get(field_name) or "", guest_raw))
                 if candidate:
@@ -1793,10 +1794,14 @@ class GuestWebService:
                         alt_texts=alt_texts,
                     )
                 elif platform == "substack":
-                    title = publish_title()
+                    title = publish_title(prefer_episode_title=True)
+                    subtitle = plain_line(str(record.get("copy_hook") or ""))
+                    if len(subtitle) > 180:
+                        subtitle = subtitle[:179].rsplit(" ", 1)[0].rstrip(" ,;:-–—") + "…"
                     result = SubstackPublisher(creds).publish_images(
                         text=body,
                         title=title,
+                        subtitle=subtitle,
                         images=[slide["png"] for slide in slides],
                         alt_texts=alt_texts,
                         link_url=f"{self._public_base_url()}/l/{int(episode_id)}/substack",

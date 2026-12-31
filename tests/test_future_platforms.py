@@ -266,14 +266,26 @@ def test_substack_cookie_publish_web_only():
     assert result["provider_permalink"] == "https://mirrortalk.substack.com/p/rebuilding-confidence"
     create_call, publish_call = request.call_args_list
     assert create_call.args[0] == "POST" and create_call.args[1].endswith("/api/v1/drafts")
-    assert "<p>A grounded conversation.</p>" in create_call.kwargs["json"]["draft_body"]
-    assert create_call.kwargs["json"]["draft_bylines"] == [{"id": 140191343, "publicationUserId": 1554035}]
-    assert create_call.kwargs["json"]["audience"] == "everyone"
+    draft_payload = create_call.kwargs["json"]
+    assert draft_payload["editor_v2"] is True
+    assert isinstance(draft_payload["draft_body"], str)
+    assert "<p>" not in draft_payload["draft_body"]
+    document = __import__("json").loads(draft_payload["draft_body"])
+    assert document["type"] == "doc"
+    paragraph_text = "".join(
+        node.get("text", "")
+        for block in document["content"]
+        if block.get("type") == "paragraph"
+        for node in block.get("content") or []
+    )
+    assert "A grounded conversation." in paragraph_text
+    assert draft_payload["draft_bylines"] == [{"id": 140191343, "publicationUserId": 1554035}]
+    assert draft_payload["audience"] == "everyone"
     assert publish_call.args[0] == "POST"
     assert publish_call.kwargs["json"] == {"send": False, "share_automatically": False}
 
 
-def test_substack_image_upload_uses_json_data_uri():
+def test_substack_image_upload_uses_json_data_uri_and_prosemirror_image_node():
     publisher = SubstackPublisher({
         "publication": "mirrortalk",
         "session_cookie": "substack.sid=ss-secret",
@@ -282,12 +294,120 @@ def test_substack_image_upload_uses_json_data_uri():
     })
     upload = FakeResponse(200, {"url": "https://substack-post-media.s3.amazonaws.com/public/images/test.png"})
     with patch("guest_database_manager.social_providers.requests.post", return_value=upload) as post:
-        html = publisher._image_html(_png(), "Cover artwork")
-    assert 'src="https://substack-post-media.s3.amazonaws.com/public/images/test.png"' in html
-    assert 'alt="Cover artwork"' in html
+        url = publisher._image_url(_png(), "Cover artwork")
+    assert url == "https://substack-post-media.s3.amazonaws.com/public/images/test.png"
     call = post.call_args
     assert call.args[0] == "https://mirrortalk.substack.com/api/v1/image"
     assert call.kwargs["json"]["image"].startswith("data:image/png;base64,")
+
+    draft = FakeResponse(200, {"id": "draft-1", "slug": "rich-issue", "canonical_url": "https://mirrortalk.substack.com/p/rich-issue"})
+    publish = FakeResponse(200, {"id": "draft-1"})
+    with patch("guest_database_manager.social_providers.requests.post", return_value=upload), \
+         patch("guest_database_manager.social_providers.requests.request", side_effect=[draft, publish]) as request:
+        publisher.publish_images(
+            text=(
+                "A real Substack issue\n\nOpening paragraph with substance.\n\n"
+                "WHAT WE EXPLORE\n• First grounded idea\n• Second grounded idea\n\n"
+                "A QUESTION TO CARRY\nWhat will you carry forward?\n\n"
+                "[Listen on Mirror Talk](https://go.mirrortalkpodcast.com/l/1/substack)"
+            ),
+            title="A Real Episode Title",
+            subtitle="A thoughtful subtitle",
+            images=[_png()],
+            alt_texts=["Cover artwork"],
+        )
+    payload = request.call_args_list[0].kwargs["json"]
+    document = __import__("json").loads(payload["draft_body"])
+    assert payload["draft_title"] == "A Real Episode Title"
+    assert payload["draft_subtitle"] == "A thoughtful subtitle"
+    assert payload["editor_v2"] is True
+    assert document["content"][0]["type"] == "image"
+    assert document["content"][0]["attrs"]["src"].endswith("/test.png")
+    assert any(block.get("type") == "heading" for block in document["content"])
+    assert any(block.get("type") == "bulletList" for block in document["content"])
+    assert any(block.get("type") == "blockquote" for block in document["content"]) is False
+    link_nodes = [
+        mark for block in document["content"]
+        for node in block.get("content") or []
+        for mark in node.get("marks") or []
+        if mark.get("type") == "link"
+    ]
+    # The markdown link is converted into an inline link, never exposed as raw markup.
+    assert link_nodes
+    assert all("<" not in node.get("text", "") for block in document["content"] for node in block.get("content") or [])
+
+
+def test_substack_issue_content_is_structured_and_never_exposes_markup(temp_db):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = service.create_episode({
+        "guest_name": "Kris Land",
+        "episode_title": "What a Near-Death Experience Taught Me About Fear and Purpose",
+        "category": "Healing",
+        "release_status": "released",
+        "production_status": "released",
+    })
+    description = (
+        "<p>What if the very things you spend your life avoiding are the experiences that teach you "
+        "what it truly means to be alive?</p>"
+        "<p>At seventeen, Kris Land had already built and sold his first company. Early success, "
+        "personal loss and a near-death experience challenged everything he believed about himself.</p>"
+        "<ul><li>How early achievement shaped his identity</li>"
+        "<li>What a near-death experience revealed about fear and purpose</li>"
+        "<li>How small daily practices help us meet pain with curiosity</li></ul>"
+    )
+    with temp_db._connect() as conn:
+        conn.execute(
+            "UPDATE episodes SET published_description = ?, transcript_text = ? WHERE id = ?",
+            (
+                description,
+                "Kris Land: Fear is a signpost. When we stop fighting it, it points us toward what matters.",
+                episode["id"],
+            ),
+        )
+        conn.commit()
+    record = service.content_amplification._enrich_record(
+        service.content_amplification.episode_record(episode["id"])
+    )
+    issue = service.content_amplification._substack_issue(
+        record,
+        {"summary": "", "social_caption": "", "quote_pull": "Fear is a signpost pointing us toward what truly matters."},
+        title=record["episode_title"],
+        guest_name="Kris Land",
+        category="Healing",
+        links={"substack": f"https://go.mirrortalkpodcast.com/r/amplify?episode={episode['id']}&platform=substack"},
+    )
+    assert "<" not in issue and ">" not in issue.replace("> “", "").replace("”", "")
+    assert "WHAT WE EXPLORE" in issue
+    assert "A QUESTION TO CARRY" in issue
+    assert "• How early achievement shaped his identity" in issue
+    assert "[Listen on Mirror Talk](https://go.mirrortalkpodcast.com/l/" in issue
+    assert len(issue) <= 4000
+    assert "Kris Land: I" not in issue
+
+    publisher = SubstackPublisher({
+        "publication": "mirrortalk",
+        "session_cookie": "substack.sid=ss-secret",
+        "user_id": "140191343",
+        "publication_user_id": "1554035",
+    })
+    document = publisher._prosemirror_doc(issue)
+    types = [node["type"] for node in document["content"]]
+    assert types[0] == "paragraph"
+    assert "heading" in types
+    assert "bulletList" in types
+    assert "blockquote" in types
+    assert types.count("heading") >= 3
+    link_nodes = [
+        mark for block in document["content"]
+        for node in block.get("content") or []
+        for mark in node.get("marks") or []
+        if mark.get("type") == "link"
+    ]
+    assert link_nodes and link_nodes[0]["attrs"]["href"].startswith("https://go.mirrortalkpodcast.com/l/")
+    serialized = __import__("json").dumps(document, ensure_ascii=False)
+    assert "<p>" not in serialized and "<figure>" not in serialized and "&lt;" not in serialized
 
 
 def test_flipboard_cookie_publish():
