@@ -186,6 +186,36 @@ def test_editorial_queue_creates_small_diverse_mix_and_respects_daily_and_weekly
     assert capped["queued"] == 0
 
 
+def test_editorial_daily_cap_counts_retries_sent_today_even_if_created_earlier(temp_db, monkeypatch):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(service)
+    old = _episode(service, guest_name="Old Guest", episode_title="Old Conversation")
+    amplifier = service.content_amplification
+    fixed = _fixed_now()
+    monkeypatch.setattr(amplifier, "_editorial_now", lambda: fixed)
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_MAX_DAILY_POSTS", "1")
+    with temp_db._connect() as conn:
+        conn.execute(
+            """INSERT INTO amplification_posts
+               (episode_id, platform, campaign, text, tracked_link, idempotency_key,
+                status, created_at, sent_at)
+               VALUES (?, 'instagram', ?, 'Recovered missed post', '', 'retry-sent-today', 'sent', ?, ?)""",
+            (
+                old["id"], f"amplify_episode_{old['id']}",
+                (fixed - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                fixed.strftime("%Y-%m-%d 06:00:00"),
+            ),
+        )
+        conn.commit()
+    result = amplifier.queue_auto_publish(
+        [_opportunity(service, episode["id"])],
+        allowed_platforms=list(PLATFORM_CONTENT_FORMATS), min_score=85, daily_limit=1,
+    )
+    assert result["queued"] == 0
+
+
 def test_direct_text_publish_skips_artwork_and_uses_threads_text_endpoint(temp_db, monkeypatch):
     from guest_database_manager.social_providers import ThreadsPublisher
     from guest_database_manager.web_interface import GuestWebService
