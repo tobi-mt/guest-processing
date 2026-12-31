@@ -3225,15 +3225,21 @@ class ContentAmplification:
             )
             if fallback:
                 opening = [fallback]
+        statement_sentences = [
+            sentence for sentence in sentences if not sentence.rstrip().endswith("?")
+        ]
+        question_sentences = [
+            sentence for sentence in sentences if sentence.rstrip().endswith("?")
+        ]
         context_paragraphs: list[str] = []
-        for sentence in sentences:
+        for sentence in statement_sentences:
             if sentence in opening or sentence in context_paragraphs:
                 continue
             context_paragraphs.append(sentence)
             if len(context_paragraphs) >= 2:
                 break
         points: list[str] = list(bullets)
-        for sentence in sentences:
+        for sentence in statement_sentences:
             if (
                 sentence not in opening
                 and sentence not in context_paragraphs
@@ -3242,6 +3248,16 @@ class ContentAmplification:
                 points.append(sentence)
             if len(points) >= 5:
                 break
+        if len(points) < 3:
+            for sentence in question_sentences:
+                if (
+                    sentence not in opening
+                    and sentence not in context_paragraphs
+                    and sentence not in points
+                ):
+                    points.append(sentence)
+                if len(points) >= 3:
+                    break
         if len(points) < 3:
             transcript = clean_post_text(episode.get("transcript_text") or "", keep_paragraphs=False)
             for sentence in _split_sentences(transcript):
@@ -3275,6 +3291,7 @@ class ContentAmplification:
             for sentence in sentences:
                 if (
                     sentence not in opening
+                    and sentence not in context_paragraphs
                     and sentence not in points
                     and usable_quote(sentence)
                 ):
