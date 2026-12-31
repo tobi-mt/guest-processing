@@ -205,6 +205,53 @@ def test_buffer_pool_channel_discovery_rejects_unrelated_fallback_brand(monkeypa
     assert "ch-ybd-x" not in str(excinfo.value)
 
 
+def test_buffer_pool_rate_limited_primary_falls_back_to_second_mirror_talk_key(monkeypatch):
+    creates = []
+    uploads = []
+    channels = {
+        "primary-key": [{
+            "id": "ch-x", "name": "mirrortalkTO", "service": "twitter", "type": "profile",
+            "displayName": "mirrortalkTO",
+        }],
+        "linkedin-key": [{
+            "id": "ch-x-fallback", "name": "mirrortalkTO", "service": "twitter",
+            "type": "profile", "displayName": "mirrortalkTO",
+        }],
+    }
+
+    def fake_post(url, **kwargs):
+        token = _token(kwargs)
+        if url == "https://uploads.buffer.com/uploads":
+            uploads.append(token)
+            return FakeBufferResponse({"id": "asset-x", "status": "ready"}, status=201)
+        assert url == "https://api.buffer.com"
+        query = kwargs["json"]["query"]
+        if "channels(input" in query:
+            return FakeBufferResponse({"data": {"channels": channels[token]}})
+        if "createPost" in query:
+            creates.append((token, kwargs["json"]["variables"]["input"]["channelId"]))
+            if token == "primary-key":
+                return FakeBufferResponse(status=429, headers={"Retry-After": "3600"})
+            return FakeBufferResponse({"data": {"createPost": {"post": {
+                "id": "buffer-x-fallback", "dueAt": "2026-12-31T10:00:00.000Z",
+            }}}})
+        raise AssertionError(query)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    pool = BufferPublisherPool(
+        {"organization_id": "org-primary", "api_key": "primary-key"},
+        [{"label": "YBD_LINKEDIN", "api_key": "linkedin-key", "organization_id": "org-primary"}],
+    )
+    result = pool.create_post("x", "Mirror Talk X post", images=[b"png"])
+    assert result["provider_post_id"] == "buffer-x-fallback"
+    assert result["buffer_key_label"] == "YBD_LINKEDIN"
+    assert uploads == ["primary-key", "linkedin-key"]
+    assert creates == [
+        ("primary-key", "ch-x"),
+        ("linkedin-key", "ch-x-fallback"),
+    ]
+
+
 def test_buffer_pool_primary_success_does_not_call_fallback_keys(monkeypatch):
     calls = []
 
