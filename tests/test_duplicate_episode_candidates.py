@@ -1,0 +1,57 @@
+import sqlite3
+
+from guest_database_manager.rss_release_reconciliation import RSSReleaseReconciler
+from guest_database_manager.web_interface import GuestWebService
+
+
+def test_duplicate_candidate_uses_same_title_canonical_when_identity_is_reused(temp_db):
+    canonical_id, _ = temp_db.upsert_episode({
+        "guest_name": "Shared Identity Guest",
+        "guest_email": "shared@example.com",
+        "episode_title": "Canonical Episode",
+        "interview_date": "2024-01-10",
+        "release_date": "2026-06-02",
+        "release_status": "released",
+        "production_status": "released",
+        "promotion_status": "released",
+        "source_type": "release_queue",
+        "transcript_text": "Canonical transcript.",
+    })
+    other_released_id, _ = temp_db.upsert_episode({
+        "guest_name": "Shared Identity Guest",
+        "guest_email": "shared@example.com",
+        "episode_title": "Different Released Episode",
+        "interview_date": "2024-01-10",
+        "release_date": "2024-01-10",
+        "release_status": "released",
+        "production_status": "released",
+        "promotion_status": "released",
+        "source_type": "release_queue",
+        "transcript_text": "Other transcript.",
+    })
+    with sqlite3.connect(temp_db.db_path) as conn:
+        duplicate_id = conn.execute(
+            """INSERT INTO episodes
+               (guest_name, guest_email, episode_title, working_title, interview_date,
+                release_status, production_status, promotion_status, source_type,
+                editorial_disposition, transcript_text)
+               VALUES ('Shared Identity Guest', 'shared@example.com', 'Canonical Episode',
+                       'Canonical Episode', '2024-01-10', 'unplanned', 'editing',
+                       'needs_assets', 'release_queue', 'active', 'Canonical transcript.')"""
+        ).lastrowid
+        conn.commit()
+    feed_url = "https://example.com/feed.xml"
+    feed = """<rss><channel><item><guid>canonical</guid>
+      <title>Canonical Episode</title><pubDate>Tue, 02 Jun 2026 15:00:00 GMT</pubDate>
+      </item></channel></rss>"""
+    RSSReleaseReconciler(temp_db.db_path, feed_url=feed_url).reconcile(
+        actor="test", payload=feed
+    )
+    service = GuestWebService(temp_db.db_path)
+    service.rss_release_reconciler.feed_url = feed_url
+    preview = service.preview_action_queue_duplicates()
+    candidate = next(
+        item for item in preview["candidates"] if item["episode_id"] == duplicate_id
+    )
+    assert candidate["canonical_id"] == canonical_id
+    assert candidate["canonical_id"] != other_released_id

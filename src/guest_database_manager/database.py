@@ -258,9 +258,19 @@ class GuestDatabase:
             if not all(key) or "@" not in email:
                 continue
             matches = released.get(key, [])
-            if len(matches) != 1:
+            if not matches:
                 continue
-            canonical = matches[0]
+            duplicate_title = _normalized_episode_identity(row["episode_title"])
+            same_title_matches = [
+                match for match in matches
+                if _normalized_episode_identity(match["episode_title"]) == duplicate_title
+            ]
+            if len(same_title_matches) == 1:
+                canonical = same_title_matches[0]
+            elif len(matches) == 1:
+                canonical = matches[0]
+            else:
+                continue
             canonical_title = _normalized_episode_identity(canonical["episode_title"])
             direct_items = feeds.get(title, []) if title and title != name and title == canonical_title else []
             linked_items = [

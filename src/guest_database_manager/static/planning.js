@@ -2200,10 +2200,14 @@ function filterEpisodes(episodes) {
     if (activeEpisodePreset === "released_archive" && normalizeText(episode.release_status) !== "released") {
       return false;
     }
-    if (
-      activeEpisodePreset === "disposition_review"
-      && (normalizeText(episode.release_status) === "released" || normalizeText(episode.editorial_disposition || "active") !== "active")
-    ) {
+    const disposition = normalizeText(episode.editorial_disposition || "active");
+    if (activeEpisodePreset === "disposition_review" && (normalizeText(episode.release_status) === "released" || disposition !== "active")) {
+      return false;
+    }
+    if (activeEpisodePreset === "archived") {
+      return ["archive", "retire"].includes(disposition);
+    }
+    if (activeEpisodePreset === "all" && ["archive", "retire"].includes(disposition)) {
       return false;
     }
     return true;
@@ -4232,7 +4236,7 @@ episodePresetButtons.forEach((button) => {
     } else if (activeEpisodePreset === "ready_to_schedule") {
       episodeProductionFilter.value = "ready";
       episodeReleaseFilter.value = "";
-    } else if (activeEpisodePreset === "all") {
+    } else if (activeEpisodePreset === "all" || activeEpisodePreset === "archived") {
       episodeReleaseFilter.value = "";
       episodeProductionFilter.value = "";
     }
