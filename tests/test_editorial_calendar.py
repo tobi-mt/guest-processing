@@ -186,6 +186,86 @@ def test_editorial_queue_creates_small_diverse_mix_and_respects_daily_and_weekly
     assert capped["queued"] == 0
 
 
+def test_format_platform_performance_weights_measured_engagement(temp_db):
+    from guest_database_manager.db_connection import connect_database
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(service)
+    with connect_database(temp_db.db_path) as conn:
+        samples = [
+            ("instagram", "carousel"), ("instagram", "carousel"), ("instagram", "carousel"),
+            ("facebook", "carousel"), ("facebook", "carousel"), ("facebook", "carousel"),
+            ("instagram", "single_image"), ("instagram", "single_image"), ("instagram", "single_image"),
+        ]
+        for index, (platform, content_format) in enumerate(samples):
+            cursor = conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, idempotency_key, status,
+                    sent_at, format)
+                   VALUES (?, ?, ?, 'Measured post', ?, 'sent', datetime('now', '-2 days'), ?)""",
+                (
+                    episode["id"], platform, f"perf-{platform}", f"perf-{platform}-{index}",
+                    content_format,
+                ),
+            )
+            post_id = int(cursor.lastrowid)
+            high = platform == "instagram" and content_format == "carousel"
+            conn.execute(
+                """INSERT INTO social_post_engagement
+                   (amplification_post_id, episode_id, platform, captured_date,
+                    impressions, views, likes, comments, shares, saves, source, error_code)
+                   VALUES (?, ?, ?, date('now'), ?, ?, ?, 0, 0, 0, 'test', '')""",
+                (
+                    post_id, episode["id"], platform,
+                    1000, 1000, 80 if high else 0,
+                ),
+            )
+        conn.commit()
+    performance = service.content_amplification.format_platform_performance()
+    assert performance["samples"]["formats"]["carousel"] == 6
+    assert performance["samples"]["formats"]["single_image"] == 3
+    assert performance["platform_weights"]["instagram"] > 1.0
+    assert performance["platform_weights"]["facebook"] < 1.0
+    assert performance["global_format_weights"]["carousel"] > 1.0
+    assert performance["global_format_weights"]["single_image"] < 1.0
+    assert performance["platform_format_weights"]["instagram"]["carousel"] > 1.0
+    assert performance["platform_format_weights"]["instagram"]["single_image"] < 1.0
+    assert performance["platform_format_weights"]["facebook"]["carousel"] == 1.0
+
+
+def test_editorial_selection_uses_performance_weight_between_eligible_platforms(temp_db, monkeypatch):
+    from guest_database_manager.web_interface import GuestWebService
+
+    service = GuestWebService(temp_db.db_path)
+    episode = _episode(service)
+    amplifier = service.content_amplification
+    fixed = _fixed_now()
+    monkeypatch.setattr(amplifier, "_editorial_now", lambda: fixed)
+    monkeypatch.setenv("MIRROR_TALK_AMPLIFICATION_MAX_DAILY_POSTS", "1")
+    monkeypatch.setattr(amplifier, "format_platform_performance", lambda conn=None: {
+        "platform_weights": {"instagram": 0.8, "facebook": 1.25},
+        "global_format_weights": {"carousel": 1.0},
+        "platform_format_weights": {"instagram": {"carousel": 0.9}, "facebook": {"carousel": 1.2}},
+        "samples": {},
+        "measured_posts": 6,
+    })
+    # Empty text starter variants force the only eligible category to be the
+    # carousel, so the two eligible platforms are compared directly.
+    opportunity = _opportunity(service, episode["id"], formats=())
+    result = amplifier.queue_auto_publish(
+        [opportunity], allowed_platforms=["instagram", "facebook"], min_score=85, daily_limit=1,
+    )
+    assert result["queued"] == 1
+    with temp_db._connect() as conn:
+        row = conn.execute(
+            "SELECT platform, format FROM amplification_posts WHERE episode_id=?",
+            (episode["id"],),
+        ).fetchone()
+    assert row[0] == "facebook"
+    assert row[1] == "carousel"
+
+
 def test_editorial_daily_cap_counts_retries_sent_today_even_if_created_earlier(temp_db, monkeypatch):
     from guest_database_manager.web_interface import GuestWebService
 

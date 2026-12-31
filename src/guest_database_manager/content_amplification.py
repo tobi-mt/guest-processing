@@ -51,6 +51,7 @@ from guest_database_manager.publish_reliability import (
     next_retry_at,
 )
 from guest_database_manager.scheduling_intelligence import audience_timezone
+from guest_database_manager.social_engagement import social_engagement_score
 from guest_database_manager.social_funnel import canonical_spotify_episode_url
 from guest_database_manager.social_artwork import (
     PLATFORM_SIZES,
@@ -1762,6 +1763,120 @@ class ContentAmplification:
             )
         return True, ""
 
+    def format_platform_performance(self, *, conn: Any = None) -> Dict[str, Any]:
+        """Return measured format/platform multipliers for editorial selection.
+
+        Uses one latest valid engagement snapshot per published post so daily
+        captures never pseudo-replicate. Platforms or formats with fewer than
+        three measured posts stay neutral until real evidence exists.
+        """
+        def load(connection: Any) -> Dict[str, Any]:
+            rows = connection.execute(
+                """SELECT s.amplification_post_id AS post_id, s.platform, s.captured_date,
+                          s.captured_at, s.impressions, s.views, s.likes, s.comments,
+                          s.shares, s.saves, s.error_code,
+                          COALESCE(p.format, '') AS format
+                   FROM social_post_engagement s
+                   JOIN amplification_posts p ON p.id = s.amplification_post_id
+                   WHERE p.sent_at IS NOT NULL
+                     AND COALESCE(s.error_code, '') = ''
+                     AND s.captured_date >= date('now', '-60 day')
+                   ORDER BY s.captured_date ASC, s.captured_at ASC"""
+            ).fetchall()
+            latest: Dict[int, Dict[str, Any]] = {}
+            for row in rows:
+                post_id = int(row["post_id"])
+                metrics = {}
+                for key in ("impressions", "views", "likes", "comments", "shares", "saves"):
+                    value = row[key]
+                    if value is not None:
+                        try:
+                            metrics[key] = max(0, int(value))
+                        except (TypeError, ValueError):
+                            continue
+                if not metrics:
+                    continue
+                latest[post_id] = {
+                    "platform": plain_line(row["platform"]).lower(),
+                    "format": plain_line(row["format"]).lower(),
+                    "score": float(social_engagement_score(metrics)),
+                }
+            platform_scores: Dict[str, list[float]] = {}
+            format_scores: Dict[str, list[float]] = {}
+            platform_format_scores: Dict[tuple[str, str], list[float]] = {}
+            for item in latest.values():
+                platform = item["platform"]
+                content_format = item["format"]
+                if not platform:
+                    continue
+                score = item["score"]
+                platform_scores.setdefault(platform, []).append(score)
+                if content_format:
+                    format_scores.setdefault(content_format, []).append(score)
+                    platform_format_scores.setdefault((platform, content_format), []).append(score)
+            all_scores = [score for scores in platform_scores.values() for score in scores]
+            baseline = sum(all_scores) / len(all_scores) if all_scores else 0.0
+
+            def ratio_weight(average: float, reference: float, *, spread: float, low: float, high: float) -> float:
+                if reference <= 0 or average <= 0:
+                    return 1.0
+                ratio = average / reference
+                return round(max(low, min(high, 1.0 + spread * (ratio - 1.0))), 3)
+
+            platform_weights: Dict[str, float] = {}
+            platform_samples: Dict[str, int] = {}
+            for platform, scores in platform_scores.items():
+                platform_samples[platform] = len(scores)
+                if len(scores) >= 3:
+                    platform_weights[platform] = ratio_weight(
+                        sum(scores) / len(scores), baseline, spread=0.35, low=0.80, high=1.25,
+                    )
+                else:
+                    platform_weights[platform] = 1.0
+            global_format_weights: Dict[str, float] = {}
+            format_samples: Dict[str, int] = {}
+            for content_format, scores in format_scores.items():
+                format_samples[content_format] = len(scores)
+                if len(scores) >= 3:
+                    global_format_weights[content_format] = ratio_weight(
+                        sum(scores) / len(scores), baseline, spread=0.35, low=0.80, high=1.25,
+                    )
+                else:
+                    global_format_weights[content_format] = 1.0
+            platform_format_weights: Dict[str, Dict[str, float]] = {}
+            for (platform, content_format), scores in platform_format_scores.items():
+                platform_average = (
+                    sum(platform_scores.get(platform) or []) / len(platform_scores.get(platform) or [])
+                    if platform_scores.get(platform) else baseline
+                )
+                weight = 1.0
+                if len(scores) >= 3:
+                    weight = ratio_weight(
+                        sum(scores) / len(scores), platform_average,
+                        spread=0.40, low=0.80, high=1.30,
+                    )
+                platform_format_weights.setdefault(platform, {})[content_format] = weight
+            return {
+                "platform_weights": platform_weights,
+                "global_format_weights": global_format_weights,
+                "platform_format_weights": platform_format_weights,
+                "samples": {
+                    "platforms": platform_samples,
+                    "formats": format_samples,
+                    "platform_formats": {
+                        f"{platform}:{content_format}": len(scores)
+                        for (platform, content_format), scores in platform_format_scores.items()
+                    },
+                },
+                "measured_posts": len(latest),
+            }
+
+        if conn is None:
+            with connect_database(self.db_path) as connection:
+                connection.row_factory = sqlite3.Row
+                return load(connection)
+        return load(conn)
+
     @staticmethod
     def _editorial_now() -> datetime:
         return datetime.now(timezone.utc)
@@ -1890,6 +2005,10 @@ class ContentAmplification:
                 platform_key = str(row["platform"] or "").lower()
                 if platform_key not in last_format_by_platform:
                     last_format_by_platform[platform_key] = str(row["format"] or "").lower()
+            performance = self.format_platform_performance(conn=conn)
+            platform_weights = performance.get("platform_weights") or {}
+            global_format_weights = performance.get("global_format_weights") or {}
+            platform_format_weights = performance.get("platform_format_weights") or {}
 
             wordpress_recent: Dict[int, datetime] = {}
             for row in conn.execute(
@@ -2011,8 +2130,8 @@ class ContentAmplification:
                         group,
                         today_date.toordinal() * 3 + episode_id + attempt * 5,
                     )
-                    chosen: Optional[dict[str, Any]] = None
-                    for platform in rotated:
+                    candidates_for_category: list[tuple[tuple[float, int], dict[str, Any]]] = []
+                    for rotation_index, platform in enumerate(rotated):
                         if platform not in allowed or platform in used_platforms:
                             continue
                         formats = PLATFORM_CONTENT_FORMATS.get(platform, ())
@@ -2073,15 +2192,29 @@ class ContentAmplification:
                             if not history
                             else f"amplify:{episode_id}:{platform}:{campaign}:cycle:{today}"
                         )
-                        chosen = {
-                            "platform": platform,
-                            "format": content_format,
-                            "text": text,
-                            "tracked_link": tracked_link,
-                            "idempotency_key": key,
-                        }
-                        break
-                    if chosen:
+                        weight = (
+                            float(platform_weights.get(platform, 1.0))
+                            * float(global_format_weights.get(content_format, 1.0))
+                            * float(
+                                (platform_format_weights.get(platform) or {}).get(
+                                    content_format, 1.0
+                                )
+                            )
+                        )
+                        candidates_for_category.append((
+                            (-round(weight, 4), rotation_index),
+                            {
+                                "platform": platform,
+                                "format": content_format,
+                                "text": text,
+                                "tracked_link": tracked_link,
+                                "idempotency_key": key,
+                                "performance_weight": round(weight, 3),
+                            },
+                        ))
+                    if candidates_for_category:
+                        candidates_for_category.sort(key=lambda item: item[0])
+                        chosen = candidates_for_category[0][1]
                         planned.append(chosen)
                         used_platforms.add(chosen["platform"])
                 if not planned:
@@ -4247,6 +4380,7 @@ class ContentAmplification:
                 "policy_gated": True,
                 "preflight_required": True,
             },
+            "format_performance": self.format_platform_performance(),
             "reach_proof": self._reach_proof(),
             "performance": click_performance,
             "best_platform": (
