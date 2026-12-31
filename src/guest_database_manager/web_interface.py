@@ -2277,6 +2277,21 @@ class GuestWebService:
                                                 videos=[video],
                                                 scheduled_for=str(post.get("scheduled_for") or ""),
                                             )
+                                        elif platform == "pinterest":
+                                            record = self.content_amplification.episode_record(episode_id) or {}
+                                            pin_title = plain_line(
+                                                record.get("published_title")
+                                                or record.get("episode_title")
+                                                or "Mirror Talk"
+                                            ) or "Mirror Talk"
+                                            result = buffer_client.create_post(
+                                                platform,
+                                                caption,
+                                                images=[slide["png"] for slide in slides],
+                                                scheduled_for=str(post.get("scheduled_for") or ""),
+                                                title=pin_title[:100],
+                                                link_url=f"{self._public_base_url()}/l/{episode_id}/pinterest",
+                                            )
                                         else:
                                             result = buffer_client.create_post(
                                                 platform,

@@ -252,6 +252,48 @@ def test_buffer_pool_rate_limited_primary_falls_back_to_second_mirror_talk_key(m
     ]
 
 
+def test_buffer_pool_publishes_pinterest_pin_with_metadata_from_mirror_talk_channel(monkeypatch):
+    creates = []
+
+    def fake_post(url, **kwargs):
+        token = _token(kwargs)
+        if url == "https://uploads.buffer.com/uploads":
+            return FakeBufferResponse({"id": "asset-pin", "status": "ready"}, status=201)
+        assert url == "https://api.buffer.com"
+        query = kwargs["json"]["query"]
+        if "channels(input" in query:
+            channels = [] if token == "primary-key" else [{
+                "id": "ch-pin", "name": "valtoybob", "displayName": "valtoybob",
+                "service": "pinterest", "type": "business", "serviceId": "valtoybob",
+                "externalLink": "https://www.pinterest.com/valtoybob",
+            }]
+            return FakeBufferResponse({"data": {"channels": channels}})
+        if "createPost" in query:
+            creates.append(kwargs["json"]["variables"]["input"])
+            return FakeBufferResponse({"data": {"createPost": {"post": {
+                "id": "buffer-pin-1", "dueAt": "2027-01-01T12:00:00.000Z",
+            }}}})
+        raise AssertionError(query)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    pool = BufferPublisherPool(
+        {"organization_id": "org-primary", "api_key": "primary-key"},
+        [{"label": "YBD_SITE", "api_key": "site-key", "organization_id": "org-site"}],
+    )
+    assert "pinterest" in pool.channel_platforms()
+    result = pool.create_post(
+        "pinterest", "Mirror Talk pin caption", images=[b"pin-image"],
+        title="A Mirror Talk episode", link_url="https://go.mirrortalkpodcast.com/l/1/pinterest",
+    )
+    assert result["provider_post_id"] == "buffer-pin-1"
+    assert result["buffer_key_label"] == "YBD_SITE"
+    assert creates[0]["channelId"] == "ch-pin"
+    assert creates[0]["metadata"] == {"pinterest": {
+        "title": "A Mirror Talk episode",
+        "url": "https://go.mirrortalkpodcast.com/l/1/pinterest",
+    }}
+
+
 def test_buffer_pool_primary_success_does_not_call_fallback_keys(monkeypatch):
     calls = []
 

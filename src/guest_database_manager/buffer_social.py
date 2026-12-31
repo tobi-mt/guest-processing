@@ -21,6 +21,7 @@ BUFFER_PLATFORM_SERVICES = {
     "x": {"twitter", "x"},
     "linkedin": {"linkedin"},
     "instagram": {"instagram"},
+    "pinterest": {"pinterest"},
 }
 BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
 BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
@@ -71,6 +72,11 @@ def _is_mirror_talk_channel(platform: str, channel: Dict[str, Any]) -> bool:
         return service in BUFFER_PLATFORM_SERVICES["tiktok"] and "mirrortalk" in text
     if platform == "instagram":
         return service in BUFFER_PLATFORM_SERVICES["instagram"]
+    if platform == "pinterest":
+        return (
+            service in BUFFER_PLATFORM_SERVICES["pinterest"]
+            and ("valtoybob" in text or "mirrortalk" in text)
+        )
     return False
 
 
@@ -105,7 +111,9 @@ class BufferPublisher:
         )
         raw_platforms = platforms
         if raw_platforms is None:
-            raw = os.environ.get(BUFFER_PLATFORMS_ENV, "tiktok,x,linkedin,instagram")
+            raw = os.environ.get(
+                BUFFER_PLATFORMS_ENV, "tiktok,x,linkedin,instagram,pinterest"
+            )
             raw_platforms = [item.strip().lower() for item in raw.split(",") if item.strip()]
         self.platforms = [
             item for item in raw_platforms if item in BUFFER_PLATFORM_SERVICES
@@ -543,10 +551,12 @@ class BufferPublisher:
         scheduled_for: Optional[str] = None,
         instagram_user_id: str = "",
         instagram_username: str = "",
+        title: str = "",
+        link_url: str = "",
     ) -> Dict[str, Any]:
         platform = _text(platform).casefold()
         if platform not in BUFFER_PLATFORM_SERVICES:
-            raise PublisherError("Buffer is configured for TikTok, X, LinkedIn and Instagram.")
+            raise PublisherError("Buffer is configured for TikTok, X, LinkedIn, Instagram and Pinterest.")
         if platform == "instagram":
             channel = self.instagram_channel(
                 ig_user_id=instagram_user_id, username=instagram_username
@@ -621,6 +631,14 @@ class BufferPublisher:
                     "shouldShareToFeed": True,
                 }
             }
+        elif platform == "pinterest":
+            if not assets:
+                raise PublisherError("Pinterest pins through Buffer need at least one image.")
+            pinterest_metadata: Dict[str, Any] = {
+                "title": _text(title)[:100],
+                "url": _text(link_url),
+            }
+            post_input["metadata"] = {"pinterest": pinterest_metadata}
         query = """mutation CreateBufferPost($input: CreatePostInput!) {
           createPost(input: $input) {
             ... on PostActionSuccess {
@@ -818,7 +836,7 @@ class BufferPublisherPool:
     def create_post(self, platform: str, text: str, **kwargs: Any) -> Dict[str, Any]:
         platform_key = _text(platform).casefold()
         if platform_key not in BUFFER_PLATFORM_SERVICES:
-            raise PublisherError("Buffer is configured for TikTok, X, LinkedIn and Instagram.")
+            raise PublisherError("Buffer is configured for TikTok, X, LinkedIn, Instagram and Pinterest.")
         if not _text(text):
             raise PublisherError("A Buffer caption is required.")
         errors: List[str] = []
