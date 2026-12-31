@@ -555,22 +555,30 @@
     ).join('');
   }
 
-  function openConnectForm(platform) {
+  function openConnectForm(platform, force = false, accountLabel = '') {
     const wrap = $('#connect-wrap');
     const form = $('#account-form');
     const toggle = $('#connect-toggle');
     if (!wrap || !form) return;
-    const available = accountState.supported.filter(
+    let available = accountState.supported.filter(
       (name) => !accountState.connected.has(name) && !CONNECT_PLATFORMS[name]?.oauth,
     );
+    if (force && platform && !CONNECT_PLATFORMS[platform]?.oauth && !available.includes(platform)) {
+      available = [platform, ...available];
+    }
     if (!available.length) return;
     wrap.hidden = false;
     form.hidden = false;
     toggle?.setAttribute('aria-expanded', 'true');
     const select = $('#account-platform');
+    select.innerHTML = available.map((name) =>
+      `<option value="${escape(name)}">${escape(CONNECT_PLATFORMS[name]?.label || name)}</option>`
+    ).join('');
     select.value = platform && available.includes(platform) ? platform : available[0];
     renderAccountFields();
-    form.querySelector('[name="account_label"]')?.focus();
+    const labelInput = form.querySelector('[name="account_label"]');
+    if (labelInput && force && accountLabel) labelInput.value = accountLabel;
+    labelInput?.focus();
   }
 
   function updateConnectAvailability() {
@@ -606,9 +614,18 @@
     const grid = $('#social-accounts');
     const cards = accountState.accounts.map((account) => {
       const canDisconnect = account.id !== null && account.id !== undefined && account.provider !== 'buffer';
+      const needsReconnect = account.status !== 'connected';
+      const config = CONNECT_PLATFORMS[account.platform] || {};
+      const reconnectAction = needsReconnect && account.id !== null && account.id !== undefined
+        ? (
+          config.oauth
+            ? `<a class="secondary-button" href="/api/social/connect/${escape(config.oauth)}">Reconnect</a>`
+            : `<button class="secondary-button" type="button" data-connect-platform="${escape(account.platform)}" data-connect-label="${escape(account.account_label || '')}" data-reconnect="true">Reconnect</button>`
+        )
+        : '';
       return `<article class="platform-card connected" data-platform-card="${escape(account.platform)}">
       <div class="platform-card-head">${platformMarkHtml(account.platform)}<span class="platform-name"><strong>${escape(platformName(account.platform))}</strong><small>${escape(account.username || account.account_label)}</small></span></div>
-      <div class="platform-actions"><span class="status-chip success">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span>${canDisconnect ? `<button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button>` : ''}</div>
+      <div class="platform-actions"><span class="status-chip ${needsReconnect ? 'warning' : 'success'}">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span>${reconnectAction}${canDisconnect ? `<button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button>` : ''}</div>
     </article>`;
     });
     const available = accountState.supported.filter((name) => !accountState.connected.has(name));
@@ -763,7 +780,11 @@
   $('#social-accounts').addEventListener('click', async (event) => {
     const connect = event.target.closest('[data-connect-platform]');
     if (connect) {
-      openConnectForm(connect.dataset.connectPlatform);
+      openConnectForm(
+        connect.dataset.connectPlatform,
+        connect.dataset.reconnect === 'true',
+        connect.dataset.connectLabel || '',
+      );
       return;
     }
     const button = event.target.closest('[data-delete-account]');
