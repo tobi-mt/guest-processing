@@ -356,20 +356,19 @@ class RSSReleaseReconciler:
             ).fetchone()
         if not state:
             return "unavailable"
-        if state["transcript_status"] == "imported" and state["transcript_content_hash"]:
-            return "already_imported"
         episode = self.database.get_episode_by_id(episode_id)
         if not episode or str(episode.get("release_status") or "").casefold() != "released":
             return "review_required"
         if str(episode.get("transcript_text") or "").strip():
+            was_imported = state["transcript_status"] == "imported" and bool(state["transcript_content_hash"])
             with connect_database(self.db_path) as conn:
                 conn.execute(
-                    "UPDATE rss_feed_items SET transcript_status = 'existing', "
+                    "UPDATE rss_feed_items SET transcript_status = ?, "
                     "transcript_last_error_code = '' WHERE id = ?",
-                    (rss_item_id,),
+                    ("imported" if was_imported else "existing", rss_item_id),
                 )
                 conn.commit()
-            return "existing"
+            return "already_imported" if was_imported else "existing"
         attempts = int(state["transcript_attempts"] or 0)
         if attempts >= MAX_TRANSCRIPT_ATTEMPTS:
             return "failed"

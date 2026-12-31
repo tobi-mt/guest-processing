@@ -175,3 +175,48 @@ def test_active_duplicate_with_one_existing_transcript_fills_the_missing_one(mon
     assert result["transcript_imports"] == 1
     assert temp_db.get_episode_by_id(missing_id)["transcript_text"] == "Transcript copied to the unresolved duplicate."
     assert temp_db.get_episode_by_id(existing_id)["transcript_text"] == "Existing transcript already stored."
+
+
+def test_reassigned_imported_feed_item_fills_the_newly_linked_missing_episode(monkeypatch, temp_db):
+    missing_id, _ = temp_db.upsert_episode({
+        "guest_name": "Duplicate Guest",
+        "episode_title": "Reassigned Transcript Episode",
+        "release_status": "released",
+        "release_date": "2026-10-20",
+    })
+    existing_id, _ = temp_db.upsert_episode({
+        "guest_name": "Duplicate Guest",
+        "episode_title": "Reassigned Transcript Episode",
+        "release_status": "released",
+        "release_date": "2026-10-20",
+        "transcript_text": "Transcript already stored on the other duplicate.",
+    })
+    feed = FEED_HEADER + """
+      <item><guid>reassigned-transcript</guid><title>Reassigned Transcript Episode</title>
+        <pubDate>Tue, 20 Oct 2026 03:00:00 GMT</pubDate>
+        <podcast:transcript url="https://cdn.example.com/reassigned.srt" type="application/x-subrip"/>
+      </item>
+    """ + FEED_FOOTER
+    reconciler = RSSReleaseReconciler(temp_db.db_path, feed_url="https://example.com/feed.xml")
+    # Simulate a previous run that linked/imported the feed item against the
+    # duplicate that already had a transcript.
+    reconciler.reconcile(actor="rss-release-automation", payload=feed, apply_lifecycle=True)
+    with sqlite3.connect(temp_db.db_path) as conn:
+        conn.execute(
+            "UPDATE rss_feed_items SET transcript_status = 'imported', transcript_content_hash = ? WHERE guid = 'reassigned-transcript'",
+            ("d" * 64,),
+        )
+        conn.execute(
+            "UPDATE rss_release_reconciliations SET episode_id = ? WHERE rss_item_id = (SELECT id FROM rss_feed_items WHERE guid = 'reassigned-transcript')",
+            (existing_id,),
+        )
+        conn.execute("UPDATE episodes SET transcript_text = '' WHERE id = ?", (missing_id,))
+        conn.commit()
+    monkeypatch.setattr(
+        RSSReleaseReconciler,
+        "fetch_transcript",
+        _fetch_returning("Re-fetched transcript for the reassigned episode."),
+    )
+    result = reconciler.reconcile(actor="rss-release-automation", payload=feed, apply_lifecycle=True)
+    assert result["transcript_imports"] == 1
+    assert temp_db.get_episode_by_id(missing_id)["transcript_text"] == "Re-fetched transcript for the reassigned episode."
