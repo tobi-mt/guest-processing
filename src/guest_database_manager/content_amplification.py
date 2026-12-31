@@ -1838,11 +1838,11 @@ class ContentAmplification:
                 return {"queued": 0, "skipped": 0}
             existing_daily: Dict[tuple[str, str], int] = {}
             for row in conn.execute(
-                """SELECT platform, DATE(COALESCE(scheduled_for, created_at)) AS post_date,
+                """SELECT platform, DATE(COALESCE(scheduled_for, sent_at, created_at)) AS post_date,
                           COUNT(*) AS count
                    FROM amplification_posts
                    WHERE status != 'cancelled'
-                     AND DATE(COALESCE(scheduled_for, created_at)) >= ?
+                     AND DATE(COALESCE(scheduled_for, sent_at, created_at)) >= ?
                    GROUP BY platform, post_date""",
                 (week_start,),
             ).fetchall():
