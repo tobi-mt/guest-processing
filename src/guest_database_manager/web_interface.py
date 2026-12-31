@@ -5678,7 +5678,6 @@ class GuestWebService:
                     continue
                 checklist = self._build_post_release_checklist(
                     episode,
-                    heads_up=release_heads_up_outbox.get(f"episode:{episode_id}"),
                     activity=post_release_activity,
                 )
                 if checklist and checklist["status"] != "complete":
@@ -6401,28 +6400,27 @@ class GuestWebService:
         self,
         episode: Dict[str, Any],
         *,
-        heads_up: Optional[Dict[str, Any]] = None,
         activity: Optional[Dict[str, Any]] = None,
+        reference: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Build an evidence-driven post-release checklist for one released episode."""
+        """Build an evidence-driven checklist for recent released episodes only."""
         if _normalize_text(episode.get("release_status")).lower() != "released":
             return None
-        episode_id = int(episode.get("id") or 0)
         release_dt = self._parse_datetime_static(episode.get("release_date"))
+        if release_dt is None:
+            return None
+        if release_dt.tzinfo is None:
+            release_dt = release_dt.replace(tzinfo=timezone.utc)
+        now = reference or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        days_since_release = (now - release_dt.astimezone(timezone.utc)).days
+        if days_since_release > 14:
+            return None
+        episode_id = int(episode.get("id") or 0)
         activity = activity or self._post_release_activity_indexes()
         kit = (activity.get("share_kits") or {}).get(episode_id) or {}
         social_count = int((activity.get("social_counts") or {}).get(episode_id, 0))
-        heads_up = heads_up or {}
-        heads_up_matches_release = bool(
-            heads_up
-            and _normalize_text(heads_up.get("idempotency_key")).endswith(
-                f":{_normalize_text(episode.get('release_date'))}"
-            )
-        )
-        heads_up_sent = bool(heads_up_matches_release and _normalize_text(heads_up.get("sent_at")))
-        heads_up_status = (
-            _normalize_text(heads_up.get("status")) if heads_up_matches_release else "not_scheduled"
-        )
         title = (
             _normalize_text(episode.get("episode_title"))
             or _normalize_text(episode.get("working_title"))
@@ -6433,9 +6431,12 @@ class GuestWebService:
         guest_key = guest_name.casefold()
 
         newsletter_done = episode_id in (activity.get("newsletter_episode_ids") or set())
+        def _utc(value: datetime) -> datetime:
+            return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
         if not newsletter_done and title_key:
             for when, text in activity.get("newsletter_campaigns") or []:
-                if release_dt and when < release_dt:
+                if _utc(when) < release_dt:
                     continue
                 if title_key in text:
                     newsletter_done = True
@@ -6443,16 +6444,13 @@ class GuestWebService:
 
         partner_done = False
         for when, text in activity.get("partner_activity") or []:
-            if release_dt and when < release_dt:
+            if _utc(when) < release_dt:
                 continue
             if (title_key and title_key in text) or (len(guest_key) >= 4 and guest_key in text):
                 partner_done = True
                 break
 
         episode_query = urlencode({"tab": "release_planning", "episode_id": episode_id})
-        heads_up_query = urlencode(
-            {"tab": "release_planning", "episode_id": episode_id, "action": "release_heads_up"}
-        )
         steps = [
             {
                 "key": "guest_share_kit",
@@ -6461,6 +6459,7 @@ class GuestWebService:
                 "status": _normalize_text(kit.get("status")) or "not_started",
                 "action": "Prepare and send guest share kit",
                 "href": f"/planning?{episode_query}",
+                "link_label": "Open episode",
                 "required": True,
             },
             {
@@ -6469,16 +6468,8 @@ class GuestWebService:
                 "done": social_count > 0,
                 "status": f"{social_count} sent" if social_count else "not_started",
                 "action": "Queue measured social amplification",
-                "href": f"/social?episode_id={episode_id}",
-                "required": True,
-            },
-            {
-                "key": "release_heads_up",
-                "label": "Guest release notice",
-                "done": heads_up_sent,
-                "status": "sent" if heads_up_sent else heads_up_status,
-                "action": "Confirm release heads-up",
-                "href": f"/planning?{heads_up_query}",
+                "href": f"/social?episode_id={episode_id}#amplification",
+                "link_label": "Open episode drafts",
                 "required": True,
             },
             {
@@ -6487,7 +6478,8 @@ class GuestWebService:
                 "done": newsletter_done,
                 "status": "included" if newsletter_done else "not_included",
                 "action": "Include episode in newsletter or campaign",
-                "href": "/newsletter",
+                "href": "/newsletter#newsletter-autopilot",
+                "link_label": "Open newsletter issues",
                 "required": True,
             },
             {
@@ -6496,7 +6488,8 @@ class GuestWebService:
                 "done": partner_done,
                 "status": "outreach_active" if partner_done else "not_started",
                 "action": "Review partner and PR angle",
-                "href": "/partners",
+                "href": "/partners#pipeline",
+                "link_label": "Open partner pipeline",
                 "required": False,
             },
         ]
@@ -6555,7 +6548,6 @@ class GuestWebService:
             }
             enriched["post_release_checklist"] = self._build_post_release_checklist(
                 episode,
-                heads_up=heads_up,
                 activity=post_release_activity,
             )
 

@@ -1534,3 +1534,5 @@
 
 .queue-retry-button:hover { background: rgba(255, 120, 70, 0.24); }
 .queue-retry-button:disabled { opacity: 0.55; cursor: wait; }
+
+.amplification-card.is-focused { outline: 2px solid var(--accent, #5dcda9); outline-offset: 3px; }

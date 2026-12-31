@@ -780,6 +780,14 @@
   document.querySelector('.panel-collapsible')?.addEventListener('toggle', (event) => {
     if (event.currentTarget.open) loadAmplification();
   });
+  const amplificationPanel = document.getElementById('amplification-panel');
+  const amplificationParams = new URLSearchParams(location.search);
+  const amplificationEpisode = amplificationParams.get('episode_id');
+  if (amplificationPanel && (amplificationEpisode || location.hash === '#amplification')) {
+    requestedAmplificationEpisode = amplificationEpisode || null;
+    amplificationPanel.open = true;
+    if (!amplificationEpisode) amplificationPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 
   $('#social-accounts').addEventListener('click', (event) => {
     if (!event.target.closest('[data-open-guide]')) return;
@@ -1008,6 +1016,7 @@
 const AMPLIFICATION_PLATFORMS = [["linkedin", "LinkedIn"], ["instagram", "Instagram"], ["facebook", "Facebook"], ["threads", "Threads"], ["x", "X"], ["bluesky", "Bluesky"], ["tiktok", "TikTok"], ["youtube", "YouTube"], ["pinterest", "Pinterest"], ["tumblr", "Tumblr"], ["mastodon", "Mastodon"], ["reddit", "Reddit"], ["medium", "Medium"], ["substack", "Substack"], ["flipboard", "Flipboard"], ["telegram", "Telegram"], ["discord", "Discord"], ["wordpress", "Blog"], ["newsletter", "Newsletter"], ["guest_co_promotion", "Guest kit"]];
 const CAROUSEL_PLATFORMS = [["instagram", "Instagram"], ["linkedin", "LinkedIn"], ["facebook", "Facebook"], ["threads", "Threads"], ["tiktok", "TikTok"], ["x", "X"], ["bluesky", "Bluesky"], ["pinterest", "Pinterest"], ["tumblr", "Tumblr"], ["mastodon", "Mastodon"], ["reddit", "Reddit"], ["medium", "Medium"], ["substack", "Substack"], ["flipboard", "Flipboard"], ["telegram", "Telegram"], ["discord", "Discord"]];
 let amplificationDrafts = {};
+let requestedAmplificationEpisode = null;
 
 async function loadAmpCarousel(container) {
   if (!container) return;
@@ -1111,7 +1120,7 @@ function renderAmplification(payload, failedPayload = {}) {
     const coverSrc = `/api/amplification/${episodeId}/carousel/0.png?platform=instagram`;
     const draftOptions = previewPlatforms.map(([key, label]) => `<option value="${key}" ${key === defaultPreview ? "selected" : ""}>${escape(label)}</option>`).join("");
     const carouselOptions = CAROUSEL_PLATFORMS.map(([key, label]) => `<option value="${key}">${escape(label)}</option>`).join("");
-    return `<article class="amplification-card"><header><div><p class="eyebrow">${item.measurement_status === "measured" ? "Measured opportunity" : "Measurement needed"}</p><h3>${escape(plainText(item.title))}</h3><p>${escape(plainText(item.guest_name) || "Guest not linked")}</p></div><span class="amplification-score" aria-label="Opportunity score">${Number(item.score)}</span></header><p class="amplification-action"><strong>${escape(plainText(item.action))}</strong></p><p>${escape(plainText(item.reason))}</p><p class="field-hint">${escape(plainText(item.category) || "Uncategorised")} · released ${escape(String(item.release_date || "").slice(0, 10) || "unknown")} · ${Number(item.provider_count || 0)} measured provider${Number(item.provider_count) === 1 ? "" : "s"} · ${escape(clickLine)}</p>
+    return `<article class="amplification-card" data-episode-id="${episodeId}"><header><div><p class="eyebrow">${item.measurement_status === "measured" ? "Measured opportunity" : "Measurement needed"}</p><h3>${escape(plainText(item.title))}</h3><p>${escape(plainText(item.guest_name) || "Guest not linked")}</p></div><span class="amplification-score" aria-label="Opportunity score">${Number(item.score)}</span></header><p class="amplification-action"><strong>${escape(plainText(item.action))}</strong></p><p>${escape(plainText(item.reason))}</p><p class="field-hint">${escape(plainText(item.category) || "Uncategorised")} · released ${escape(String(item.release_date || "").slice(0, 10) || "unknown")} · ${Number(item.provider_count || 0)} measured provider${Number(item.provider_count) === 1 ? "" : "s"} · ${escape(clickLine)}</p>
       <div class="amplification-media">
         <a class="amp-cover" href="${coverSrc}" target="_blank" rel="noopener" title="Open cover artwork"><img src="${coverSrc}" alt="Artwork cover for ${escape(plainText(item.title))}" loading="lazy" width="180" height="225"></a>
         <div class="amp-media-side">
@@ -1128,6 +1137,17 @@ function renderAmplification(payload, failedPayload = {}) {
       <div class="amplification-actions">${AMPLIFICATION_PLATFORMS.map(([key, label]) => `<button type="button" class="ghost-button" data-copy-amplification="${key}" data-label="Copy ${label}" data-episode="${item.episode_id}">Copy ${label}</button>`).join("")}<a class="ghost-button" href="/api/amplification/${episodeId}/quote-card.png?platform=instagram" download="mirror-talk-${episodeId}-cover.png">Download cover</a></div>${publishingReady ? `<div class="amplification-publish"><label>Publish to connected channel<select data-publish-platform="${episodeId}">${[["linkedin","LinkedIn"],["instagram","Instagram"],["facebook","Facebook"],["threads","Threads"],["tiktok","TikTok"],["bluesky","Bluesky"],["x","X"],["youtube","YouTube Short"],["pinterest","Pinterest"],["tumblr","Tumblr"],["mastodon","Mastodon"],["reddit","Reddit"],["telegram","Telegram"],["discord","Discord"],["medium","Medium"],["substack","Substack"],["flipboard","Flipboard"],["wordpress","Blog gallery"]].map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label><button type="button" class="secondary-button" data-publish-amplification="${episodeId}">Send approved draft</button><p class="field-hint">Sends the full carousel with its formatted caption.</p></div>` : ""}
       <details class="amplification-preview"><summary>Preview the plain-text draft</summary><label class="amp-inline-field">Platform<select data-preview-platform="${episodeId}">${draftOptions}</select></label><pre data-draft-preview="${episodeId}">${escape(drafts[defaultPreview] || "")}</pre></details></article>`;
   }).join("")}</div><p class="field-hint">${escape(best ? `Best tracked channel so far: ${best.platform} (${best.clicks} click${best.clicks === 1 ? "" : "s"}). ` : "")}${escape(payload.guardrails?.requires_human_approval ? "Nothing is posted automatically unless auto-publish is enabled. Review, edit, and publish through your approved channel." : "")}</p>`;
+  if (requestedAmplificationEpisode) {
+    const requestedId = String(requestedAmplificationEpisode);
+    const focusedCard = [...target.querySelectorAll(".amplification-card")].find(
+      (card) => card.dataset.episodeId === requestedId
+    );
+    if (focusedCard) {
+      focusedCard.classList.add("is-focused");
+      requestAnimationFrame(() => focusedCard.scrollIntoView({ behavior: "smooth", block: "center" }));
+    }
+    requestedAmplificationEpisode = null;
+  }
   target.querySelectorAll(".amp-carousel").forEach((details) => {
     details.addEventListener("toggle", () => { if (details.open) loadAmpCarousel(details); });
     details.querySelector("[data-carousel-platform]")?.addEventListener("change", () => loadAmpCarousel(details));

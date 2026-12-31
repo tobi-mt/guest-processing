@@ -3422,35 +3422,29 @@ function renderPostReleaseWorkflow(episodes) {
   if (!target) return;
   const released = (episodes || [])
     .filter((episode) => episode.post_release_checklist)
-    .sort((a, b) => {
-      const aComplete = a.post_release_checklist.status === "complete" ? 1 : 0;
-      const bComplete = b.post_release_checklist.status === "complete" ? 1 : 0;
-      if (aComplete !== bComplete) return aComplete - bComplete;
-      return String(b.release_date || "").localeCompare(String(a.release_date || ""));
-    });
+    .sort((a, b) => String(b.release_date || "").localeCompare(String(a.release_date || "")));
   const fallbackLinks = {
-    guest_share_kit: { href: (episode) => `/planning?tab=release_planning&episode_id=${episode.id}`, label: "Open release plan" },
-    social_amplification: { href: (episode) => `/social?episode_id=${episode.id}`, label: "Open Social Studio" },
-    release_heads_up: { href: (episode) => `/planning?tab=release_planning&episode_id=${episode.id}&action=release_heads_up`, label: "Review release notice" },
-    newsletter_feature: { href: () => "/newsletter", label: "Open Newsletter" },
-    partner_pr_followup: { href: () => "/partners", label: "Open Partners" },
+    guest_share_kit: { href: (episode) => `/planning?tab=release_planning&episode_id=${episode.id}`, label: "Open episode" },
+    social_amplification: { href: (episode) => `/social?episode_id=${episode.id}#amplification`, label: "Open episode drafts" },
+    newsletter_feature: { href: () => "/newsletter#newsletter-autopilot", label: "Open newsletter issues" },
+    partner_pr_followup: { href: () => "/partners#pipeline", label: "Open partner pipeline" },
   };
   if (summary) {
     const complete = released.filter((episode) => episode.post_release_checklist.status === "complete").length;
     const open = released.length - complete;
     summary.textContent = released.length
       ? `${open} needing follow-through · ${complete} complete`
-      : "No released episodes yet";
+      : "No releases in the last 14 days";
   }
   if (!released.length) {
-    target.innerHTML = '<div class="insights-empty"><strong>No released episodes to follow up</strong><p>When an episode is marked released, its automated follow-through checklist appears here.</p></div>';
+    target.innerHTML = '<div class="insights-empty"><strong>No recent releases to follow up</strong><p>Post-release follow-through only tracks episodes released in the last 14 days.</p></div>';
     return;
   }
-  target.innerHTML = released.slice(0, 12).map((episode) => {
+  target.innerHTML = released.slice(0, 8).map((episode) => {
     const checklist = episode.post_release_checklist;
     const title = episode.published_title || episode.working_title || episode.episode_title || `Episode ${episode.id}`;
     const doneCount = Number(checklist.done_count || 0);
-    const totalCount = Math.max(1, Number(checklist.total_count || 4));
+    const totalCount = Math.max(1, Number(checklist.total_count || 3));
     const percent = Math.round((doneCount * 100) / totalCount);
     const steps = (checklist.steps || []).map((step) => {
       const isOptional = step.required === false;
@@ -3466,11 +3460,11 @@ function renderPostReleaseWorkflow(episodes) {
       return `<li class="post-release-step is-open ${isOptional ? "is-optional" : ""}">
         <span class="post-release-step-mark" aria-hidden="true">○</span>
         <div><strong>${escapeHtml(step.label || "")}</strong><small>${escapeHtml(step.action || step.status || "Needs attention")}</small></div>
-        <a class="${isOptional ? "ghost-button" : "secondary-button"} small-button" href="${escapeHtml(href)}">${escapeHtml(fallback.label)}</a>
+        <a class="${isOptional ? "ghost-button" : "secondary-button"} small-button" href="${escapeHtml(href)}">${escapeHtml(step.link_label || fallback.label)}</a>
       </li>`;
     }).join("");
     return `<article id="post-release-${escapeHtml(String(episode.id || ""))}" class="post-release-card ${checklist.status === "complete" ? "is-complete" : "is-open"}">
-      <header><div><span class="post-release-date">${escapeHtml(formatDateTime(episode.release_date) || "Release date not set")}</span><h3>${escapeHtml(title)}</h3></div><span class="status-chip ${checklist.status === "complete" ? "released" : "scheduled"}">${escapeHtml(String(checklist.done_count ?? 0))}/${escapeHtml(String(checklist.total_count ?? 4))} done</span></header>
+      <header><div><span class="post-release-date">${escapeHtml(formatDateTime(episode.release_date) || "Release date not set")}</span><h3>${escapeHtml(title)}</h3></div><span class="status-chip ${checklist.status === "complete" ? "released" : "scheduled"}">${escapeHtml(String(checklist.done_count ?? 0))}/${escapeHtml(String(checklist.total_count ?? 3))} done</span></header>
       <div class="post-release-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="Post-release follow-through ${percent}%"><span style="width:${percent}%"></span></div>
       <ul class="post-release-steps">${steps}</ul>
     </article>`;
