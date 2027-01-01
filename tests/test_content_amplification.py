@@ -878,3 +878,55 @@ def test_release_holds_reschedules_missed_amplification_posts_to_next_editorial_
     assert future_row["scheduled_for"] == future.strftime("%Y-%m-%d %H:%M:%S")
     assert future_row["provider_status"] == "" and future_row["last_error"] == ""
     assert future_row["next_attempt_at"] is None
+
+
+def test_claim_due_posts_reschedules_missed_amplification_posts_without_burst(temp_db):
+    from datetime import datetime, timezone
+
+    from guest_database_manager.db_connection import connect_database
+
+    service = GuestWebService(temp_db.db_path)
+    amplifier = service.content_amplification
+    episodes = [
+        service.create_episode({
+            "guest_name": f"Missed Amp {index}",
+            "guest_email": f"missedamp{index}@example.com",
+            "episode_title": f"Missed Amp Episode {index}",
+            "release_status": "released",
+            "production_status": "released",
+        })
+        for index in range(1, 4)
+    ]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    with connect_database(temp_db.db_path) as conn:
+        for index, platform in enumerate(("x", "x", "x", "threads", "threads")):
+            conn.execute(
+                """INSERT INTO amplification_posts
+                   (episode_id, platform, campaign, text, idempotency_key, status,
+                    scheduled_for)
+                   VALUES (?, ?, ?, ?, ?, 'queued', ?)""",
+                (
+                    episodes[index % len(episodes)]["id"], platform,
+                    f"missed-amp-{index}", f"Missed amp post {platform} {index}",
+                    f"missed-amp-{platform}-{index}",
+                    (now - timedelta(hours=2 + index)).strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+        conn.commit()
+    assert amplifier.claim_due_posts(limit=10) == []
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        rows = [dict(row) for row in conn.execute(
+            """SELECT platform, status, scheduled_for, provider_status, last_error
+               FROM amplification_posts WHERE idempotency_key LIKE 'missed-amp-%' ORDER BY id"""
+        ).fetchall()]
+    assert len(rows) == 5
+    per_platform_days = {}
+    for row in rows:
+        assert row["status"] == "queued"
+        assert row["provider_status"] == "" and row["last_error"] == ""
+        moment = datetime.fromisoformat(row["scheduled_for"]).replace(tzinfo=timezone.utc)
+        assert moment > now + timedelta(minutes=10)
+        per_platform_days.setdefault(row["platform"], set()).add(moment.date().isoformat())
+    assert len(per_platform_days["x"]) == 3
+    assert len(per_platform_days["threads"]) == 2

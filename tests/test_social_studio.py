@@ -1090,3 +1090,66 @@ def test_failed_instagram_delivery_retries_via_buffer_without_retrying_meta(temp
     assert updated["provider"] == "buffer"
     assert updated["provider_post_id"] == "buffer-ig-retry-1"
     assert not service.social_media.exists(clip_id)
+
+
+def test_claim_due_posts_reschedules_missed_clip_posts_without_burst(temp_db):
+    from guest_database_manager.db_connection import connect_database
+    from guest_database_manager.scheduling_intelligence import audience_timezone
+
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips([
+        {
+            "source_filename": f"GD - Missed {index}.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": f"Missed {index}",
+            "duration_seconds": 40,
+            "bundle_upload_id": f"u_missed_{index}",
+        }
+        for index in range(1, 4)
+    ], actor="test")
+    clip_ids = [int(item["id"]) for item in studio.library()["clips"]]
+    now = datetime.now(timezone.utc)
+    with connect_database(temp_db.db_path) as conn:
+        local_tz = audience_timezone(conn)
+        for index, platform in enumerate(("x", "x", "x", "tiktok", "tiktok")):
+            conn.execute(
+                """INSERT INTO social_clip_posts
+                   (clip_id, platform, text, scheduled_for, status, idempotency_key)
+                   VALUES (?, ?, ?, ?, 'scheduled', ?)""",
+                (
+                    clip_ids[index % len(clip_ids)], platform,
+                    f"Missed {platform} {index}",
+                    (now - timedelta(hours=2 + index)).isoformat(),
+                    f"missed-{platform}-{index}",
+                ),
+            )
+        conn.commit()
+    assert studio.claim_due_posts(limit=10) == []
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        rows = [dict(row) for row in conn.execute(
+            """SELECT id, platform, scheduled_for, last_error, next_attempt_at, idempotency_key
+               FROM social_clip_posts WHERE idempotency_key LIKE '%:missed-rescheduled:%'
+               ORDER BY id"""
+        ).fetchall()]
+        audits = conn.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE event_type='missed_rescheduled'"
+        ).fetchone()[0]
+        local_tz = audience_timezone(conn)
+    assert len(rows) == 5
+    assert audits == 5
+    per_platform_days = {}
+    for row in rows:
+        moment = datetime.fromisoformat(row["scheduled_for"])
+        assert moment > now + timedelta(minutes=10)
+        assert row["last_error"] == ""
+        assert row["next_attempt_at"] is None
+        assert ":missed-rescheduled:" in row["idempotency_key"]
+        per_platform_days.setdefault(row["platform"], set()).add(
+            moment.astimezone(local_tz).date().isoformat()
+        )
+    assert len(per_platform_days["x"]) == 3
+    assert len(per_platform_days["tiktok"]) == 2

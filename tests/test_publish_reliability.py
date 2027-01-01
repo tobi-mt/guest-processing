@@ -131,12 +131,14 @@ def test_retry_failed_posts_dedupes_supersedes_and_fits_x_caption(temp_db):
     requeued_id = result["requeued"][0]["id"]
     with temp_db._connect() as conn:
         row = conn.execute(
-            "SELECT status, attempts, next_attempt_at, text, provider_post_id FROM amplification_posts WHERE id = ?",
+            "SELECT status, attempts, next_attempt_at, text, provider_post_id, scheduled_for "
+            "FROM amplification_posts WHERE id = ?",
             (requeued_id,),
         ).fetchone()
     assert row[0] == "queued"
     assert row[1] == 0
-    assert row[2] is not None
+    assert row[2] is None
+    assert row[5], "requeued failed post must be placed on a future slot, not publish immediately"
     assert len(row[3]) <= 280
     assert "https://example.com/r/amplify?episode=1&platform=x" in row[3]
     with temp_db._connect() as conn:
@@ -185,16 +187,18 @@ def test_requeue_missed_posts_requeues_failed_and_stale_blocked_but_not_future_p
     assert result["counts"]["requeued_blocked"] == 1
     with temp_db._connect() as conn:
         rows = {
-            row[0]: (row[1], row[2], row[3])
+            row[0]: (row[1], row[2], row[3], row[4])
             for row in conn.execute(
-                """SELECT idempotency_key, status, provider_status, next_attempt_at
+                """SELECT idempotency_key, status, provider_status, next_attempt_at, scheduled_for
                    FROM amplification_posts"""
             ).fetchall()
         }
     assert rows["failed-pin"][0:2] == ("queued", "")
+    assert rows["failed-pin"][2] is None and rows["failed-pin"][3]
     assert rows["stale-substack"][0:2] == ("queued", "")
-    assert rows["stale-substack"][2] is not None
+    assert rows["stale-substack"][2] is None and rows["stale-substack"][3]
     assert rows["future-ig"][0:2] == ("queued", "")
+    assert rows["future-ig"][2] is None and rows["future-ig"][3]
 
 
 def test_reconciliation_requeues_transient_provider_errors_but_fails_credits(temp_db):
