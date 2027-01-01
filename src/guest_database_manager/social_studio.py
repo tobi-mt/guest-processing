@@ -971,18 +971,148 @@ class SocialStudio:
             )
             conn.commit()
 
-    def release_holds(self, platform: str) -> int:
-        """Make held posts due immediately once the platform reconnects."""
+    def release_holds(
+        self,
+        platform: str,
+        *,
+        actor: str = "autonomous-release",
+    ) -> int:
+        """Release held posts when access returns, rescheduling missed slots.
+
+        Future holds keep their planned estimated slot. Holds whose original
+        slot has already passed are moved to the next open day at that
+        platform's current learned/prior posting hour instead of publishing
+        immediately in a burst. Existing scheduled posts are never displaced,
+        and each platform keeps at most one rescheduled post per local day.
+        """
+        platform = _clean(platform).lower()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        threshold = now + timedelta(minutes=10)
         with connect_database(self.db_path) as conn:
-            cursor = conn.execute(
-                """UPDATE social_clip_posts
-                   SET next_attempt_at=NULL, last_error=''
+            conn.row_factory = __import__("sqlite3").Row
+            rows = [dict(row) for row in conn.execute(
+                """SELECT * FROM social_clip_posts
                    WHERE platform=? AND status='scheduled'
-                     AND last_error LIKE 'Holding %'""",
-                (_clean(platform).lower(),),
-            )
+                     AND last_error LIKE 'Holding %'
+                   ORDER BY scheduled_for, id""",
+                (platform,),
+            ).fetchall()]
+            if not rows:
+                return 0
+            local_tz = audience_timezone(conn)
+            held_ids = {int(row["id"]) for row in rows}
+            occupied: set[tuple[str, str]] = set()
+            for row in conn.execute(
+                """SELECT id, platform, scheduled_for FROM social_clip_posts
+                   WHERE status IN ('scheduled', 'sending')
+                     AND scheduled_for IS NOT NULL"""
+            ).fetchall():
+                if int(row["id"]) in held_ids:
+                    continue
+                try:
+                    moment = datetime.fromisoformat(
+                        str(row["scheduled_for"]).replace("Z", "+00:00")
+                    )
+                    if moment.tzinfo is None:
+                        moment = moment.replace(tzinfo=timezone.utc)
+                    occupied.add((
+                        str(row["platform"] or "").lower(),
+                        moment.astimezone(local_tz).date().isoformat(),
+                    ))
+                except (TypeError, ValueError):
+                    continue
+
+            scheduled_times: Dict[int, datetime] = {}
+            for row in rows:
+                try:
+                    moment = datetime.fromisoformat(
+                        str(row["scheduled_for"] or "").replace("Z", "+00:00")
+                    )
+                    if moment.tzinfo is None:
+                        moment = moment.replace(tzinfo=timezone.utc)
+                    scheduled_times[int(row["id"])] = moment.astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    scheduled_times[int(row["id"])] = now - timedelta(seconds=1)
+            # Future holds reserve their existing local day while expired holds
+            # are being placed, so a release never creates a same-day collision.
+            for row in rows:
+                moment = scheduled_times[int(row["id"])]
+                if moment > threshold:
+                    occupied.add((platform, moment.astimezone(local_tz).date().isoformat()))
+
+            released = 0
+            for row in rows:
+                post_id = int(row["id"])
+                original = scheduled_times[post_id]
+                if original > threshold:
+                    cursor = conn.execute(
+                        """UPDATE social_clip_posts
+                           SET next_attempt_at=NULL, last_error=''
+                           WHERE id=? AND status='scheduled'
+                             AND last_error LIKE 'Holding %'""",
+                        (post_id,),
+                    )
+                    released += int(cursor.rowcount or 0)
+                    continue
+                day = now.astimezone(local_tz).date()
+                slot: Optional[Dict[str, Any]] = None
+                moment: Optional[datetime] = None
+                for _ in range(60):
+                    if (platform, day.isoformat()) in occupied:
+                        day += timedelta(days=1)
+                        continue
+                    candidate_slot = choose_best_slot(conn, platform, day)
+                    candidate_moment = to_utc(
+                        day, int(candidate_slot["hour"]),
+                        offset_minutes=7, tz=local_tz,
+                    )
+                    if candidate_moment > threshold:
+                        slot = candidate_slot
+                        moment = candidate_moment
+                        break
+                    day += timedelta(days=1)
+                if slot is None or moment is None:
+                    continue
+                key = (
+                    f"clip:{int(row['clip_id'])}:{platform}:"
+                    f"{moment.astimezone(local_tz).strftime('%Y%m%d')}:"
+                    f"held-rescheduled:{post_id}"
+                )
+                cursor = conn.execute(
+                    """UPDATE social_clip_posts
+                       SET scheduled_for=?, idempotency_key=?, attempts=0,
+                           next_attempt_at=NULL, last_error=''
+                       WHERE id=? AND status='scheduled'
+                         AND last_error LIKE 'Holding %'""",
+                    (moment.isoformat(), key, post_id),
+                )
+                if not cursor.rowcount:
+                    continue
+                occupied.add((platform, day.isoformat()))
+                released += 1
+                after = {
+                    "status": "scheduled",
+                    "from": original.isoformat(),
+                    "to": moment.isoformat(),
+                    "scheduled_for": moment.isoformat(),
+                    "slot_source": str(slot.get("source") or ""),
+                    "slot_confidence": slot.get("confidence"),
+                }
+                conn.execute(
+                    """INSERT INTO audit_events
+                       (entity_type, entity_id, event_type, actor, source, reason,
+                        before_json, after_json)
+                       VALUES ('social_clip_post', ?, 'hold_rescheduled', ?,
+                               'social_studio', ?, ?, ?)""",
+                    (
+                        str(post_id), str(actor or "autonomous-release")[:120],
+                        "Platform access returned; rescheduled to the next available estimated slot.",
+                        json.dumps(row, ensure_ascii=False, sort_keys=True, default=str),
+                        json.dumps(after, ensure_ascii=False, sort_keys=True, default=str),
+                    ),
+                )
             conn.commit()
-            return int(cursor.rowcount or 0)
+            return released
 
     def requeue_failed_posts(
         self,

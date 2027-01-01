@@ -269,11 +269,12 @@ def test_linkedin_hold_release_and_requeue_failed_post(temp_db):
     assert studio.release_holds("linkedin") == 1
     with connect_database(temp_db.db_path) as conn:
         row = conn.execute(
-            "SELECT last_error, next_attempt_at FROM social_clip_posts WHERE id=?",
+            "SELECT last_error, next_attempt_at, scheduled_for FROM social_clip_posts WHERE id=?",
             (post_id,),
         ).fetchone()
     assert row[0] == ""
     assert row[1] is None
+    assert datetime.fromisoformat(row[2]) > datetime.now(timezone.utc)
 
     with connect_database(temp_db.db_path) as conn:
         conn.execute(
@@ -294,9 +295,138 @@ def test_linkedin_hold_release_and_requeue_failed_post(temp_db):
             (str(post_id),),
         ).fetchall()
     assert tuple(row) == ("scheduled", 0, "", "", "")
-    assert [audit[0] for audit in audits] == ["requeued"]
+    assert [audit[0] for audit in audits] == ["hold_rescheduled", "requeued"]
     with pytest.raises(SocialStudioError, match="Only failed posts"):
         studio.requeue_failed_post(post_id, actor="tester")
+
+
+def test_release_holds_reschedules_expired_posts_to_next_open_learned_slot(temp_db):
+    from guest_database_manager.db_connection import connect_database
+    from guest_database_manager.scheduling_intelligence import (
+        audience_timezone,
+        choose_best_slot,
+        to_utc,
+    )
+
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [{
+            "source_filename": "GD - Held slots.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Held slots",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_held_slots",
+        }],
+        actor="test",
+    )
+    clip_id = int(studio.library()["clips"][0]["id"])
+    now = datetime.now(timezone.utc)
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        local_tz = audience_timezone(conn)
+        occupied_day = (now.astimezone(local_tz).date() + timedelta(days=1)).isoformat()
+        occupied_slot = to_utc(
+            date.fromisoformat(occupied_day),
+            int(choose_best_slot(conn, "x", date.fromisoformat(occupied_day))["hour"]),
+            offset_minutes=7,
+            tz=local_tz,
+        )
+        conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, idempotency_key)
+               VALUES (?, 'x', 'Existing occupied slot', ?, 'scheduled', 'existing-x-day')""",
+            (clip_id, occupied_slot.isoformat()),
+        )
+        conn.commit()
+    studio.schedule_clip(
+        clip_id, platforms=["x"],
+        scheduled_for=now - timedelta(hours=2), actor="test",
+    )
+    with connect_database(temp_db.db_path) as conn:
+        held_id = int(conn.execute(
+            "SELECT id FROM social_clip_posts WHERE idempotency_key LIKE 'clip:%:x:%' AND idempotency_key != 'existing-x-day' ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0])
+    with connect_database(temp_db.db_path) as conn:
+        conn.execute(
+            "UPDATE social_clip_posts SET status='sending', attempts=1 WHERE id=?",
+            (held_id,),
+        )
+        conn.commit()
+    studio.hold_post(
+        held_id,
+        error="Holding X post until the X channel is connected in Buffer.",
+    )
+    assert studio.release_holds("x") == 1
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        row = conn.execute(
+            "SELECT status, scheduled_for, last_error, next_attempt_at, idempotency_key "
+            "FROM social_clip_posts WHERE id=?",
+            (held_id,),
+        ).fetchone()
+        audit = conn.execute(
+            "SELECT after_json FROM audit_events WHERE entity_type='social_clip_post' "
+            "AND entity_id=? AND event_type='hold_rescheduled'",
+            (str(held_id),),
+        ).fetchone()
+    assert row["status"] == "scheduled"
+    assert row["last_error"] == ""
+    assert row["next_attempt_at"] is None
+    rescheduled = datetime.fromisoformat(row["scheduled_for"])
+    assert rescheduled > now + timedelta(minutes=10)
+    assert ":held-rescheduled:" in row["idempotency_key"]
+    assert rescheduled.astimezone(local_tz).date().isoformat() != occupied_day
+    assert audit is not None
+    assert "slot_source" in audit["after_json"]
+
+
+def test_release_holds_keeps_future_held_slot_unchanged(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips(
+        [{
+            "source_filename": "GD - Future held.mp4",
+            "initials": "GD",
+            "guest_name": "Garth Delikan",
+            "episode_id": episode_id,
+            "topic": "Future held",
+            "duration_seconds": 40,
+            "bundle_upload_id": "u_future_held",
+        }],
+        actor="test",
+    )
+    clip_id = int(studio.library()["clips"][0]["id"])
+    future_slot = (datetime.now(timezone.utc) + timedelta(days=2)).replace(
+        minute=7, second=0, microsecond=0
+    )
+    studio.schedule_clip(clip_id, platforms=["tiktok"], scheduled_for=future_slot, actor="test")
+    with connect_database(temp_db.db_path) as conn:
+        post_id = int(conn.execute(
+            "SELECT id FROM social_clip_posts WHERE clip_id=? AND platform='tiktok'",
+            (clip_id,),
+        ).fetchone()[0])
+        conn.execute(
+            "UPDATE social_clip_posts SET status='sending', attempts=1 WHERE id=?",
+            (post_id,),
+        )
+        conn.commit()
+    studio.hold_post(
+        post_id,
+        error="Holding TIKTOK post until the TIKTOK channel is connected in Buffer.",
+    )
+    assert studio.release_holds("tiktok") == 1
+    with connect_database(temp_db.db_path) as conn:
+        row = conn.execute(
+            "SELECT scheduled_for, last_error, next_attempt_at FROM social_clip_posts WHERE id=?",
+            (post_id,),
+        ).fetchone()
+    assert datetime.fromisoformat(row[0]) == future_slot
+    assert row[1] == "" and row[2] is None
 
 
 def test_requeue_failed_posts_dedupes_and_reschedules_future_learned_slots(temp_db):

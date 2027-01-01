@@ -799,3 +799,82 @@ def test_amplification_worker_releases_held_linkedin_post_and_uses_buffer(temp_d
     assert row["provider_status"] in {"SCHEDULED", "POSTED"}
     assert row["provider_post_id"] == "buffer-li-worker-1"
     assert row["last_error"] == ""
+
+
+def test_release_holds_reschedules_missed_amplification_posts_to_next_editorial_slot(temp_db):
+    from datetime import datetime, timezone
+
+    from guest_database_manager.content_amplification import EDITORIAL_UTC_SLOT_HOURS
+    from guest_database_manager.db_connection import connect_database
+
+    service = GuestWebService(temp_db.db_path)
+    episodes = [
+        service.create_episode({
+            "guest_name": f"Held Guest {index}",
+            "guest_email": f"held{index}@example.com",
+            "episode_title": f"Held Episode {index}",
+            "release_status": "released",
+            "production_status": "released",
+        })
+        for index in (1, 2)
+    ]
+    service.content_amplification.queue_auto_publish(
+        [
+            {
+                "episode_id": episode["id"],
+                "score": 95,
+                "drafts": {"x": f"Measured X draft for episode {index}"},
+                "tracked_links": {"x": f"https://example.com/held-{index}?utm_source=x"},
+            }
+            for index, episode in enumerate(episodes, start=1)
+        ],
+        allowed_platforms=["x"], min_score=85, daily_limit=2,
+    )
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    future = (now + timedelta(days=3)).replace(hour=15, minute=0, second=0)
+    with connect_database(temp_db.db_path) as conn:
+        expired_id = int(conn.execute(
+            "SELECT id FROM amplification_posts WHERE episode_id=? AND platform='x'",
+            (episodes[0]["id"],),
+        ).fetchone()[0])
+        future_id = int(conn.execute(
+            "SELECT id FROM amplification_posts WHERE episode_id=? AND platform='x'",
+            (episodes[1]["id"],),
+        ).fetchone()[0])
+        conn.execute(
+            """UPDATE amplification_posts
+               SET scheduled_for=?, provider_status='HELD',
+                   last_error='Holding X post until the X channel is connected in Buffer.'
+               WHERE id=?""",
+            ((now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"), expired_id),
+        )
+        conn.execute(
+            """UPDATE amplification_posts
+               SET scheduled_for=?, provider_status='HELD',
+                   last_error='Holding X post until the X channel is connected in Buffer.'
+               WHERE id=?""",
+            (future.strftime("%Y-%m-%d %H:%M:%S"), future_id),
+        )
+        conn.commit()
+    assert service.content_amplification.release_holds("x") == 2
+    with connect_database(temp_db.db_path) as conn:
+        conn.row_factory = __import__("sqlite3").Row
+        expired = conn.execute(
+            "SELECT scheduled_for, provider_status, last_error, next_attempt_at "
+            "FROM amplification_posts WHERE id=?",
+            (expired_id,),
+        ).fetchone()
+        future_row = conn.execute(
+            "SELECT scheduled_for, provider_status, last_error, next_attempt_at "
+            "FROM amplification_posts WHERE id=?",
+            (future_id,),
+        ).fetchone()
+    rescheduled = datetime.fromisoformat(expired["scheduled_for"]).replace(tzinfo=timezone.utc)
+    assert rescheduled > now + timedelta(minutes=10)
+    assert rescheduled.hour in EDITORIAL_UTC_SLOT_HOURS
+    assert rescheduled != future
+    assert expired["provider_status"] == "" and expired["last_error"] == ""
+    assert expired["next_attempt_at"] is None
+    assert future_row["scheduled_for"] == future.strftime("%Y-%m-%d %H:%M:%S")
+    assert future_row["provider_status"] == "" and future_row["last_error"] == ""
+    assert future_row["next_attempt_at"] is None

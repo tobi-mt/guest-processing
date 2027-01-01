@@ -2912,20 +2912,173 @@ class ContentAmplification:
         _retry_locked(write)
 
     def release_holds(self, platform: str) -> int:
-        """Make held posts due immediately once the platform reconnects."""
+        """Release held posts when access returns, rescheduling missed slots.
+
+        A hold whose planned time is still ahead keeps its slot. A hold whose
+        slot has passed is moved to the next open editorial slot that respects
+        daily platform caps and weekly cadence, instead of publishing late in
+        a burst. Rows without a scheduled time release immediately as before.
+        """
+        platform_key = _text(platform).lower()
+
         def write() -> int:
+            now = self._editorial_now().replace(microsecond=0)
+            threshold = now + timedelta(minutes=10)
             with connect_database(self.db_path) as conn:
-                cursor = conn.execute(
-                    """UPDATE amplification_posts
-                       SET next_attempt_at = NULL, last_error = '',
-                           provider_status = CASE WHEN provider_status = 'HELD' THEN '' ELSE provider_status END
+                conn.row_factory = sqlite3.Row
+                rows = [dict(row) for row in conn.execute(
+                    """SELECT * FROM amplification_posts
                        WHERE platform = ? AND status = 'queued'
                          AND COALESCE(provider_status, '') != 'STEP_UP'
-                         AND (provider_status = 'HELD' OR last_error LIKE 'Holding %')""",
-                    (_text(platform).lower(),),
+                         AND (provider_status = 'HELD' OR last_error LIKE 'Holding %')
+                       ORDER BY COALESCE(scheduled_for, '') ASC, id ASC""",
+                    (platform_key,),
+                ).fetchall()]
+                if not rows:
+                    return 0
+                held_ids = {int(row["id"]) for row in rows}
+                scheduled_times: Dict[int, Optional[datetime]] = {}
+                for row in rows:
+                    raw = _text(row.get("scheduled_for"))
+                    moment: Optional[datetime] = None
+                    if raw:
+                        try:
+                            moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                            if moment.tzinfo is None:
+                                moment = moment.replace(tzinfo=timezone.utc)
+                            moment = moment.astimezone(timezone.utc)
+                        except ValueError:
+                            moment = None
+                    scheduled_times[int(row["id"])] = moment
+
+                settings = self.autopublish_settings()
+                max_daily_posts = int(
+                    settings.get("max_daily_posts") or EDITORIAL_DEFAULT_MAX_DAILY_POSTS
                 )
+                platform_daily_cap = int(
+                    settings.get("max_per_platform_per_day")
+                    or EDITORIAL_DEFAULT_PLATFORM_DAILY_CAP
+                )
+                weekly_cap = int(
+                    (settings.get("weekly_caps") or {}).get(platform_key)
+                    or EDITORIAL_PLATFORM_WEEKLY_CAPS.get(platform_key, 3)
+                )
+                daily_platform: Dict[tuple[str, str], int] = {}
+                daily_total: Dict[str, int] = {}
+                weekly_rows: list[tuple[str, str]] = []
+
+                def add_day(item_platform: str, day_key: str) -> None:
+                    daily_platform[(item_platform, day_key)] = (
+                        daily_platform.get((item_platform, day_key), 0) + 1
+                    )
+                    daily_total[day_key] = daily_total.get(day_key, 0) + 1
+                    weekly_rows.append((item_platform, day_key))
+
+                for row in conn.execute(
+                    """SELECT id, platform, scheduled_for, sent_at, created_at
+                       FROM amplification_posts
+                       WHERE status IN ('queued', 'sending', 'sent')"""
+                ).fetchall():
+                    if int(row["id"]) in held_ids:
+                        continue
+                    stamp = _text(row["scheduled_for"]) or _text(row["sent_at"]) or _text(row["created_at"])
+                    day_key = stamp[:10]
+                    if not day_key:
+                        continue
+                    add_day(_text(row["platform"]).lower(), day_key)
+                # Future holds reserve their planned day while expired holds are
+                # being rescheduled, avoiding same-day collisions on release.
+                for row in rows:
+                    moment = scheduled_times[int(row["id"])]
+                    if moment is not None and moment > threshold:
+                        add_day(platform_key, moment.date().isoformat())
+
+                def week_count(day_key: str) -> int:
+                    try:
+                        target = datetime.fromisoformat(day_key).date()
+                    except ValueError:
+                        return 0
+                    start = (target - timedelta(days=6)).isoformat()
+                    return sum(
+                        1 for item_platform, item_day in weekly_rows
+                        if item_platform == platform_key and start <= item_day <= day_key
+                    )
+
+                released = 0
+                for row in rows:
+                    post_id = int(row["id"])
+                    original = scheduled_times[post_id]
+                    if original is None or original > threshold:
+                        cursor = conn.execute(
+                            """UPDATE amplification_posts
+                               SET next_attempt_at = NULL, last_error = '',
+                                   provider_status = CASE WHEN provider_status = 'HELD'
+                                                          THEN '' ELSE provider_status END
+                               WHERE id = ? AND status = 'queued'""",
+                            (post_id,),
+                        )
+                        released += int(cursor.rowcount or 0)
+                        continue
+                    day_key = now.date()
+                    chosen: Optional[datetime] = None
+                    for _ in range(60):
+                        day_text = day_key.isoformat()
+                        if (
+                            daily_total.get(day_text, 0) >= max_daily_posts
+                            or daily_platform.get((platform_key, day_text), 0) >= platform_daily_cap
+                            or week_count(day_text) >= weekly_cap
+                        ):
+                            day_key = day_key + timedelta(days=1)
+                            continue
+                        for hour in EDITORIAL_UTC_SLOT_HOURS:
+                            candidate = datetime(
+                                day_key.year, day_key.month, day_key.day,
+                                int(hour), 0, 0, tzinfo=timezone.utc,
+                            )
+                            if candidate <= threshold:
+                                continue
+                            if platform_key == "wordpress":
+                                window_start = (candidate - timedelta(hours=6)).strftime(
+                                    "%Y-%m-%d %H:%M:%S"
+                                )
+                                window_end = (candidate + timedelta(hours=6)).strftime(
+                                    "%Y-%m-%d %H:%M:%S"
+                                )
+                                conflict = conn.execute(
+                                    """SELECT 1 FROM amplification_posts
+                                       WHERE id != ? AND platform = 'wordpress'
+                                         AND episode_id = ? AND status IN ('queued', 'sending', 'sent')
+                                         AND COALESCE(scheduled_for, sent_at) BETWEEN ? AND ?
+                                       LIMIT 1""",
+                                    (
+                                        post_id, int(row["episode_id"]),
+                                        window_start, window_end,
+                                    ),
+                                ).fetchone()
+                                if conflict:
+                                    continue
+                            chosen = candidate
+                            break
+                        if chosen is not None:
+                            break
+                        day_key = day_key + timedelta(days=1)
+                    if chosen is None:
+                        continue
+                    cursor = conn.execute(
+                        """UPDATE amplification_posts
+                           SET scheduled_for = ?, next_attempt_at = NULL, last_error = '',
+                               provider_status = CASE WHEN provider_status = 'HELD'
+                                                      THEN '' ELSE provider_status END
+                           WHERE id = ? AND status = 'queued'""",
+                        (chosen.strftime("%Y-%m-%d %H:%M:%S"), post_id),
+                    )
+                    if not cursor.rowcount:
+                        continue
+                    chosen_day = chosen.date().isoformat()
+                    add_day(platform_key, chosen_day)
+                    released += 1
                 conn.commit()
-                return int(cursor.rowcount or 0)
+                return released
         return int(_retry_locked(write) or 0)
 
     def refresh_public_links(self, public_base_url: str = "") -> int:
