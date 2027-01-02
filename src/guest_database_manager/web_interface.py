@@ -3477,6 +3477,10 @@ class GuestWebService:
                     media_path=media_path,
                 )
             except PublisherError as exc:
+                error_text = str(exc)
+                retry_minutes = 15 * delivery_attempts
+                if "rate limit" in error_text.casefold() or "http 429" in error_text.casefold():
+                    retry_minutes = 480
                 delivery = {
                     "account_id": account_id,
                     "platform": "instagram",
@@ -3485,11 +3489,11 @@ class GuestWebService:
                     "provider_post_id": "",
                     "provider_permalink": "",
                     "status": "failed",
-                    "error": str(exc)[:500],
+                    "error": error_text[:500],
                     "attempts": delivery_attempts,
                     "next_attempt_at": (
                         (
-                            datetime.now(timezone.utc) + timedelta(minutes=15 * delivery_attempts)
+                            datetime.now(timezone.utc) + timedelta(minutes=retry_minutes)
                         ).replace(microsecond=0).isoformat()
                         if delivery_attempts < 3 else None
                     ),
@@ -3599,12 +3603,16 @@ class GuestWebService:
                     prefer_buffer="2207085" in str(delivery.get("error") or ""),
                 )
             except PublisherError as exc:
+                error_text = str(exc)
+                retry_minutes = 15 * attempts
+                if "rate limit" in error_text.casefold() or "http 429" in error_text.casefold():
+                    retry_minutes = 480
                 next_at = (
-                    (datetime.now(timezone.utc) + timedelta(minutes=15 * attempts)).replace(microsecond=0).isoformat()
+                    (datetime.now(timezone.utc) + timedelta(minutes=retry_minutes)).replace(microsecond=0).isoformat()
                     if attempts < 3 else None
                 )
                 self.social_studio.finish_delivery(
-                    delivery_id, status="failed", error=str(exc)[:500],
+                    delivery_id, status="failed", error=error_text[:500],
                     attempts=attempts, next_attempt_at=next_at,
                 )
                 self._cleanup_clip_media_after_deliveries(post_id, clip_id)
