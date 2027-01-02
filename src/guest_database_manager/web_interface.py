@@ -16386,6 +16386,9 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     username=identity.get("username") or _normalize_text(payload.get("username")),
                     credentials=credentials,
                 )
+                self.service.content_amplification.release_holds(platform)
+                self.service.content_amplification.release_step_up_holds(platform)
+                self.service.social_studio.release_holds(platform)
             except PublisherError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return

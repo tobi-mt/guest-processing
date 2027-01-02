@@ -558,12 +558,15 @@ def test_amplification_worker_holds_substack_step_up_in_queue(temp_db, monkeypat
     assert service.content_amplification.claim_due_posts(limit=5) == []
     assert service.content_amplification.release_step_up_holds("substack") == 1
     with temp_db._connect() as conn:
+        conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT status, provider_status, last_error, next_attempt_at FROM amplification_posts WHERE id=?",
+            "SELECT status, provider_status, last_error, next_attempt_at, scheduled_for "
+            "FROM amplification_posts WHERE id=?",
             (int(row["id"]),),
         ).fetchone()
-    assert row[0] == "queued" and row[1] == ""
-    assert row[2] == "" and row[3] is not None
+    assert row["status"] == "queued" and row["provider_status"] == ""
+    assert row["last_error"] == "" and row["next_attempt_at"] is None
+    assert row["scheduled_for"], "released step-up hold must be placed on a future slot"
 
 
 def test_amplification_refresh_public_links_rewrites_only_pending_captions(temp_db):

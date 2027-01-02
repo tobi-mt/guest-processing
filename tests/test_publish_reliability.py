@@ -445,7 +445,8 @@ def test_blocked_posts_are_listed_with_guidance_and_kept_out_of_failed_retries(t
     assert "Buffer" in by_platform["linkedin"]["guidance"]
     assert "Company Page" in by_platform["linkedin"]["guidance"]
     assert by_platform["substack"]["blocker_kind"] == "identity_step_up"
-    assert "retry" in by_platform["substack"]["guidance"].lower()
+    assert "sign back in" in by_platform["substack"]["guidance"].lower()
+    assert "reconnect" in by_platform["substack"]["guidance"].lower()
     payload = service.amplification_failed_posts()
     assert payload["count"] == 0
     assert payload["blocked_count"] == 2

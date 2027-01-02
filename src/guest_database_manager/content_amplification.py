@@ -2881,19 +2881,26 @@ class ContentAmplification:
         _retry_locked(write)
 
     def release_step_up_holds(self, platform: str) -> int:
-        """Make posts waiting on an identity step-up due after confirmation."""
+        """Release step-up holds after confirmation without bursting missed slots."""
+        platform_key = _text(platform).lower()
+
         def write() -> int:
+            now = self._editorial_now().replace(microsecond=0)
             with connect_database(self.db_path) as conn:
-                cursor = conn.execute(
-                    """UPDATE amplification_posts
-                       SET next_attempt_at = CURRENT_TIMESTAMP, last_error = '',
-                           provider_status = ''
+                conn.row_factory = sqlite3.Row
+                rows = [dict(row) for row in conn.execute(
+                    """SELECT * FROM amplification_posts
                        WHERE platform = ? AND status = 'queued'
-                         AND provider_status = 'STEP_UP'""",
-                    (_text(platform).lower(),),
+                         AND provider_status = 'STEP_UP'
+                       ORDER BY COALESCE(scheduled_for, '') ASC, id ASC""",
+                    (platform_key,),
+                ).fetchall()]
+                released = self._reschedule_queued_rows(
+                    conn, rows, now=now, threshold=now + timedelta(minutes=10),
+                    place_unscheduled=True,
                 )
                 conn.commit()
-                return int(cursor.rowcount or 0)
+                return released
         return int(_retry_locked(write) or 0)
 
     def hold_post(self, post_id: int, *, error: str, retry_minutes: int = 60) -> None:
@@ -3285,7 +3292,19 @@ class ContentAmplification:
             platform = str(row.get("platform") or "").lower()
             if status_value == "STEP_UP":
                 blocker = "identity_step_up"
-                guidance = "Complete the provider's fresh identity/authenticator check, then retry."
+                if platform == "substack":
+                    guidance = (
+                        "Substack requires a fresh sign-in before publishing: sign out and sign back in "
+                        "to Substack, complete any email code or authenticator check, then click Reconnect "
+                        "on Substack in Social Studio with the new session cookie. Missed issues will "
+                        "reschedule automatically to the next open slot."
+                    )
+                else:
+                    guidance = (
+                        f"Sign out and sign back in to {platform.title()}, complete any identity or "
+                        "authenticator check, then reconnect the account in Social Studio. Missed "
+                        "posts will reschedule automatically."
+                    )
             elif platform == "linkedin":
                 error_text = str(row.get("last_error") or "").lower()
                 if "buffer" in error_text:

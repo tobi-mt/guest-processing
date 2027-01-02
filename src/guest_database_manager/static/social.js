@@ -619,11 +619,13 @@
       connected: new Set((payload.accounts || []).map((account) => account.platform)),
     };
     const grid = $('#social-accounts');
+    const sessionReconnectPlatforms = new Set(['substack', 'medium', 'flipboard', 'reddit']);
     const cards = accountState.accounts.map((account) => {
       const canDisconnect = account.id !== null && account.id !== undefined && account.provider !== 'buffer';
       const needsReconnect = account.status !== 'connected';
       const config = CONNECT_PLATFORMS[account.platform] || {};
-      const reconnectAction = needsReconnect && account.id !== null && account.id !== undefined
+      const canRefreshSession = sessionReconnectPlatforms.has(account.platform);
+      const reconnectAction = (needsReconnect || canRefreshSession) && account.id !== null && account.id !== undefined
         ? (
           config.oauth
             ? `<a class="secondary-button" href="/api/social/connect/${escape(config.oauth)}">Reconnect</a>`
