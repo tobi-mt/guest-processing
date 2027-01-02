@@ -22,12 +22,15 @@ BUFFER_PLATFORM_SERVICES = {
     "linkedin": {"linkedin"},
     "instagram": {"instagram"},
     "pinterest": {"pinterest"},
+    "substack": {"substack"},
 }
 BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
 BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
 BUFFER_CHANNEL_CACHE_ENV = "MIRROR_TALK_BUFFER_CHANNEL_CACHE_SECONDS"
 BUFFER_FALLBACK_KEYS_ENV = "MIRROR_TALK_BUFFER_FALLBACK_API_KEYS"
 BUFFER_PINTEREST_BOARD_ENV = "MIRROR_TALK_BUFFER_PINTEREST_BOARD"
+BUFFER_SUBSTACK_KEY_ENV = "MIRROR_TALK_BUFFER_SUBSTACK_API_KEY"
+BUFFER_SUBSTACK_ORG_ENV = "MIRROR_TALK_BUFFER_SUBSTACK_ORGANIZATION_ID"
 _BUFFER_RATE_LIMIT_UNTIL: Dict[str, float] = {}
 _BUFFER_CHANNEL_CACHE: Dict[str, tuple[float, List[Dict[str, Any]]]] = {}
 
@@ -78,6 +81,8 @@ def _is_mirror_talk_channel(platform: str, channel: Dict[str, Any]) -> bool:
             service in BUFFER_PLATFORM_SERVICES["pinterest"]
             and ("valtoybob" in text or "mirrortalk" in text)
         )
+    if platform == "substack":
+        return service in BUFFER_PLATFORM_SERVICES["substack"] and "mirrortalk" in text
     return False
 
 
@@ -113,7 +118,7 @@ class BufferPublisher:
         raw_platforms = platforms
         if raw_platforms is None:
             raw = os.environ.get(
-                BUFFER_PLATFORMS_ENV, "tiktok,x,linkedin,instagram,pinterest"
+                BUFFER_PLATFORMS_ENV, "tiktok,x,linkedin,instagram,pinterest,substack"
             )
             raw_platforms = [item.strip().lower() for item in raw.split(",") if item.strip()]
         self.platforms = [
@@ -666,8 +671,9 @@ class BufferPublisher:
             due_at = (
                 datetime.now(timezone.utc) + timedelta(minutes=1)
             ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        text_limit = 10000 if platform == "substack" else 2200
         post_input: Dict[str, Any] = {
-            "text": body[:2200],
+            "text": body[:text_limit],
             "channelId": _text(channel.get("id")),
             "schedulingType": "automatic",
             "mode": "customScheduled",
@@ -767,6 +773,13 @@ def buffer_fallback_credentials() -> List[Dict[str, str]]:
             "label": label or f"fallback-{len(result) + 1}",
             "api_key": key,
             "organization_id": organization_id,
+        })
+    substack_key = os.environ.get(BUFFER_SUBSTACK_KEY_ENV, "").strip()
+    if substack_key:
+        result.append({
+            "label": "SUBSTACK",
+            "api_key": substack_key,
+            "organization_id": os.environ.get(BUFFER_SUBSTACK_ORG_ENV, "").strip(),
         })
     return result
 

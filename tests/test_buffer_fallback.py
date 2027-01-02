@@ -374,3 +374,48 @@ def test_buffer_pool_metrics_routes_to_channel_owner_only(monkeypatch):
     )
     assert metrics["likes"] == 12
     assert metric_tokens == ["mt-key"]
+
+
+def test_buffer_pool_publishes_substack_post_with_mirror_talk_channel(monkeypatch):
+    creates = []
+    uploads = []
+
+    def fake_post(url, **kwargs):
+        token = _token(kwargs)
+        if url == "https://uploads.buffer.com/uploads":
+            uploads.append(token)
+            return FakeBufferResponse({"id": "asset-substack", "status": "ready"}, status=201)
+        assert url == "https://api.buffer.com"
+        query = kwargs["json"]["query"]
+        if "channels(input" in query:
+            channels = [] if token == "primary-key" else [{
+                "id": "ch-substack", "name": "Mirror Talk Publication",
+                "displayName": "Mirror Talk: Soulful Conversations",
+                "service": "substack", "type": "publication",
+                "externalLink": "https://mirrortalk.substack.com",
+            }]
+            return FakeBufferResponse({"data": {"channels": channels}})
+        if "createPost" in query:
+            creates.append(kwargs["json"]["variables"]["input"])
+            return FakeBufferResponse({"data": {"createPost": {"post": {
+                "id": "buffer-substack-1", "dueAt": "2027-01-04T14:00:00.000Z",
+            }}}})
+        raise AssertionError(query)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    pool = BufferPublisherPool(
+        {"organization_id": "org-primary", "api_key": "primary-key"},
+        [{"label": "SUBSTACK", "api_key": "substack-key", "organization_id": "org-substack"}],
+    )
+    assert "substack" in pool.channel_platforms()
+    long_text = "Mirror Talk issue opening. " * 120
+    result = pool.create_post(
+        "substack", long_text, images=[b"cover-art"],
+        scheduled_for="2027-01-04T14:00:00Z",
+    )
+    assert result["provider_post_id"] == "buffer-substack-1"
+    assert result["buffer_key_label"] == "SUBSTACK"
+    assert uploads == ["substack-key"]
+    assert creates[0]["channelId"] == "ch-substack"
+    assert creates[0]["text"] == long_text[:10000].rstrip()
+    assert len(creates[0]["text"]) > 2200

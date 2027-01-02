@@ -1891,16 +1891,16 @@ class GuestWebService:
         safe_variant = re.sub(r"[^a-zA-Z0-9_-]+", "-", plain_line(variant)).strip("-")[:24]
         if safe_variant:
             reference_key = f"{reference_key}:{safe_variant}"
-        buffer_pinterest_client = None
-        if normalized == "pinterest":
+        buffer_override_client = None
+        if normalized in {"pinterest", "substack"}:
             candidate = self._buffer_social_client()
             if candidate is not None:
                 try:
-                    if "pinterest" in candidate.channel_platforms():
-                        buffer_pinterest_client = candidate
+                    if normalized in candidate.channel_platforms():
+                        buffer_override_client = candidate
                 except PublisherError:
-                    buffer_pinterest_client = None
-        if normalized in DIRECT_PUBLISH_PLATFORMS and buffer_pinterest_client is None:
+                    buffer_override_client = None
+        if normalized in DIRECT_PUBLISH_PLATFORMS and buffer_override_client is None:
             credentials = self._first_party_account_credentials(normalized)
             if credentials:
                 try:
@@ -1939,8 +1939,8 @@ class GuestWebService:
                         }},
                     },
                 }
-        buffer_client = buffer_pinterest_client or self._buffer_social_client()
-        if buffer_client and normalized in {"tiktok", "x", "linkedin", "pinterest"}:
+        buffer_client = buffer_override_client or self._buffer_social_client()
+        if buffer_client and normalized in {"tiktok", "x", "linkedin", "pinterest", "substack"}:
             try:
                 if normalized not in buffer_client.channel_platforms():
                     raise PublisherError(
@@ -1962,6 +1962,13 @@ class GuestWebService:
                         images=[slide["png"] for slide in slides],
                         title=title[:100],
                         link_url=f"{self._public_base_url()}/l/{int(episode_id)}/pinterest",
+                    )
+                elif normalized == "substack":
+                    cover_art = self.content_amplification.episode_cover_art_bytes(int(episode_id))
+                    result = buffer_client.create_post(
+                        normalized,
+                        body,
+                        images=[cover_art] if cover_art else [slide["png"] for slide in slides],
                     )
                 else:
                     result = buffer_client.create_post(
@@ -2152,6 +2159,8 @@ class GuestWebService:
                             buffer_platforms = set()
                         for buffer_platform in buffer_platforms:
                             self.content_amplification.release_holds(buffer_platform)
+                            if buffer_platform == "substack":
+                                self.content_amplification.release_step_up_holds(buffer_platform)
                     buffer_allowed = bool(buffer_platforms.intersection(current.get("allowed_platforms") or []))
                     if current.get("enabled") and (
                         current.get("publishing_configured") or direct_allowed or buffer_allowed
@@ -2199,7 +2208,7 @@ class GuestWebService:
                             direct_credentials = (
                                 self._first_party_account_credentials(platform)
                                 if platform in DIRECT_PUBLISH_PLATFORMS
-                                and not (platform == "pinterest" and has_buffer)
+                                and not (platform in {"pinterest", "substack"} and has_buffer)
                                 else None
                             )
                             if platform == "linkedin" and not direct_credentials and not has_buffer:
@@ -2279,6 +2288,23 @@ class GuestWebService:
                                         result = buffer_client.create_post(
                                             platform,
                                             caption,
+                                            scheduled_for=str(post.get("scheduled_for") or ""),
+                                        )
+                                    elif platform == "substack":
+                                        if not caption:
+                                            raise ValueError("A Substack issue needs editorial text.")
+                                        cover_art = self.content_amplification.episode_cover_art_bytes(episode_id)
+                                        if cover_art:
+                                            images = [cover_art]
+                                        else:
+                                            slides = self.content_amplification.publish_slides(
+                                                episode_id, "substack", experiment=experiment,
+                                            )
+                                            images = [slide["png"] for slide in slides]
+                                        result = buffer_client.create_post(
+                                            platform,
+                                            caption,
+                                            images=images,
                                             scheduled_for=str(post.get("scheduled_for") or ""),
                                         )
                                     else:
