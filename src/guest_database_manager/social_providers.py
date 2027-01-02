@@ -32,6 +32,10 @@ from guest_database_manager.first_party_publisher import (
 )
 from guest_database_manager.social_text import clean_post_text, plain_line
 
+class SubstackReauthenticationRequired(PublisherError):
+    """Substack requires a one-time security confirmation code before publishing."""
+
+
 GOOGLE_CLIENT_ID_ENV = "MIRROR_TALK_GOOGLE_CLIENT_ID"
 GOOGLE_CLIENT_SECRET_ENV = "MIRROR_TALK_GOOGLE_CLIENT_SECRET"
 YOUTUBE_SCOPES = (
@@ -3484,15 +3488,102 @@ class SubstackPublisher:
             except ValueError:
                 payload = {}
             if response.status_code == 403 and isinstance(payload, dict) and _text(payload.get("type")) == "reauthentication_required":
-                raise PublisherError(
-                    "Substack accepts this session for drafts but still requires a fresh sign-in before "
-                    "publishing. Sign out and sign back in to Substack, complete any email code or "
-                    "authenticator check, then reconnect with the new session cookie."
+                raise SubstackReauthenticationRequired(
+                    "Substack requires a one-time confirmation code before publishing."
                 )
             raise PublisherError(
-                "Substack rejected publishing for this session; sign out and sign back in, then reconnect."
+                "Substack rejected publishing for this session; reconnect after signing in again."
             )
         return {"publish_access": True, "status": response.status_code}
+
+    def _update_cookie_from_response(self, response: Any) -> None:
+        """Carry forward any session cookie rotation returned by Substack."""
+        cookies = getattr(response, "cookies", None)
+        if not cookies:
+            return
+        try:
+            items = list(cookies.items())
+        except Exception:
+            items = []
+        if not items:
+            return
+        existing: Dict[str, str] = {}
+        for part in str(self.cookie_header or "").split(";"):
+            if "=" in part:
+                name, value = part.split("=", 1)
+                existing[name.strip()] = value.strip()
+        changed = False
+        for name, value in items:
+            if str(name or "").strip() and value is not None:
+                existing[str(name).strip()] = str(value)
+                changed = True
+        if not changed:
+            return
+        merged = "; ".join(f"{name}={value}" for name, value in existing.items())
+        self.cookie_header = merged
+        self.credentials["session_cookie"] = merged
+
+    def start_reauthentication(self) -> Dict[str, Any]:
+        """Start Substack's one-time 'Confirm it's you' security step-up."""
+        if not self.publication:
+            raise PublisherError("Substack publication subdomain is missing; reconnect Substack in Social Studio.")
+        base = f"https://{self.publication}.substack.com"
+        try:
+            response = requests.post(
+                f"{base}/api/v1/reauthenticate/start",
+                headers=self._headers(json_body=True, referer=f"{base}/publish/post"),
+                json={},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Substack could not be reached.") from exc
+        self._update_cookie_from_response(response)
+        if response.status_code in {401, 403}:
+            raise PublisherError("Substack rejected the session while starting confirmation.")
+        if not response.ok:
+            raise PublisherError(f"Substack could not start confirmation (HTTP {response.status_code}).")
+        try:
+            payload = response.json() or {}
+        except ValueError:
+            payload = {}
+        method = _text(payload.get("method")).lower()
+        if not method:
+            raise PublisherError("Substack did not return a confirmation method.")
+        return {
+            "method": method,
+            "message": _text(payload.get("message")),
+            "email": _text(payload.get("email") or payload.get("destination")),
+        }
+
+    def complete_reauthentication(self, code: str) -> Dict[str, Any]:
+        """Complete Substack's security step-up and keep any rotated session cookie."""
+        if not self.publication:
+            raise PublisherError("Substack publication subdomain is missing; reconnect Substack in Social Studio.")
+        clean_code = _text(code)
+        if not clean_code:
+            raise PublisherError("Enter the confirmation code Substack sent you.")
+        base = f"https://{self.publication}.substack.com"
+        try:
+            response = requests.post(
+                f"{base}/api/v1/reauthenticate/complete",
+                headers=self._headers(json_body=True, referer=f"{base}/publish/post"),
+                json={"code": clean_code},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Substack could not be reached.") from exc
+        self._update_cookie_from_response(response)
+        if response.status_code in {400, 401, 403}:
+            raise PublisherError(
+                "Substack did not accept that confirmation code. Request a new code and try again."
+            )
+        if not response.ok:
+            raise PublisherError(f"Substack rejected the confirmation (HTTP {response.status_code}).")
+        try:
+            payload = response.json() or {}
+        except ValueError:
+            payload = {}
+        return payload if isinstance(payload, dict) else {}
 
     def _image_url(self, image: bytes, alt_text: str) -> str:
         if not self.publication:

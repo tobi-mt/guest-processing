@@ -39,7 +39,12 @@
       },
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+    if (!response.ok) {
+      const error = new Error(payload.error || `Request failed (${response.status})`);
+      error.payload = payload;
+      error.status = response.status;
+      throw error;
+    }
     return payload;
   }
 
@@ -562,10 +567,25 @@
     ).join('');
   }
 
+  function showSubstackStepUp(message = '') {
+    const wrap = $('#connect-wrap');
+    const panel = $('#substack-stepup');
+    const input = $('#substack-stepup-code');
+    const status = $('#substack-stepup-status');
+    if (wrap) wrap.hidden = false;
+    if (panel) panel.hidden = false;
+    if ($('#substack-stepup-message')) $('#substack-stepup-message').textContent = message || 'Enter the confirmation code from Substack.';
+    if (input) input.value = '';
+    if (status) status.textContent = '';
+    input?.focus();
+  }
+
   function openConnectForm(platform, force = false, accountLabel = '') {
     const wrap = $('#connect-wrap');
     const form = $('#account-form');
     const toggle = $('#connect-toggle');
+    const stepup = $('#substack-stepup');
+    if (stepup) stepup.hidden = true;
     if (!wrap || !form) return;
     let available = accountState.supported.filter(
       (name) => !accountState.connected.has(name) && !CONNECT_PLATFORMS[name]?.oauth,
@@ -632,9 +652,12 @@
             : `<button class="secondary-button" type="button" data-connect-platform="${escape(account.platform)}" data-connect-label="${escape(account.account_label || '')}" data-reconnect="true">Reconnect</button>`
         )
         : '';
+      const substackConfirm = account.platform === 'substack' && !needsReconnect
+        ? `<button class="secondary-button" type="button" data-substack-stepup="start">Confirm identity</button>`
+        : '';
       return `<article class="platform-card connected" data-platform-card="${escape(account.platform)}">
       <div class="platform-card-head">${platformMarkHtml(account.platform)}<span class="platform-name"><strong>${escape(platformName(account.platform))}</strong><small>${escape(account.username || account.account_label)}</small></span></div>
-      <div class="platform-actions"><span class="status-chip ${needsReconnect ? 'warning' : 'success'}">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span>${reconnectAction}${canDisconnect ? `<button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button>` : ''}</div>
+      <div class="platform-actions"><span class="status-chip ${needsReconnect ? 'warning' : 'success'}">${escape(account.status === 'connected' ? 'Connected' : account.status)}</span>${reconnectAction}${substackConfirm}${canDisconnect ? `<button class="ghost-button" type="button" data-delete-account="${account.id}">Disconnect</button>` : ''}</div>
     </article>`;
     });
     const available = accountState.supported.filter((name) => !accountState.connected.has(name));
@@ -783,10 +806,60 @@
       await loadAutopilot();
     } catch (error) {
       target.textContent = error.message;
+      const stepUp = error.payload?.substack_step_up;
+      if (stepUp?.required) {
+        showSubstackStepUp(stepUp.message || error.message);
+      }
+    }
+  });
+
+  $('#substack-stepup-submit')?.addEventListener('click', async () => {
+    const code = $('#substack-stepup-code')?.value.trim() || '';
+    const status = $('#substack-stepup-status');
+    if (!code) {
+      if (status) status.textContent = 'Enter the confirmation code Substack sent you.';
+      return;
+    }
+    if (status) status.textContent = 'Verifying confirmation code…';
+    try {
+      const result = await request('/api/social/substack/reauthenticate', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'complete', code }),
+      });
+      if (status) status.textContent = result.message || 'Substack publishing access confirmed.';
+      await loadAccounts();
+    } catch (error) {
+      if (status) status.textContent = error.message;
     }
   });
 
   $('#social-accounts').addEventListener('click', async (event) => {
+    const stepUpButton = event.target.closest('[data-substack-stepup]');
+    if (stepUpButton) {
+      showSubstackStepUp('Checking Substack publishing access…');
+      try {
+        const result = await request('/api/social/substack/reauthenticate', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'start' }),
+        });
+        if (!result.required) {
+          const status = $('#substack-stepup-status');
+          if (status) status.textContent = result.message || 'Substack publishing access is already confirmed.';
+          $('#substack-stepup')?.setAttribute('hidden', '');
+        } else {
+          showSubstackStepUp(result.message || 'Enter the confirmation code from Substack.');
+          const status = $('#substack-stepup-status');
+          if (status) {
+            status.textContent = result.method === 'totp'
+              ? 'Enter the code from your authenticator app.'
+              : (result.email ? `Code sent to ${result.email}.` : 'Check your email for the confirmation code.');
+          }
+        }
+      } catch (error) {
+        showSubstackStepUp(error.message);
+      }
+      return;
+    }
     const connect = event.target.closest('[data-connect-platform]');
     if (connect) {
       openConnectForm(

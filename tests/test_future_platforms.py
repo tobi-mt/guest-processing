@@ -560,10 +560,37 @@ def test_substack_publish_access_probe_rejects_reauth_challenge():
         "error": "For your security, please sign out and sign back in to do this.",
     })
     with patch("guest_database_manager.social_providers.requests.post", return_value=challenge):
-        with pytest.raises(PublisherError, match="fresh sign-in before publishing"):
+        with pytest.raises(PublisherError, match="one-time confirmation code before publishing"):
             publisher.verify_publish_access()
     with patch(
         "guest_database_manager.social_providers.requests.post",
         return_value=FakeResponse(404, {"error": "Not found"}),
     ):
         assert publisher.verify_publish_access()["publish_access"] is True
+
+
+def test_substack_step_up_start_and_complete_carry_rotated_cookie():
+    publisher = SubstackPublisher({
+        "publication": "mirrortalk", "session_cookie": "substack.sid=old-sid",
+    })
+    start_response = FakeResponse(200, {"method": "email", "email": "owner@example.com"})
+    class RotatedResponse(FakeResponse):
+        def __init__(self, status_code, payload, cookies):
+            super().__init__(status_code, payload)
+            self.cookies = cookies
+    class FakeCookies:
+        def __init__(self, values): self.values = values
+        def items(self): return list(self.values.items())
+    complete_response = RotatedResponse(200, {"ok": True}, FakeCookies({"substack.sid": "new-sid"}))
+    with patch(
+        "guest_database_manager.social_providers.requests.post",
+        side_effect=[start_response, complete_response],
+    ) as post:
+        started = publisher.start_reauthentication()
+        assert started["method"] == "email"
+        assert post.call_args_list[0].args[0].endswith("/api/v1/reauthenticate/start")
+        publisher.complete_reauthentication("123456")
+        assert post.call_args_list[1].args[0].endswith("/api/v1/reauthenticate/complete")
+        assert post.call_args_list[1].kwargs["json"] == {"code": "123456"}
+    assert publisher.cookie_header == "substack.sid=new-sid"
+    assert publisher.credentials["session_cookie"] == "substack.sid=new-sid"

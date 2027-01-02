@@ -152,6 +152,7 @@ from guest_database_manager.social_providers import (
     RedditOAuth,
     RedditPublisher,
     SubstackPublisher,
+    SubstackReauthenticationRequired,
     TelegramPublisher,
     ThreadsOAuth,
     ThreadsPublisher,
@@ -16379,12 +16380,92 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.CREATED, {"platform": stored["platform"], "configured": True})
             return
 
+        if self.path == "/api/social/substack/reauthenticate":
+            if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
+                return
+            payload = self._read_json_payload()
+            action = _normalize_text(payload.get("action") or "start").lower()
+            accounts = sorted(
+                [
+                    item for item in self.service.social_accounts.list()
+                    if item.get("platform") == "substack" and item.get("status") == "connected"
+                ],
+                key=lambda item: str(item.get("updated_at") or ""),
+                reverse=True,
+            )
+            if not accounts:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Connect Substack first."})
+                return
+            account = accounts[0]
+            try:
+                credentials = self.service.social_accounts.credentials(int(account["id"]))
+                publisher = SubstackPublisher(credentials)
+                publisher.verify()
+                if action == "start":
+                    try:
+                        publisher.verify_publish_access()
+                        self.service.social_accounts.update_credentials(
+                            int(account["id"]), publisher.credentials
+                        )
+                        self._send_json(HTTPStatus.OK, {
+                            "required": False,
+                            "publish_access": True,
+                            "message": "Substack publishing access is already confirmed.",
+                        })
+                        return
+                    except SubstackReauthenticationRequired:
+                        started = publisher.start_reauthentication()
+                        self.service.social_accounts.update_credentials(
+                            int(account["id"]), publisher.credentials
+                        )
+                        method = _normalize_text(started.get("method")).lower()
+                        message = _normalize_text(started.get("message")) or (
+                            "Enter the code from your authenticator app."
+                            if method == "totp" else
+                            "Substack emailed a one-time confirmation code. Enter it below."
+                        )
+                        self._send_json(HTTPStatus.OK, {
+                            "required": True,
+                            "method": method,
+                            "message": message,
+                            "email": _normalize_text(started.get("email")),
+                        })
+                        return
+                if action == "complete":
+                    code = _normalize_text(payload.get("code"))
+                    publisher.complete_reauthentication(code)
+                    self.service.social_accounts.update_credentials(
+                        int(account["id"]), publisher.credentials
+                    )
+                    try:
+                        publisher.verify_publish_access()
+                    except SubstackReauthenticationRequired as exc:
+                        raise PublisherError(
+                            "Substack still requires confirmation. Request a new code and try again."
+                        ) from exc
+                    released_blocked = self.service.content_amplification.release_holds("substack")
+                    released_step_up = self.service.content_amplification.release_step_up_holds("substack")
+                    self.service.social_studio.release_holds("substack")
+                    self._send_json(HTTPStatus.OK, {
+                        "status": "verified",
+                        "publish_access": True,
+                        "released_step_up": released_step_up,
+                        "released_blocked": released_blocked,
+                        "message": "Substack publishing access confirmed. Held issues were rescheduled.",
+                    })
+                    return
+                raise PublisherError("Choose start or complete for Substack confirmation.")
+            except PublisherError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
         if self.path == "/api/social/accounts":
             if not self._enforce_dashboard_security(required_role="admin", require_csrf=True):
                 return
             payload = self._read_json_payload()
             platform = _normalize_text(payload.get("platform")).lower()
             credentials = payload.get("credentials") if isinstance(payload.get("credentials"), dict) else {}
+            substack_step_up: Optional[Dict[str, Any]] = None
             try:
                 if platform == "bluesky":
                     publisher = BlueskyPublisher(credentials)
@@ -16407,9 +16488,13 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 elif platform == "substack":
                     publisher = SubstackPublisher(credentials)
                     identity = publisher.verify()
-                    publisher.verify_publish_access()
                     if identity.get("publication"):
                         credentials["publication"] = identity["publication"]
+                    try:
+                        publisher.verify_publish_access()
+                    except SubstackReauthenticationRequired:
+                        substack_step_up = publisher.start_reauthentication()
+                    credentials = dict(publisher.credentials)
                 elif platform == "flipboard":
                     publisher = FlipboardPublisher(credentials)
                     identity = publisher.verify()
@@ -16428,6 +16513,23 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                     username=identity.get("username") or _normalize_text(payload.get("username")),
                     credentials=credentials,
                 )
+                if substack_step_up is not None:
+                    method = _normalize_text(substack_step_up.get("method")).lower()
+                    step_message = _normalize_text(substack_step_up.get("message")) or (
+                        "Enter the code from your authenticator app."
+                        if method == "totp" else
+                        "Substack emailed a one-time confirmation code. Enter it below."
+                    )
+                    self._send_json(HTTPStatus.CONFLICT, {
+                        "error": step_message,
+                        "substack_step_up": {
+                            "required": True,
+                            "method": method,
+                            "message": step_message,
+                            "email": _normalize_text(substack_step_up.get("email")),
+                        },
+                    })
+                    return
                 self.service.content_amplification.release_holds(platform)
                 self.service.content_amplification.release_step_up_holds(platform)
                 self.service.social_studio.release_holds(platform)

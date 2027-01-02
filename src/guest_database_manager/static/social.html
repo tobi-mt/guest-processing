@@ -95,6 +95,13 @@
         <button class="primary-button" type="submit">Connect account</button>
         <p id="account-message" class="message" aria-live="polite"></p>
       </form>
+      <div id="substack-stepup" class="social-account-form" hidden>
+        <p><strong>Confirm it's you on Substack</strong></p>
+        <p id="substack-stepup-message" class="field-hint" aria-live="polite"></p>
+        <label>Confirmation code<input id="substack-stepup-code" inputmode="numeric" autocomplete="one-time-code" placeholder="Enter code"></label>
+        <button id="substack-stepup-submit" class="primary-button" type="button">Verify code</button>
+        <p id="substack-stepup-status" class="message" aria-live="polite"></p>
+      </div>
     </div>
     <p id="accounts-note" class="field-hint"></p>
 
@@ -267,6 +274,6 @@
 </main>
 <script src="/static/performance-utils.js?v=20261215.1"></script>
 <script src="/static/workspace-shell.js?v=20261231.2" defer></script>
-<script src="/static/social.js?v=20270102.1"></script>
+<script src="/static/social.js?v=20270102.2"></script>
 </body>
 </html>
