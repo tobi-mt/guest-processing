@@ -549,3 +549,21 @@ def test_new_platform_credentials_are_saved_encrypted(temp_db):
         )
         assert stored["platform"] == platform
     assert store.credentials(store.list()[0]["id"]) == {"token": f"{store.list()[0]['platform']}-secret"}
+
+
+def test_substack_publish_access_probe_rejects_reauth_challenge():
+    publisher = SubstackPublisher({
+        "publication": "mirrortalk", "session_cookie": "substack.sid=ss-secret",
+    })
+    challenge = FakeResponse(403, {
+        "type": "reauthentication_required",
+        "error": "For your security, please sign out and sign back in to do this.",
+    })
+    with patch("guest_database_manager.social_providers.requests.post", return_value=challenge):
+        with pytest.raises(PublisherError, match="fresh sign-in before publishing"):
+            publisher.verify_publish_access()
+    with patch(
+        "guest_database_manager.social_providers.requests.post",
+        return_value=FakeResponse(404, {"error": "Not found"}),
+    ):
+        assert publisher.verify_publish_access()["publish_access"] is True

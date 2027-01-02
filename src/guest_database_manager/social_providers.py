@@ -3456,6 +3456,44 @@ class SubstackPublisher:
             "publication_user_id": self.publication_user_id,
         }
 
+    def verify_publish_access(self) -> Dict[str, Any]:
+        """Confirm the session is allowed to publish, not just read/create drafts.
+
+        Substack can accept a cookie for profile checks while challenging the
+        publish endpoint with reauthentication_required. Probing a nonexistent
+        draft id is side-effect free and catches that state before saving.
+        """
+        if not self.publication:
+            raise PublisherError("Substack publication subdomain is missing; reconnect Substack in Social Studio.")
+        url = f"https://{self.publication}.substack.com/api/v1/drafts/0/publish"
+        try:
+            response = requests.post(
+                url,
+                headers=self._headers(
+                    json_body=True,
+                    referer=f"https://{self.publication}.substack.com/publish/post",
+                ),
+                json={"send": False, "share_automatically": False},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise PublisherError("Substack could not be reached.") from exc
+        if response.status_code in {401, 403}:
+            try:
+                payload = response.json() or {}
+            except ValueError:
+                payload = {}
+            if response.status_code == 403 and isinstance(payload, dict) and _text(payload.get("type")) == "reauthentication_required":
+                raise PublisherError(
+                    "Substack accepts this session for drafts but still requires a fresh sign-in before "
+                    "publishing. Sign out and sign back in to Substack, complete any email code or "
+                    "authenticator check, then reconnect with the new session cookie."
+                )
+            raise PublisherError(
+                "Substack rejected publishing for this session; sign out and sign back in, then reconnect."
+            )
+        return {"publish_access": True, "status": response.status_code}
+
     def _image_url(self, image: bytes, alt_text: str) -> str:
         if not self.publication:
             return ""

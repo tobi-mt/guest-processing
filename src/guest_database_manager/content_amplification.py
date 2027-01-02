@@ -2995,15 +2995,33 @@ class ContentAmplification:
                 add_day(_text(row["platform"]).lower(), moment.date().isoformat())
 
         def week_count(platform_key: str, day_key: str) -> int:
+            """Max same-platform posts in any 7-day window containing the day."""
             try:
                 target = datetime.fromisoformat(day_key).date()
             except ValueError:
                 return 0
-            start = (target - timedelta(days=6)).isoformat()
-            return sum(
-                1 for item_platform, item_day in weekly_rows
-                if item_platform == platform_key and start <= item_day <= day_key
-            )
+            existing = []
+            for item_platform, item_day in weekly_rows:
+                if item_platform != platform_key:
+                    continue
+                try:
+                    existing.append(datetime.fromisoformat(item_day).date())
+                except ValueError:
+                    continue
+            if not existing:
+                return 0
+            lower = target - timedelta(days=6)
+            starts = {target, lower}
+            starts.update(day for day in existing if lower <= day <= target)
+            highest = 0
+            for start in starts:
+                end = start + timedelta(days=6)
+                if start <= target <= end:
+                    highest = max(
+                        highest,
+                        sum(1 for day in existing if start <= day <= end),
+                    )
+            return highest
 
         released = 0
         for row in ordered:

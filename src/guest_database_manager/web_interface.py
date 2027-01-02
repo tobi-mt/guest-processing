@@ -16407,6 +16407,7 @@ class GuestWebRequestHandler(BaseHTTPRequestHandler):
                 elif platform == "substack":
                     publisher = SubstackPublisher(credentials)
                     identity = publisher.verify()
+                    publisher.verify_publish_access()
                     if identity.get("publication"):
                         credentials["publication"] = identity["publication"]
                 elif platform == "flipboard":
