@@ -27,6 +27,7 @@ BUFFER_PLATFORMS_ENV = "MIRROR_TALK_BUFFER_PLATFORMS"
 BUFFER_ENABLED_ENV = "MIRROR_TALK_BUFFER_ENABLED"
 BUFFER_CHANNEL_CACHE_ENV = "MIRROR_TALK_BUFFER_CHANNEL_CACHE_SECONDS"
 BUFFER_FALLBACK_KEYS_ENV = "MIRROR_TALK_BUFFER_FALLBACK_API_KEYS"
+BUFFER_PINTEREST_BOARD_ENV = "MIRROR_TALK_BUFFER_PINTEREST_BOARD"
 _BUFFER_RATE_LIMIT_UNTIL: Dict[str, float] = {}
 _BUFFER_CHANNEL_CACHE: Dict[str, tuple[float, List[Dict[str, Any]]]] = {}
 
@@ -118,6 +119,7 @@ class BufferPublisher:
         self.platforms = [
             item for item in raw_platforms if item in BUFFER_PLATFORM_SERVICES
         ]
+        self._pinterest_boards: Optional[List[Dict[str, Any]]] = None
         if not self.api_key:
             raise PublisherError("Buffer API key is not configured.")
 
@@ -540,6 +542,55 @@ class BufferPublisher:
             "error": _text(error.get("message")) if isinstance(error, dict) else "",
         }
 
+    def pinterest_boards(self, channel_id: str, *, refresh: bool = False) -> List[Dict[str, Any]]:
+        """Read boards for a Buffer Pinterest channel (required for new Pins)."""
+        if self._pinterest_boards is not None and not refresh:
+            return [dict(item) for item in self._pinterest_boards]
+        safe_id = "".join(
+            character for character in _text(channel_id)
+            if character.isalnum() or character in {"-", "_"}
+        )
+        if not safe_id:
+            return []
+        query = (
+            'query { channel(input: {id: "' + safe_id + '"}) { id metadata { '
+            "... on PinterestMetadata { boards { serviceId name } } } } }"
+        )
+        data = self._graphql(query)
+        channel = data.get("channel") or {}
+        metadata = channel.get("metadata") or {}
+        boards = [
+            {"serviceId": _text(item.get("serviceId")), "name": _text(item.get("name"))}
+            for item in (metadata.get("boards") or [])
+            if isinstance(item, dict) and _text(item.get("serviceId"))
+        ]
+        self._pinterest_boards = [dict(item) for item in boards]
+        return boards
+
+    @staticmethod
+    def _select_pinterest_board(
+        boards: List[Dict[str, Any]], preferred: str = "",
+    ) -> str:
+        preferred = _text(preferred)
+        if not boards:
+            return ""
+        if preferred:
+            for board in boards:
+                if preferred in {
+                    _text(board.get("serviceId")),
+                    _text(board.get("name")),
+                }:
+                    return _text(board.get("serviceId"))
+            if preferred.isdigit():
+                return preferred
+        named = [
+            board for board in boards
+            if "mirror talk" in _text(board.get("name")).casefold()
+        ]
+        if named:
+            return _text(named[0].get("serviceId"))
+        return _text(boards[0].get("serviceId"))
+
     def create_post(
         self,
         platform: str,
@@ -553,6 +604,7 @@ class BufferPublisher:
         instagram_username: str = "",
         title: str = "",
         link_url: str = "",
+        pinterest_board_service_id: str = "",
     ) -> Dict[str, Any]:
         platform = _text(platform).casefold()
         if platform not in BUFFER_PLATFORM_SERVICES:
@@ -634,9 +686,23 @@ class BufferPublisher:
         elif platform == "pinterest":
             if not assets:
                 raise PublisherError("Pinterest pins through Buffer need at least one image.")
+            board_service_id = _text(pinterest_board_service_id)
+            if not board_service_id:
+                try:
+                    boards = self.pinterest_boards(_text(channel.get("id")))
+                except PublisherError:
+                    boards = []
+                board_service_id = self._select_pinterest_board(
+                    boards, preferred=os.environ.get(BUFFER_PINTEREST_BOARD_ENV, ""),
+                )
+            if not board_service_id:
+                raise PublisherError(
+                    "No Pinterest board is available on the Buffer channel; choose a board in Buffer."
+                )
             pinterest_metadata: Dict[str, Any] = {
                 "title": _text(title)[:100],
                 "url": _text(link_url),
+                "boardServiceId": board_service_id,
             }
             post_input["metadata"] = {"pinterest": pinterest_metadata}
         query = """mutation CreateBufferPost($input: CreatePostInput!) {

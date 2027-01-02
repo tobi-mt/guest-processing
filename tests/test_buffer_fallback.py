@@ -268,6 +268,13 @@ def test_buffer_pool_publishes_pinterest_pin_with_metadata_from_mirror_talk_chan
                 "externalLink": "https://www.pinterest.com/valtoybob",
             }]
             return FakeBufferResponse({"data": {"channels": channels}})
+        if "channel(input" in query:
+            return FakeBufferResponse({"data": {"channel": {
+                "id": "ch-pin", "metadata": {"boards": [
+                    {"serviceId": "board-other", "name": "Reflections"},
+                    {"serviceId": "board-mirror-talk", "name": "Mirror Talk"},
+                ]},
+            }}})
         if "createPost" in query:
             creates.append(kwargs["json"]["variables"]["input"])
             return FakeBufferResponse({"data": {"createPost": {"post": {
@@ -291,6 +298,7 @@ def test_buffer_pool_publishes_pinterest_pin_with_metadata_from_mirror_talk_chan
     assert creates[0]["metadata"] == {"pinterest": {
         "title": "A Mirror Talk episode",
         "url": "https://go.mirrortalkpodcast.com/l/1/pinterest",
+        "boardServiceId": "board-mirror-talk",
     }}
 
 
