@@ -329,3 +329,40 @@ def test_buffer_pool_primary_success_does_not_call_fallback_keys(monkeypatch):
     assert result["provider_post_id"] == "buffer-li-1"
     assert result["buffer_key_label"] == "primary"
     assert {token for token, _url in calls} == {"primary-key"}
+
+
+def test_buffer_pool_metrics_routes_to_channel_owner_only(monkeypatch):
+    metric_tokens = []
+    channels = {
+        "primary-key": [],
+        "mt-key": [{
+            "id": "ch-ig", "name": "mirrortalk.podcast", "service": "instagram",
+            "type": "business", "serviceId": "17841406790820376",
+            "externalLink": "https://www.instagram.com/mirrortalk.podcast",
+        }],
+    }
+
+    def fake_post(url, **kwargs):
+        token = _token(kwargs)
+        assert url == "https://api.buffer.com"
+        query = kwargs["json"]["query"]
+        if "channels(input" in query:
+            return FakeBufferResponse({"data": {"channels": channels[token]}})
+        if "BufferPostMetrics" in query:
+            metric_tokens.append(token)
+            return FakeBufferResponse({"data": {"post": {
+                "id": "buf-1", "metricsUpdatedAt": "2027-01-01T00:00:00Z",
+                "metrics": [{"name": "Likes", "type": "like", "value": 12}],
+            }}})
+        raise AssertionError(query)
+
+    monkeypatch.setattr("guest_database_manager.buffer_social.requests.post", fake_post)
+    pool = BufferPublisherPool(
+        {"organization_id": "org-primary", "api_key": "primary-key"},
+        [{"label": "MT", "api_key": "mt-key", "organization_id": "org-mt"}],
+    )
+    metrics = pool.get_post_metrics(
+        "buf-1", platform="instagram", account_label="@mirrortalk.podcast",
+    )
+    assert metrics["likes"] == 12
+    assert metric_tokens == ["mt-key"]

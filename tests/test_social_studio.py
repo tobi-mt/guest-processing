@@ -1153,3 +1153,44 @@ def test_claim_due_posts_reschedules_missed_clip_posts_without_burst(temp_db):
         )
     assert len(per_platform_days["x"]) == 3
     assert len(per_platform_days["tiktok"]) == 2
+
+
+def test_due_failed_deliveries_only_returns_actionable_retries(temp_db):
+    from guest_database_manager.db_connection import connect_database
+
+    episode_id = _episode(temp_db)
+    studio = SocialStudio(temp_db.db_path)
+    studio.import_clips([{
+        "source_filename": "GD - Deliveries.mp4", "initials": "GD",
+        "guest_name": "Garth Delikan", "episode_id": episode_id,
+        "topic": "Deliveries", "duration_seconds": 40,
+        "bundle_upload_id": "u_deliveries",
+    }], actor="test")
+    clip_id = int(studio.library()["clips"][0]["id"])
+    with connect_database(temp_db.db_path) as conn:
+        post_id = int(conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, idempotency_key)
+               VALUES (?, 'instagram', 'Caption', CURRENT_TIMESTAMP, 'posted', 'posted-deliveries')""",
+            (clip_id,),
+        ).lastrowid)
+        conn.execute(
+            """INSERT INTO social_clip_post_deliveries
+               (clip_post_id, account_id, platform, account_label, status, error, attempts,
+                next_attempt_at)
+               VALUES (?, 8, 'instagram', '@mirrortalk.podcast', 'failed',
+                       'The staged clip is no longer available; requeue the post to retry.', 1, NULL)""",
+            (post_id,),
+        )
+        conn.execute(
+            """INSERT INTO social_clip_post_deliveries
+               (clip_post_id, account_id, platform, account_label, status, error, attempts,
+                next_attempt_at)
+               VALUES (?, 23, 'instagram', '@thereelconvos', 'failed',
+                       'Buffer rate limit reached; retry later.', 1, CURRENT_TIMESTAMP)""",
+            (post_id,),
+        )
+        conn.commit()
+    due = studio.due_failed_deliveries(limit=10)
+    assert len(due) == 1
+    assert int(due[0]["account_id"]) == 23

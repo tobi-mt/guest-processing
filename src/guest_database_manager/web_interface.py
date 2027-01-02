@@ -1890,7 +1890,16 @@ class GuestWebService:
         safe_variant = re.sub(r"[^a-zA-Z0-9_-]+", "-", plain_line(variant)).strip("-")[:24]
         if safe_variant:
             reference_key = f"{reference_key}:{safe_variant}"
-        if normalized in DIRECT_PUBLISH_PLATFORMS:
+        buffer_pinterest_client = None
+        if normalized == "pinterest":
+            candidate = self._buffer_social_client()
+            if candidate is not None:
+                try:
+                    if "pinterest" in candidate.channel_platforms():
+                        buffer_pinterest_client = candidate
+                except PublisherError:
+                    buffer_pinterest_client = None
+        if normalized in DIRECT_PUBLISH_PLATFORMS and buffer_pinterest_client is None:
             credentials = self._first_party_account_credentials(normalized)
             if credentials:
                 try:
@@ -1929,8 +1938,8 @@ class GuestWebService:
                         }},
                     },
                 }
-        buffer_client = self._buffer_social_client()
-        if buffer_client and normalized in {"tiktok", "x", "linkedin"}:
+        buffer_client = buffer_pinterest_client or self._buffer_social_client()
+        if buffer_client and normalized in {"tiktok", "x", "linkedin", "pinterest"}:
             try:
                 if normalized not in buffer_client.channel_platforms():
                     raise PublisherError(
@@ -1945,6 +1954,14 @@ class GuestWebService:
                 if normalized == "tiktok":
                     video = self._render_platform_short_video(episode_id, normalized, slides)
                     result = buffer_client.create_post(normalized, body, videos=[video])
+                elif normalized == "pinterest":
+                    result = buffer_client.create_post(
+                        normalized,
+                        body,
+                        images=[slide["png"] for slide in slides],
+                        title=title[:100],
+                        link_url=f"{self._public_base_url()}/l/{int(episode_id)}/pinterest",
+                    )
                 else:
                     result = buffer_client.create_post(
                         normalized,
@@ -2177,12 +2194,13 @@ class GuestWebService:
                                     retry_minutes=1440,
                                 )
                                 continue
+                            has_buffer = bool(buffer_client and platform in buffer_platforms)
                             direct_credentials = (
                                 self._first_party_account_credentials(platform)
                                 if platform in DIRECT_PUBLISH_PLATFORMS
+                                and not (platform == "pinterest" and has_buffer)
                                 else None
                             )
-                            has_buffer = bool(buffer_client and platform in buffer_platforms)
                             if platform == "linkedin" and not direct_credentials and not has_buffer:
                                 hold_error = (
                                     f"Holding LinkedIn post: {buffer_error}"
@@ -2920,7 +2938,22 @@ class GuestWebService:
         if provider == "buffer" or (platform in {"x", "tiktok"} and not accounts.get(platform)):
             if not buffer_client:
                 raise PublisherError("Buffer credentials are not configured for metrics.")
-            return buffer_client.get_post_metrics(provider_post_id)
+            owner_account = (accounts.get(platform) or {}).get(
+                int(target.get("account_id") or 0)
+            ) or {}
+            owner_credentials = owner_account.get("credentials") or {}
+            try:
+                return buffer_client.get_post_metrics(
+                    provider_post_id,
+                    platform=platform,
+                    account_label=str(
+                        target.get("account_label") or owner_account.get("account_label") or ""
+                    ),
+                    ig_user_id=str(owner_credentials.get("ig_user_id") or ""),
+                )
+            except TypeError:
+                # Backward-compatible with lightweight test doubles.
+                return buffer_client.get_post_metrics(provider_post_id)
         platform_accounts = accounts.get(platform) or {}
         account = platform_accounts.get(int(target.get("account_id") or 0))
         if not account and target.get("account_id") and platform_accounts:
@@ -3064,7 +3097,7 @@ class GuestWebService:
                 error_text = "; ".join(errors)
                 lowered = error_text.lower()
                 if "rate limit" in lowered or "http 429" in lowered:
-                    retry_minutes = 10
+                    retry_minutes = 360
                 elif "not available" in lowered or "unsupported" in lowered:
                     retry_minutes = 720
                 elif "http 5" in lowered or "timed out" in lowered or "could not be reached" in lowered:
@@ -3086,7 +3119,7 @@ class GuestWebService:
             if errors:
                 error_text = "; ".join(errors)
                 lowered = error_text.lower()
-                retry_minutes = 10 if ("rate limit" in lowered or "http 429" in lowered) else 30
+                retry_minutes = 360 if ("rate limit" in lowered or "http 429" in lowered) else 30
                 self.social_studio.mark_metrics_attempt(
                     post_id, error=error_text, retry_minutes=retry_minutes
                 )

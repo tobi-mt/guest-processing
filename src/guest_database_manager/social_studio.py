@@ -848,8 +848,8 @@ class SocialStudio:
                    WHERE d.status = 'failed'
                      AND d.attempts < 3
                      AND p.status = 'posted'
-                     AND (d.next_attempt_at IS NULL
-                          OR datetime(d.next_attempt_at) <= CURRENT_TIMESTAMP)
+                     AND d.next_attempt_at IS NOT NULL
+                     AND datetime(d.next_attempt_at) <= CURRENT_TIMESTAMP
                    ORDER BY d.id LIMIT ?""",
                 (max(1, int(limit)),),
             ).fetchall()

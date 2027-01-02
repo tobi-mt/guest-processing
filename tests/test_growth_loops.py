@@ -328,12 +328,19 @@ def test_alerts_surface_failed_deliveries_queue_and_blocked_posts(temp_db):
                        'Publishing was interrupted')""",
             (clip_id,),
         ).lastrowid
+        posted_id = conn.execute(
+            """INSERT INTO social_clip_posts
+               (clip_id, platform, text, scheduled_for, status, idempotency_key)
+               VALUES (?, 'instagram', 'Posted caption', CURRENT_TIMESTAMP, 'posted', 'alert-posted')""",
+            (clip_id,),
+        ).lastrowid
         conn.execute(
             """INSERT INTO social_clip_post_deliveries
-               (clip_post_id, account_id, platform, account_label, status, error, attempts)
+               (clip_post_id, account_id, platform, account_label, status, error, attempts,
+                next_attempt_at)
                VALUES (?, 99, 'instagram', '@thereelconvos', 'failed',
-                       'Buffer rate limit reached; retry later.', 1)""",
-            (post_id,),
+                       'Buffer rate limit reached; retry later.', 1, CURRENT_TIMESTAMP)""",
+            (posted_id,),
         )
         conn.execute(
             """INSERT INTO amplification_posts

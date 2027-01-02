@@ -1110,7 +1110,10 @@ class GrowthLoops:
                 pass
             try:
                 failed_deliveries = int(conn.execute(
-                    "SELECT COUNT(*) FROM social_clip_post_deliveries WHERE status='failed'"
+                    """SELECT COUNT(*) FROM social_clip_post_deliveries d
+                       JOIN social_clip_posts p ON p.id = d.clip_post_id
+                       WHERE d.status='failed' AND d.attempts < 3
+                         AND d.next_attempt_at IS NOT NULL AND p.status='posted'"""
                 ).fetchone()[0] or 0)
                 if failed_deliveries:
                     alerts.append({
@@ -1187,20 +1190,24 @@ class GrowthLoops:
                 rate_limited = int(conn.execute(
                     """SELECT
                          (SELECT COUNT(*) FROM amplification_posts
-                          WHERE last_error LIKE '%rate limit%'
+                          WHERE status IN ('queued', 'sending')
+                            AND last_error LIKE '%rate limit%'
                             AND created_at >= datetime('now', '-1 day'))
                        + (SELECT COUNT(*) FROM social_clip_posts
-                          WHERE last_error LIKE '%rate limit%'
+                          WHERE status IN ('scheduled', 'sending')
+                            AND last_error LIKE '%rate limit%'
                             AND created_at >= datetime('now', '-1 day'))
-                       + (SELECT COUNT(*) FROM social_clip_post_deliveries
-                          WHERE error LIKE '%rate limit%'
-                            AND updated_at >= datetime('now', '-1 day'))
-                       + (SELECT COUNT(*) FROM amplification_post_deliveries
-                          WHERE error LIKE '%rate limit%'
-                            AND updated_at >= datetime('now', '-1 day'))
-                       + (SELECT COUNT(*) FROM social_clip_delivery_metrics
-                          WHERE error LIKE '%rate limit%'
-                            AND captured_at >= datetime('now', '-1 day'))"""
+                       + (SELECT COUNT(*) FROM social_clip_post_deliveries d
+                          JOIN social_clip_posts p ON p.id = d.clip_post_id
+                          WHERE d.status='failed' AND d.attempts < 3
+                            AND d.next_attempt_at IS NOT NULL AND p.status='posted'
+                            AND d.error LIKE '%rate limit%'
+                            AND d.updated_at >= datetime('now', '-1 day'))
+                       + (SELECT COUNT(*) FROM amplification_post_deliveries d
+                          JOIN amplification_posts p ON p.id = d.post_id
+                          WHERE d.status='failed' AND p.status IN ('queued', 'sending')
+                            AND d.error LIKE '%rate limit%'
+                            AND d.updated_at >= datetime('now', '-1 day'))"""
                 ).fetchone()[0] or 0)
                 if rate_limited:
                     alerts.append({

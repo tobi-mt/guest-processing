@@ -207,9 +207,9 @@ class BufferPublisher:
 
     def channels(self) -> List[Dict[str, Any]]:
         try:
-            ttl = max(0, int(float(os.environ.get(BUFFER_CHANNEL_CACHE_ENV, "900") or 900)))
+            ttl = max(0, int(float(os.environ.get(BUFFER_CHANNEL_CACHE_ENV, "3600") or 3600)))
         except (TypeError, ValueError):
-            ttl = 900
+            ttl = 3600
         organization_id = self.resolve_organization_id()
         cache_key = hashlib.sha256(
             f"{self.api_key}:{organization_id}".encode("utf-8")
@@ -896,10 +896,49 @@ class BufferPublisherPool:
             "Buffer could not read the post from any configured key: " + "; ".join(errors)
         ) from last_error
 
-    def get_post_metrics(self, post_id: str) -> Dict[str, Any]:
+    def _clients_for_post(
+        self,
+        *,
+        platform: str = "",
+        account_label: str = "",
+        ig_user_id: str = "",
+    ) -> List[tuple[str, BufferPublisher]]:
+        """Prefer the key that owns the target channel to protect API quotas."""
+        platform = _text(platform).casefold()
+        if not platform:
+            return list(self._clients)
+        matching: List[tuple[str, BufferPublisher]] = []
+        for label, client in self._clients:
+            try:
+                if platform == "instagram":
+                    channel = client.instagram_channel(
+                        ig_user_id=_text(ig_user_id),
+                        username=_text(account_label).lstrip("@"),
+                    )
+                else:
+                    channel = client.channel_platforms().get(platform)
+            except PublisherError:
+                continue
+            if channel and _is_mirror_talk_channel(platform, channel):
+                matching.append((label, client))
+        # If no channel ownership could be resolved, preserve the old
+        # multi-key fallback so transient discovery failures never hide data.
+        return matching or list(self._clients)
+
+    def get_post_metrics(
+        self,
+        post_id: str,
+        *,
+        platform: str = "",
+        account_label: str = "",
+        ig_user_id: str = "",
+    ) -> Dict[str, Any]:
         errors: List[str] = []
         last_error: Optional[PublisherError] = None
-        for label, client in self._clients:
+        clients = self._clients_for_post(
+            platform=platform, account_label=account_label, ig_user_id=ig_user_id,
+        )
+        for label, client in clients:
             try:
                 return client.get_post_metrics(post_id)
             except PublisherError as exc:
